@@ -174,6 +174,50 @@ def test_native_host_safe_int_env_min_value_floor():
     with patch.dict(os.environ, {"TEST_MIN_KEY": "8192"}):
         assert _safe_int_env("TEST_MIN_KEY", 1024, min_value=4096) == 8192
 
+
+def test_concurrent_cleanup_history_circuit_and_disk_cache(tmp_path: Path) -> None:
+    """Concurrent cleanup_history_circuit_state and DiskCache._maybe_run_cleanup stay race-free."""
+    import concurrent.futures
+    import threading
+
+    from app_state import app_state
+    from market_state import CircuitState
+
+    barrier = threading.Barrier(8)
+    try:
+        with app_state.market.history_circuit_lock:
+            for idx in range(20):
+                app_state.market.history_circuit_state[f"CONC_STALE_{idx}"] = CircuitState(
+                    status="OPEN", open_until=1.0, timeout_streak=3
+                )
+        cache = StockDiskCache(
+            cache_dir=tmp_path / "conc_cache",
+            default_ttl=60,
+            max_entries=16,
+            enable_cleanup=True,
+        )
+
+        def _worker(idx: int) -> None:
+            barrier.wait(timeout=5.0)
+            if idx % 2 == 0:
+                cleanup_history_circuit_state(now_ts=None, stale_after_sec=60)
+            else:
+                cache._maybe_run_cleanup()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(_worker, i) for i in range(8)]
+            for fut in futures:
+                fut.result(timeout=5.0)
+
+        with app_state.market.history_circuit_lock:
+            for idx in range(20):
+                assert f"CONC_STALE_{idx}" not in app_state.market.history_circuit_state
+    finally:
+        with app_state.market.history_circuit_lock:
+            for idx in range(20):
+                app_state.market.history_circuit_state.pop(f"CONC_STALE_{idx}", None)
+
+
     # The module-level constants carry the floor at import time.
     import native_host.native_host as nh
 

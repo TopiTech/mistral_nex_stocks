@@ -417,3 +417,64 @@ def test_screener_does_not_mutate_cached_enrichment_and_heatmap_uses_monotonic(c
         with app_state.heatmap_fetch_lock:
             app_state.heatmap_fetch_inflight.discard("heatmap_us")
             app_state.heatmap_fetch_start_times.pop("heatmap_us", None)
+
+
+def test_analyze_v2_result_error_response_and_chat_zero_price_preservation(
+    client,
+) -> None:
+    """_analyze_v2_result_error_response handles provider_error/error step consistently and /api/chat preserves numeric 0 price."""
+    from routes import api_analysis
+
+    with client.application.test_request_context("/api/analyze-v2"):
+        resp_tuple = api_analysis._analyze_v2_result_error_response(
+            {"provider_error": {"message": "upstream err", "status_code": 999}}
+        )
+        assert resp_tuple is not None
+        resp_obj, sc = resp_tuple
+        assert sc == 502
+        assert resp_obj.get_json()["ok"] is False
+
+        resp_step = api_analysis._analyze_v2_result_error_response(
+            {"result": "ignored"},
+            holder={"step": "error", "message": "failed step"},
+        )
+        assert resp_step is not None
+        step_obj, step_sc = resp_step
+        assert step_sc == 502
+        assert "failed step" in step_obj.get_json()["details"]["reason"]
+
+    # _fetch_job_elapsed_sec honors start_mono over backward wall-clock jumps
+    with patch("routes.api_analysis.time.monotonic", return_value=205.5):
+        elapsed = api_analysis._fetch_job_elapsed_sec({"start_time": 99999.0, "start_mono": 200.0})
+        assert elapsed == 5.5
+
+    # /api/chat preserves numeric 0.0 stock price instead of falling back to N/A
+    captured_messages: list[dict[str, object]] = []
+
+    def _capture_chat(_api_key, messages_snapshot, _market, _symbol):
+        captured_messages.extend(messages_snapshot)
+        return "zero price handled"
+
+    with (
+        patch.object(api_analysis, "require_trusted_or_admin", return_value=(True, None)),
+        patch.object(
+            api_analysis,
+            "extract_api_key",
+            return_value="01234567890123456789012345678901",
+        ),
+        patch.object(api_analysis, "get_stock_info_cached", return_value={"price": 0.0}),
+        patch.object(api_analysis, "_call_mistral_chat_with_retry", side_effect=_capture_chat),
+    ):
+        chat_res = client.post(
+            "/api/chat",
+            json={
+                "symbol": "ZERO",
+                "market": "us",
+                "message": "Check price",
+                "stream": False,
+                "request_token": "tok-zero-price-test",
+            },
+            headers={"X-Mistral-API-Key": "01234567890123456789012345678901"},
+        )
+    assert chat_res.status_code == 200
+    assert any("latest known price=0.0" in str(m.get("content", "")) for m in captured_messages)

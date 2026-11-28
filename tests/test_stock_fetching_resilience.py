@@ -303,3 +303,47 @@ def test_history_semaphore_capacity_matches_constant():
     assert m.yfinance_history_semaphore.acquire(blocking=False) is False
     for _ in slots:
         m.yfinance_history_semaphore.release()
+
+
+def test_half_open_probe_semaphore_timeout_releases_without_tripping_open():
+    """Local semaphore overload during a HALF_OPEN probe releases the probe claim instead of tripping OPEN."""
+    from app_state import app_state
+    from market_state import CircuitState
+    from services import stock_service
+    from utils.caching import _get_cached_value, clear_cache_key
+    from utils.normalization import history_circuit_key
+
+    circuit_key = history_circuit_key("SEMTEST", "us")
+    cache_key = "hist_SEMTEST_us_3mo_probe_overload"
+    clear_cache_key(cache_key)
+    try:
+        with app_state.market.history_circuit_lock:
+            app_state.market.history_circuit_state[circuit_key] = CircuitState(
+                status="HALF_OPEN",
+                open_until=0.0,
+                timeout_streak=2,
+                probing=True,
+                probing_since=123.0,
+            )
+
+        with patch.object(
+            stock_service,
+            "_history_with_timeout",
+            side_effect=stock_service._HistorySemaphoreTimeoutError(
+                "Timed out waiting for history semaphore (server overloaded)"
+            ),
+        ):
+            stock_service.fetch_history_async_task(
+                "SEMTEST", "us", "3mo", cache_key, 60, probe=True
+            )
+
+        with app_state.market.history_circuit_lock:
+            st = app_state.market.history_circuit_state.get(circuit_key)
+            assert st is not None
+            assert st["status"] == "HALF_OPEN"
+            assert st["probing"] is False
+        assert _get_cached_value(cache_key, 60) is None
+    finally:
+        clear_cache_key(cache_key)
+        with app_state.market.history_circuit_lock:
+            app_state.market.history_circuit_state.pop(circuit_key, None)

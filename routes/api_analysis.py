@@ -233,9 +233,18 @@ class FetchJob(TypedDict, total=False):
     done: threading.Event
     step: str
     start_time: float
+    start_mono: float
     message: str
     fingerprint: str
     result_cache_keys: set[str]
+
+
+def _fetch_job_elapsed_sec(job: FetchJob) -> float:
+    """Return elapsed job runtime in seconds, preferring monotonic timing."""
+    start_mono = job.get("start_mono")
+    if isinstance(start_mono, (int, float)):
+        return round(max(0.0, time.monotonic() - start_mono), 1)
+    return round(max(0.0, time.time() - job.get("start_time", time.time())), 1)
 
 
 class _ReleaseOnce:
@@ -500,6 +509,7 @@ def api_chat():
                     "done": threading.Event(),
                     "step": "started",
                     "start_time": time.time(),
+                    "start_mono": time.monotonic(),
                     "message": "AIチャット処理を開始しました",
                     "fingerprint": chat_fingerprint,
                 }
@@ -649,15 +659,23 @@ def api_chat():
     # to history to avoid token bloat.
     try:
         fresh_info = get_stock_info_cached(symbol, cache_only=True) or {}
-        raw_price = (
-            fresh_info.get("price")
-            or fresh_info.get("current_price")
-            or fresh_info.get("regularMarketPrice")
-            or fresh_info.get("currentPrice")
-            or fresh_info.get("regularMarketPreviousClose")
-            or fresh_info.get("previousClose")
-            or "N/A"
-        )
+        raw_price: Any = "N/A"
+        for price_key in (
+            "price",
+            "current_price",
+            "regularMarketPrice",
+            "currentPrice",
+            "regularMarketPreviousClose",
+            "previousClose",
+        ):
+            candidate_price = fresh_info.get(price_key)
+            if (
+                candidate_price is not None
+                and candidate_price != ""
+                and not isinstance(candidate_price, bool)
+            ):
+                raw_price = candidate_price
+                break
         safe_price = _safe_prompt_field(raw_price, max_len=30) or "N/A"
         fresh_context = (
             '\n<context type="market_data">'
@@ -855,7 +873,7 @@ def api_chat():
 
         finished = result_holder["done"].wait(timeout=CHAT_PREPARE_WAIT_SEC)
         if not finished:
-            elapsed = round(time.time() - result_holder.get("start_time", time.time()), 1)
+            elapsed = _fetch_job_elapsed_sec(result_holder)
             return ok_response({
                 "fetching": True,
                 "step": result_holder.get("step", "generating"),
@@ -1583,6 +1601,7 @@ def api_news():
                         "done": threading.Event(),
                         "step": "collecting_news",
                         "start_time": time.time(),
+                        "start_mono": time.monotonic(),
                         "message": "最新ニュースを更新しています...",
                         "result_cache_keys": set(),
                     }
@@ -1655,6 +1674,7 @@ def api_news():
                     "done": threading.Event(),
                     "step": "collecting_news",
                     "start_time": time.time(),
+                    "start_mono": time.monotonic(),
                     "message": "市場ニュースおよびトレンド情報を収集中...",
                     "result_cache_keys": (
                         {news_token_cache_key} if news_token_cache_key else set()
@@ -1745,7 +1765,7 @@ def api_news():
 
     finished = result_holder["done"].wait(timeout=NEWS_PREPARE_WAIT_SEC)
     if not finished:
-        elapsed = round(time.time() - result_holder.get("start_time", time.time()), 1)
+        elapsed = _fetch_job_elapsed_sec(result_holder)
         return ok_response({
             "fetching": True,
             "step": result_holder.get("step", "processing"),
@@ -1761,6 +1781,51 @@ def api_news():
         return error_response(ErrorCode.INTERNAL_SERVER_ERROR, status_code=500)
     result = {**result, "disclaimer": ANALYSIS_DISCLAIMER}
     return ok_response(result)
+
+
+def _analyze_v2_result_error_response(
+    result_data: dict[str, Any],
+    *,
+    holder: FetchJob | None = None,
+) -> tuple[Any, int] | None:
+    """Convert provider_error or error-step analyze-v2 dicts into standard error responses."""
+    prov_err = result_data.get("provider_error")
+    if prov_err:
+        err_msg = (
+            prov_err.get("message", "AIサービスエラーが発生しました")
+            if isinstance(prov_err, dict)
+            else str(prov_err)
+        )
+        sc = prov_err.get("status_code", 502) if isinstance(prov_err, dict) else 502
+        try:
+            sc_int = int(sc)
+            if sc_int < 400 or sc_int > 599:
+                sc_int = 502
+        except Exception:
+            sc_int = 502
+        return error_response(
+            ErrorCode.API_SERVICE_ERROR,
+            details={
+                "reason": sanitize_client_upstream_text(
+                    err_msg, "AIサービスエラーが発生しました"
+                ),
+                **_safe_provider_error_details({"provider_error": prov_err}),
+            },
+            status_code=sc_int,
+        )
+
+    holder_step = holder.get("step") if isinstance(holder, dict) else None
+    if result_data.get("step") == "error" or holder_step == "error":
+        holder_msg = holder.get("message") if isinstance(holder, dict) else None
+        err_msg = result_data.get("message") or holder_msg or "AI解析処理に失敗しました"
+        return error_response(
+            ErrorCode.API_SERVICE_ERROR,
+            details={
+                "reason": sanitize_client_upstream_text(err_msg, "AI解析処理に失敗しました")
+            },
+            status_code=502,
+        )
+    return None
 
 
 @api_analysis_bp.route("/api/analyze-v2", methods=["POST"])
@@ -1877,6 +1942,7 @@ def api_analyze_v2():
                     "done": threading.Event(),
                     "step": "started",
                     "start_time": time.time(),
+                    "start_mono": time.monotonic(),
                     "message": "AI分析処理を開始しました",
                     "fingerprint": analyze_fingerprint,
                 }
@@ -1898,37 +1964,9 @@ def api_analyze_v2():
             return _analyze_v2_error_response(cached_err, g)
         if cached_result is not None:
             if isinstance(cached_result, dict):
-                if cached_result.get("provider_error"):
-                    prov_err = cached_result["provider_error"]
-                    err_msg = prov_err.get("message", "AIサービスエラーが発生しました") if isinstance(prov_err, dict) else str(prov_err)
-                    sc = prov_err.get("status_code", 502) if isinstance(prov_err, dict) else 502
-                    try:
-                        sc_int = int(sc)
-                        if sc_int < 400 or sc_int > 599:
-                            sc_int = 502
-                    except Exception:
-                        sc_int = 502
-                    return error_response(
-                        ErrorCode.API_SERVICE_ERROR,
-                        details={
-                            "reason": sanitize_client_upstream_text(
-                                err_msg, "AIサービスエラーが発生しました"
-                            ),
-                            **_safe_provider_error_details({"provider_error": prov_err}),
-                        },
-                        status_code=sc_int,
-                    )
-                if cached_result.get("step") == "error":
-                    err_msg = cached_result.get("message") or "AI解析処理に失敗しました"
-                    return error_response(
-                        ErrorCode.API_SERVICE_ERROR,
-                        details={
-                            "reason": sanitize_client_upstream_text(
-                                err_msg, "AI解析処理に失敗しました"
-                            )
-                        },
-                        status_code=502,
-                    )
+                err_resp = _analyze_v2_result_error_response(cached_result)
+                if err_resp is not None:
+                    return err_resp
             return ok_response(cached_result)
         # result was None (e.g. fetch failed to produce data) -> fall through
         # to start a fresh job below.
@@ -2195,7 +2233,7 @@ def api_analyze_v2():
                     symbol,
                     result.get("recommendation"),
                     result.get("sentiment"),
-                    time.time() - result_holder.get("start_time", time.time()),
+                    _fetch_job_elapsed_sec(result_holder),
                 )
 
                 # Store in chat history. A transient SQLite failure (lock,
@@ -2305,41 +2343,11 @@ def api_analyze_v2():
                 return _analyze_v2_error_response(cached_err, g)
             if cached_result is not None:
                 if isinstance(cached_result, dict):
-                    if cached_result.get("provider_error"):
-                        prov_err = cached_result["provider_error"]
-                        err_msg = prov_err.get("message", "AIサービスエラーが発生しました") if isinstance(prov_err, dict) else str(prov_err)
-                        sc = prov_err.get("status_code", 502) if isinstance(prov_err, dict) else 502
-                        try:
-                            sc_int = int(sc)
-                            if sc_int < 400 or sc_int > 599:
-                                sc_int = 502
-                        except Exception:
-                            sc_int = 502
-                        return error_response(
-                            ErrorCode.API_SERVICE_ERROR,
-                            details={
-                                "reason": sanitize_client_upstream_text(
-                                    err_msg, "AIサービスエラーが発生しました"
-                                ),
-                                **_safe_provider_error_details(
-                                    {"provider_error": prov_err}
-                                ),
-                            },
-                            status_code=sc_int,
-                        )
-                    if cached_result.get("step") == "error":
-                        err_msg = cached_result.get("message") or "AI解析処理に失敗しました"
-                        return error_response(
-                            ErrorCode.API_SERVICE_ERROR,
-                            details={
-                                "reason": sanitize_client_upstream_text(
-                                    err_msg, "AI解析処理に失敗しました"
-                                )
-                            },
-                            status_code=502,
-                        )
+                    err_resp = _analyze_v2_result_error_response(cached_result)
+                    if err_resp is not None:
+                        return err_resp
                 return ok_response(cached_result)
-        elapsed = round(time.time() - result_holder.get("start_time", time.time()), 1)
+        elapsed = _fetch_job_elapsed_sec(result_holder)
         return ok_response({
             "fetching": True,
             "step": result_holder.get("step", "processing"),
@@ -2352,35 +2360,9 @@ def api_analyze_v2():
 
     result_data = result_holder["result"]
     if isinstance(result_data, dict):
-        if result_data.get("provider_error"):
-            prov_err = result_data["provider_error"]
-            err_msg = prov_err.get("message", "AIサービスエラーが発生しました") if isinstance(prov_err, dict) else str(prov_err)
-            sc = prov_err.get("status_code", 502) if isinstance(prov_err, dict) else 502
-            try:
-                sc_int = int(sc)
-                if sc_int < 400 or sc_int > 599:
-                    sc_int = 502
-            except Exception:
-                sc_int = 502
-            return error_response(
-                ErrorCode.API_SERVICE_ERROR,
-                details={
-                    "reason": sanitize_client_upstream_text(
-                        err_msg, "AIサービスエラーが発生しました"
-                    ),
-                    **_safe_provider_error_details({"provider_error": prov_err}),
-                },
-                status_code=sc_int,
-            )
-        if result_holder.get("step") == "error":
-            err_msg = result_holder.get("message") or "AI解析処理に失敗しました"
-            return error_response(
-                ErrorCode.API_SERVICE_ERROR,
-                details={
-                    "reason": sanitize_client_upstream_text(err_msg, "AI解析処理に失敗しました")
-                },
-                status_code=502,
-            )
+        err_resp = _analyze_v2_result_error_response(result_data, holder=result_holder)
+        if err_resp is not None:
+            return err_resp
 
     return ok_response(result_data)
 

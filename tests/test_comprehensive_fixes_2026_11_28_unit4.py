@@ -137,3 +137,27 @@ def test_ai_portfolio_rebalance_request_normalizes_blank_theme_to_tech() -> None
     req_spaces = AIPortfolioRebalanceRequest.model_validate({"theme": "   "})
     assert req_empty.theme == "tech"
     assert req_spaces.theme == "tech"
+
+
+def test_state_reset_clears_news_tokens_and_sse_frame_dedup_state() -> None:
+    import time
+
+    from routes import api_analysis
+    from routes.stocks import stream as stream_mod
+    from tests.test_support.state_reset import reset_app_state_internals
+
+    with api_analysis.news_fetch_lock:
+        api_analysis.news_completed_tokens["tok-leak"] = True
+        api_analysis.news_uncacheable_results["key-leak"] = (time.time(), {"stale": True})
+    with stream_mod._sse_frame_dedup_lock:
+        stream_mod._initial_snapshot_log_seqs[1] = ("frame", 99)
+        stream_mod._mode2_frame_log_seqs["realtime_update"] = ("frame", 100)
+
+    reset_app_state_internals()
+
+    with api_analysis.news_fetch_lock:
+        assert "tok-leak" not in api_analysis.news_completed_tokens
+        assert "key-leak" not in api_analysis.news_uncacheable_results
+    with stream_mod._sse_frame_dedup_lock:
+        assert 1 not in stream_mod._initial_snapshot_log_seqs
+        assert "realtime_update" not in stream_mod._mode2_frame_log_seqs

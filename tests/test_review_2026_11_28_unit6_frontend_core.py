@@ -299,5 +299,40 @@ chipCtx.updateSingleIndexChip(
 );
 assert.strictEqual(chgEl.className, "index-change neg");
 assert.strictEqual(chgEl.textContent, "-- (-1.5%)");
+
+// Shared _teardownStockWrapper helper destroys chart, unregisters, closes drawer, and optionally purges/removes
+const teardownFn = extractFn(uiSrc, "function _teardownStockWrapper(");
+let drawerClosed = 0;
+let purged = null;
+let unregistered = null;
+let unobserved = null;
+let destroyed = [];
+const mockWrapper = {
+  dataset: { stockKey: "us:AAPL" },
+  removed: false,
+  remove() { this.removed = true; },
+  querySelectorAll() { return [{ id: "c1" }]; },
+};
+const tdCtx = {
+  currentDrawerActiveWrapper: mockWrapper,
+  closeStockDetailDrawer() { drawerClosed += 1; this.currentDrawerActiveWrapper = null; },
+  destroyChart(c) { destroyed.push(c.id); },
+  cardIntersectionObserver: { unobserve(w) { unobserved = w; } },
+  unregisterWrapper(k, w) { unregistered = [k, w]; },
+  window: { purgeStockKeyCaches(k) { purged = k; } },
+};
+vm.runInNewContext(teardownFn + "\nthis._teardownStockWrapper = _teardownStockWrapper;", tdCtx);
+tdCtx._teardownStockWrapper(mockWrapper, { purgeCaches: true, removeNode: true });
+assert.strictEqual(drawerClosed, 1);
+assert.deepStrictEqual(destroyed, ["c1"]);
+assert.strictEqual(unobserved, mockWrapper);
+assert.strictEqual(purged, "us:AAPL");
+assert.deepStrictEqual(unregistered, ["us:AAPL", mockWrapper]);
+assert.strictEqual(mockWrapper.removed, true);
+
+// heatmap.css has a single consolidated @media (max-width: 768px) block
+const heatmapCss = fs.readFileSync("static/css/heatmap.css", "utf8");
+const media768Matches = heatmapCss.match(/@media\s*\(max-width:\s*768px\)/g) || [];
+assert.strictEqual(media768Matches.length, 1, `expected 1 mobile breakpoint block, found ${media768Matches.length}`);
 """
     _run_node(script)

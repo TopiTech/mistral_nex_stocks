@@ -370,12 +370,12 @@ def verify_openai_connection(
     models_endpoint = f"{target_url}/models"
     headers = _build_openai_headers(api_key)
 
-    start_ts = time.time()
+    start_mono = time.monotonic()
     try:
         with _create_httpx_client(timeout=timeout_sec, follow_redirects=False) as client:
             resp = client.get(models_endpoint, headers=headers)
             _enforce_openai_response_size(resp, _OPENAI_MAX_RESPONSE_BYTES, "OpenAI models")
-            latency_ms = int((time.time() - start_ts) * 1000)
+            latency_ms = max(0, int((time.monotonic() - start_mono) * 1000))
 
             if _is_redirect_status(resp.status_code):
                 return {
@@ -489,7 +489,7 @@ def verify_openai_connection(
                 "message": f"接続成功 (応答: {latency_ms}ms, モデル数: {len(model_ids)}件)",
             }
     except Exception as exc:
-        latency_ms = int((time.time() - start_ts) * 1000)
+        latency_ms = max(0, int((time.monotonic() - start_mono) * 1000))
         logger.warning(
             "OpenAI verification failed url=%s error_type=%s: %s",
             _safe_base_url_for_log(models_endpoint),

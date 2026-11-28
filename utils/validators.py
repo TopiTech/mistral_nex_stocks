@@ -420,16 +420,27 @@ def extract_chat_content(response, preserve_for_history: bool = False):
                     if chunk:
                         text_chunks.append(chunk)
                 elif isinstance(chunk, dict):
-                    # Check if this chunk is a thinking/reasoning chunk
+                    # Check if this chunk is a thinking/reasoning chunk without
+                    # misclassifying explicit text chunks that carry null thinking keys.
+                    raw_chunk_type = chunk.get("type")
+                    chunk_type_norm = (
+                        raw_chunk_type.strip().lower()
+                        if isinstance(raw_chunk_type, str)
+                        else ""
+                    )
+                    think_val = chunk.get("thinking")
+                    r_val = chunk.get("reasoning_content") or chunk.get("reasoning")
+                    has_think_val = (
+                        isinstance(think_val, list) and len(think_val) > 0
+                    ) or (isinstance(think_val, str) and bool(think_val))
+                    has_r_val = isinstance(r_val, str) and bool(r_val)
                     is_thinking = (
-                        chunk.get("type") in ("thinking", "reasoning")
-                        or "thinking" in chunk
-                        or "reasoning_content" in chunk
-                        or "reasoning" in chunk
+                        chunk_type_norm in ("thinking", "reasoning")
+                        or has_think_val
+                        or has_r_val
                     )
                     if is_thinking:
                         # Extract thinking content
-                        think_val = chunk.get("thinking")
                         if isinstance(think_val, list):
                             for item in think_val:
                                 if isinstance(item, dict):
@@ -445,7 +456,6 @@ def extract_chat_content(response, preserve_for_history: bool = False):
                         elif isinstance(think_val, str) and think_val:
                             thinking_chunks.append(think_val)
 
-                        r_val = chunk.get("reasoning_content") or chunk.get("reasoning")
                         if isinstance(r_val, str) and r_val:
                             thinking_chunks.append(r_val)
 
@@ -455,8 +465,7 @@ def extract_chat_content(response, preserve_for_history: bool = False):
                             if isinstance(t_val, str) and t_val:
                                 thinking_chunks.append(t_val)
                     else:
-                        chunk_type = chunk.get("type")
-                        if chunk_type in (
+                        if chunk_type_norm in (
                             "citation",
                             "reference",
                             "document_url",
@@ -476,15 +485,27 @@ def extract_chat_content(response, preserve_for_history: bool = False):
                     # Handle Python objects (from Mistral SDK: ThinkChunk, TextChunk, etc.)
                     try:
                         chunk_type_name = type(chunk).__name__.lower()
+                        raw_obj_type = getattr(chunk, "type", None)
+                        obj_type_norm = (
+                            raw_obj_type.strip().lower()
+                            if isinstance(raw_obj_type, str)
+                            else ""
+                        )
+                        think_val = getattr(chunk, "thinking", None)
+                        r_val = getattr(chunk, "reasoning_content", None) or getattr(
+                            chunk, "reasoning", None
+                        )
+                        has_think_obj_val = (
+                            isinstance(think_val, list) and len(think_val) > 0
+                        ) or (isinstance(think_val, str) and bool(think_val))
+                        has_r_obj_val = isinstance(r_val, str) and bool(r_val)
                         is_think_obj = (
-                            getattr(chunk, "type", None) in ("thinking", "reasoning")
-                            or hasattr(chunk, "thinking")
-                            or hasattr(chunk, "reasoning_content")
-                            or hasattr(chunk, "reasoning")
-                            or "think" in chunk_type_name
+                            obj_type_norm in ("thinking", "reasoning")
+                            or has_think_obj_val
+                            or has_r_obj_val
+                            or ("think" in chunk_type_name and obj_type_norm != "text")
                         )
                         if is_think_obj:
-                            think_val = getattr(chunk, "thinking", None)
                             if isinstance(think_val, list):
                                 for item in think_val:
                                     if hasattr(item, "text"):
@@ -504,7 +525,6 @@ def extract_chat_content(response, preserve_for_history: bool = False):
                             elif isinstance(think_val, str) and think_val:
                                 thinking_chunks.append(think_val)
 
-                            r_val = getattr(chunk, "reasoning_content", None) or getattr(chunk, "reasoning", None)
                             if isinstance(r_val, str) and r_val:
                                 thinking_chunks.append(r_val)
 

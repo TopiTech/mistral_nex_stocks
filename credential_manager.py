@@ -133,6 +133,8 @@ def is_preview_mode() -> bool:
     """True when the keyless preview mode is active and no real key exists."""
     if _get_real_mistral_api_key() or _get_real_openai_api_key():
         return False
+    if is_openai_provider() and is_local_openai_base_url():
+        return False
     return config_store.load_config().get("preview_mode") is True
 
 
@@ -401,6 +403,13 @@ def save_api_credentials(
                 cfg["openai_embeddings_model"] = openai_embeddings_model.strip()
             if "mistral_api_key" in requested or "openai_api_key" in requested:
                 # A real key supersedes the keyless preview mode.
+                cfg["preview_mode"] = False
+            elif (
+                preview_mode is None
+                and cfg.get("ai_provider") == PROVIDER_OPENAI
+                and is_local_openai_base_url(cfg.get("openai_base_url", ""))
+            ):
+                # Configuring a keyless local OpenAI-compatible endpoint supersedes preview mode.
                 cfg["preview_mode"] = False
             config_store.save_config(cfg)
             for k, value in requested.items():

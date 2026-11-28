@@ -495,32 +495,44 @@ body.theme-color-jp .legend-bar {
   .heatmap-controls {
     align-items: stretch;
     flex-direction: column;
+    padding: 12px;
+    gap: 10px;
   }
 
-  .market-toggle {
-    width: 100%;
-  }
-
+  .market-toggle,
   .view-toggle,
   .size-toggle {
     width: 100%;
+    justify-content: center;
   }
 
+  .toggle-btn,
   .view-btn,
   .size-btn {
     flex: 1;
     min-height: 44px;
-    padding-inline: 8px;
+    text-align: center;
+    padding: 8px 10px;
+    font-size: 0.8rem;
   }
 
-  .toggle-btn {
-    flex: 1;
+  .search-box {
+    max-width: 100%;
+    width: 100%;
+  }
+
+  .last-update {
+    text-align: center;
   }
 
   .heatmap-container {
-    height: 58vh;
+    height: 60vh;
     min-height: 320px;
-    border-radius: 18px;
+    border-radius: 14px;
+  }
+
+  body.heatmap-page {
+    padding-bottom: calc(72px + env(safe-area-inset-bottom, 0px));
   }
 
   .node-name {
@@ -707,42 +719,5 @@ body.theme-color-jp .legend-bar {
   .heatmap-controls {
     flex-wrap: wrap;
     gap: 12px;
-  }
-}
-
-@media (max-width: 768px) {
-  .heatmap-controls {
-    flex-direction: column;
-    align-items: stretch;
-    padding: 12px;
-    gap: 10px;
-  }
-  .market-toggle,
-  .view-toggle,
-  .size-toggle {
-    width: 100%;
-    justify-content: center;
-  }
-  .toggle-btn,
-  .view-btn,
-  .size-btn {
-    flex: 1;
-    text-align: center;
-    padding: 8px 10px;
-    font-size: 0.8rem;
-  }
-  .search-box {
-    max-width: 100%;
-    width: 100%;
-  }
-  .last-update {
-    text-align: center;
-  }
-  .heatmap-container {
-    height: 60vh;
-    border-radius: 14px;
-  }
-  body.heatmap-page {
-    padding-bottom: calc(72px + env(safe-area-inset-bottom, 0px));
   }
 }

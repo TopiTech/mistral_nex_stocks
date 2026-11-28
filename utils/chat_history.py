@@ -390,57 +390,72 @@ class SQLiteChatHistoryStore:
         at most one connection over its lifetime. check_same_thread=False allows
         close_all() to close the connection from another thread upon worker exit.
         """
-        with self._conns_lock:
-            current_epoch = self._conn_epoch
-        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
-        local_epoch = getattr(self._local, "conn_epoch", None)
-        if conn is not None:
-            if local_epoch == current_epoch:
-                return conn
-            # Close-all ran on another thread and closed this connection; detach
-            # the stale thread-local reference before creating a replacement.
-            stale_guard = getattr(self._local, "guard", None)
-            if stale_guard is not None:
-                stale_guard.conn = None
-            self._local.conn = None  # type: ignore[attr-defined]
-            self._local.guard = None  # type: ignore[attr-defined]
-            self._local.conn_epoch = None  # type: ignore[attr-defined]
-        # A transient failure during the one-shot init (locked DB, WAL
-        # recovery, disk error) used to leave the process without a schema
-        # until restart. Retry lazily before opening the first connection.
-        if not _db_initialized:
-            init_db()
-        # isolation_level=None gives us manual transaction control so
-        # _execute_in_transaction can span BOTH the read and the write of a
-        # read-modify-write in one transaction (C-2). Python's legacy implicit
-        # transactions do not cover the leading SELECT, which is what allowed a
-        # concurrent writer to slip between read and write-back (lost update).
-        conn = sqlite3.connect(
-            str(DB_PATH),
-            timeout=30.0,
-            check_same_thread=False,
-            isolation_level=None,
-        )
-        try:
-            conn.execute("PRAGMA journal_mode=WAL;")
-            conn.execute("PRAGMA wal_autocheckpoint=100;")
-            conn.execute("PRAGMA foreign_keys=ON;")
-            conn.execute("PRAGMA busy_timeout = 5000;")
-        except Exception:
+        for attempt in range(3):
+            with self._conns_lock:
+                current_epoch = self._conn_epoch
+            conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+            local_epoch = getattr(self._local, "conn_epoch", None)
+            if conn is not None:
+                if local_epoch == current_epoch:
+                    return conn
+                # Close-all ran on another thread and closed this connection; detach
+                # the stale thread-local reference before creating a replacement.
+                stale_guard = getattr(self._local, "guard", None)
+                if stale_guard is not None:
+                    stale_guard.conn = None
+                self._local.conn = None  # type: ignore[attr-defined]
+                self._local.guard = None  # type: ignore[attr-defined]
+                self._local.conn_epoch = None  # type: ignore[attr-defined]
+            # A transient failure during the one-shot init (locked DB, WAL
+            # recovery, disk error) used to leave the process without a schema
+            # until restart. Retry lazily before opening the first connection.
+            if not _db_initialized:
+                init_db()
+            # isolation_level=None gives us manual transaction control so
+            # _execute_in_transaction can span BOTH the read and the write of a
+            # read-modify-write in one transaction (C-2). Python's legacy implicit
+            # transactions do not cover the leading SELECT, which is what allowed a
+            # concurrent writer to slip between read and write-back (lost update).
+            conn = sqlite3.connect(
+                str(DB_PATH),
+                timeout=30.0,
+                check_same_thread=False,
+                isolation_level=None,
+            )
             try:
-                conn.close()
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute("PRAGMA wal_autocheckpoint=100;")
+                conn.execute("PRAGMA foreign_keys=ON;")
+                conn.execute("PRAGMA busy_timeout = 5000;")
             except Exception:
-                pass
-            raise
-        with self._conns_lock:
-            self._active_conns.add(conn)
-            created_epoch = self._conn_epoch
-        self._local.conn = conn
-        self._local.guard = _ThreadConnectionGuard(
-            conn, self._active_conns, self._conns_lock
-        )
-        self._local.conn_epoch = created_epoch
-        return conn
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise
+            stale_conn: sqlite3.Connection | None = None
+            created_epoch = current_epoch
+            with self._conns_lock:
+                # Discard connections opened concurrently across a close_all()
+                # barrier so they cannot leak or masquerade under the new epoch.
+                if self._conn_epoch != current_epoch and attempt < 2:
+                    stale_conn = conn
+                else:
+                    self._active_conns.add(conn)
+                    created_epoch = self._conn_epoch
+            if stale_conn is not None:
+                try:
+                    stale_conn.close()
+                except (sqlite3.Error, OSError):
+                    pass
+                continue
+            self._local.conn = conn
+            self._local.guard = _ThreadConnectionGuard(
+                conn, self._active_conns, self._conns_lock
+            )
+            self._local.conn_epoch = created_epoch
+            return conn
+        raise RuntimeError("Failed to open SQLite chat history connection across close_all barriers")
 
     # Alias for backward compatibility and internal consistency
     _get_conn = _get_connection

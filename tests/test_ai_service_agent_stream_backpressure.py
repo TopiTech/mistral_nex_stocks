@@ -256,3 +256,28 @@ def test_consumer_close_reclaims_slow_worker(agents_stream_patches) -> None:
     assert [type(e).__qualname__ for e in observed] == [_ABORT_QUALNAME], (
         f"slow producer stopped for the wrong reason: {observed!r}"
     )
+
+
+def test_close_private_event_loop_cancels_pending_tasks_and_clears_loop() -> None:
+    """_close_private_event_loop cancels dangling tasks, closes loop, and detaches thread loop."""
+    new_loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(new_loop)
+    cancelled = []
+
+    async def _lingering() -> None:
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    task = new_loop.create_task(_lingering())
+    new_loop.run_until_complete(asyncio.sleep(0))
+
+    ai_service._close_private_event_loop(new_loop)
+
+    assert task.cancelled() or task.done()
+    assert cancelled == [True]
+    assert new_loop.is_closed()
+    with pytest.raises(RuntimeError):
+        asyncio.get_running_loop()

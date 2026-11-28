@@ -2225,3 +2225,55 @@ def test_sanitize_ai_portfolio_retains_fallback_warning():
     sanitized = sanitize_ai_portfolio(raw)
     assert "fallback_warning" in sanitized
     assert sanitized["fallback_warning"] == "AIの再生成に失敗したため、以前保存したポートフォリオを表示しています。"
+
+
+def test_ai_portfolio_elapsed_sec_monotonic_and_submit_cleanup():
+    """_ai_portfolio_job_elapsed_sec uses start_mono safely and _submit_ai_portfolio_job cleans state on failure."""
+    import threading
+
+    from app import app
+    from routes.stocks.ai_portfolio import (
+        FetchJob,
+        _ai_portfolio_job_elapsed_sec,
+        _submit_ai_portfolio_job,
+        ai_portfolio_fetch_inflight,
+        ai_portfolio_fetch_lock,
+        ai_portfolio_token_records,
+    )
+
+    with patch("routes.stocks.ai_portfolio.time.monotonic", return_value=310.25):
+        assert _ai_portfolio_job_elapsed_sec({"start_time": 99999.0, "start_mono": 300.0}) == 10.2
+
+    holder: FetchJob = {
+        "result": None,
+        "error": None,
+        "done": threading.Event(),
+        "step": "generating",
+        "start_time": 0.0,
+        "start_mono": 0.0,
+    }
+    key = "generate:test_scope:err_theme"
+    tok = "tok_submit_err_unit3"
+    with ai_portfolio_fetch_lock:
+        ai_portfolio_fetch_inflight[key] = holder
+        ai_portfolio_token_records[tok] = (("generate", "test_scope", "err_theme"), False)
+
+    try:
+        with (
+            app.test_request_context("/api/ai-portfolio/generate"),
+            patch("route_helpers._submit_in_app_context", side_effect=RuntimeError("boom")),
+        ):
+            resp_pair = _submit_ai_portfolio_job(
+                key, holder, tok, lambda: None, job_label="AI portfolio"
+            )
+            assert resp_pair is not None
+            resp, sc = resp_pair
+            assert sc == 500
+            assert resp.get_json()["ok"] is False
+            assert holder["done"].is_set()
+            assert key not in ai_portfolio_fetch_inflight
+            assert tok not in ai_portfolio_token_records
+    finally:
+        with ai_portfolio_fetch_lock:
+            ai_portfolio_fetch_inflight.pop(key, None)
+            ai_portfolio_token_records.pop(tok, None)

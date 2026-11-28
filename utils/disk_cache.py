@@ -525,19 +525,19 @@ class StockDiskCache:
         """Run stale entry cleanup if enough time has passed since last run."""
         if not force and not self._enable_cleanup:
             return False
-        now_mono = time.monotonic()
-        if (
-            not force
-            and self._last_cleanup_mono > 0.0
-            and (now_mono - self._last_cleanup_mono < _STALE_CLEANUP_INTERVAL)
-        ):
-            return False
-        self._last_cleanup_mono = now_mono
-        self._last_cleanup_ts = time.time()
         with self._lock:
+            now_mono = time.monotonic()
+            if (
+                not force
+                and self._last_cleanup_mono > 0.0
+                and (now_mono - self._last_cleanup_mono < _STALE_CLEANUP_INTERVAL)
+            ):
+                return False
+            self._last_cleanup_mono = now_mono
+            self._last_cleanup_ts = time.time()
             self._remove_stale_entries()
             self._evict_if_needed()
-        return True
+            return True
 
     # ------------------------------------------------------------------
     # Public API

@@ -491,6 +491,22 @@ def _format_messages_for_sdk_agent(messages: list[dict[str, Any]]) -> str:
     return "\n\n".join(parts)
 
 
+def _close_private_event_loop(loop: asyncio.AbstractEventLoop) -> None:
+    """Cancel remaining tasks, shut down asyncgens, detach, and close a private event loop."""
+    try:
+        pending = asyncio.all_tasks(loop)
+        for task in pending:
+            task.cancel()
+        if pending:
+            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        loop.run_until_complete(loop.shutdown_asyncgens())
+    except Exception:
+        pass
+    finally:
+        asyncio.set_event_loop(None)
+        loop.close()
+
+
 def _run_coro_sync(coro: Any, timeout_sec: float | None = None) -> Any:
     """Run an async coroutine synchronously, isolated from any running event loop in caller thread."""
     try:
@@ -513,20 +529,7 @@ def _run_coro_sync(coro: Any, timeout_sec: float | None = None) -> Any:
                 task = asyncio.wait_for(coro, timeout=timeout_sec) if timeout_sec else coro
                 return new_loop.run_until_complete(task)
             finally:
-                try:
-                    pending = asyncio.all_tasks(new_loop)
-                    for t in pending:
-                        t.cancel()
-                    if pending:
-                        new_loop.run_until_complete(
-                            asyncio.gather(*pending, return_exceptions=True)
-                        )
-                    new_loop.run_until_complete(new_loop.shutdown_asyncgens())
-                except Exception:
-                    pass
-                finally:
-                    asyncio.set_event_loop(None)
-                    new_loop.close()
+                _close_private_event_loop(new_loop)
 
         try:
             future = executor.submit(_runner)
@@ -2980,20 +2983,7 @@ def stream_mistral_chat(
                             raise
                     finally:
                         _enqueue_unlocked(stop_sentinel)
-                        try:
-                            pending = asyncio.all_tasks(new_loop)
-                            for t in pending:
-                                t.cancel()
-                            if pending:
-                                new_loop.run_until_complete(
-                                    asyncio.gather(*pending, return_exceptions=True)
-                                )
-                            new_loop.run_until_complete(new_loop.shutdown_asyncgens())
-                        except Exception:
-                            pass
-                        finally:
-                            asyncio.set_event_loop(None)
-                            new_loop.close()
+                        _close_private_event_loop(new_loop)
 
                 stream_thread = threading.Thread(
                     target=_stream_worker, daemon=True, name="mns-agent-stream"

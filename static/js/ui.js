@@ -1608,6 +1608,31 @@ function createStockCard(stock, marketContext) {
   return wrapper;
 }
 
+function _teardownStockWrapper(
+  wrapper,
+  { purgeCaches = false, removeNode = false } = {},
+) {
+  if (!wrapper) return;
+  if (currentDrawerActiveWrapper === wrapper) {
+    closeStockDetailDrawer();
+  }
+  wrapper.querySelectorAll("canvas").forEach((canvas) => destroyChart(canvas));
+  if (cardIntersectionObserver) {
+    cardIntersectionObserver.unobserve(wrapper);
+  }
+  if (
+    purgeCaches &&
+    typeof window !== "undefined" &&
+    typeof window.purgeStockKeyCaches === "function"
+  ) {
+    window.purgeStockKeyCaches(wrapper.dataset.stockKey);
+  }
+  unregisterWrapper(wrapper.dataset.stockKey, wrapper);
+  if (removeNode) {
+    wrapper.remove();
+  }
+}
+
 /**
  * 指定された市場の銘柄カードをレンダリングまたは更新します。
  * @param {string} market - 市場種別 ("us", "jp", "idx")。
@@ -1657,25 +1682,9 @@ function renderStocks(market, stocks) {
   });
 
   existingCards.forEach((wrapper) => {
-    if (currentDrawerActiveWrapper === wrapper) {
-      closeStockDetailDrawer();
-    }
-    wrapper
-      .querySelectorAll("canvas")
-      .forEach((canvas) => destroyChart(canvas));
-    cardIntersectionObserver
-      ? cardIntersectionObserver.unobserve(wrapper)
-      : void 0;
     // Purge every per-stockKey cache (incl. ai_prev_* localStorage) for the
     // removed card — same single-owner helper the SSE _removed path uses.
-    if (
-      typeof window !== "undefined" &&
-      typeof window.purgeStockKeyCaches === "function"
-    ) {
-      window.purgeStockKeyCaches(wrapper.dataset.stockKey);
-    }
-    unregisterWrapper(wrapper.dataset.stockKey, wrapper);
-    wrapper.remove();
+    _teardownStockWrapper(wrapper, { purgeCaches: true, removeNode: true });
   });
 
   if (document.querySelector(".tab.active")?.id === "tab-portfolio") {
@@ -1877,14 +1886,7 @@ function renderSkeletons() {
     // 同等: チャート破棄・observer解除・レジストリ削除)。これを行わずに
     // textContent="" すると Chart インスタンスと detached ラッパーが漏れる。
     Array.from(container.querySelectorAll(".stock-wrapper")).forEach((w) => {
-      if (currentDrawerActiveWrapper === w) {
-        closeStockDetailDrawer();
-      }
-      w.querySelectorAll("canvas").forEach((canvas) => destroyChart(canvas));
-      if (cardIntersectionObserver) {
-        cardIntersectionObserver.unobserve(w);
-      }
-      unregisterWrapper(w.dataset.stockKey, w);
+      _teardownStockWrapper(w);
     });
 
     // 見栄えのために8個程度スケルトンを表示
@@ -1908,14 +1910,7 @@ function renderInitialLoadingTimeoutState() {
     // ライブカードを消す前に後始末する(renderSkeletons と同一: チャート
     // 破棄・observer解除・レジストリ削除)。取り残しを防ぐ。
     Array.from(container.querySelectorAll(".stock-wrapper")).forEach((w) => {
-      if (currentDrawerActiveWrapper === w) {
-        closeStockDetailDrawer();
-      }
-      w.querySelectorAll("canvas").forEach((canvas) => destroyChart(canvas));
-      if (cardIntersectionObserver) {
-        cardIntersectionObserver.unobserve(w);
-      }
-      unregisterWrapper(w.dataset.stockKey, w);
+      _teardownStockWrapper(w);
     });
     container.textContent = "";
     container.appendChild(
@@ -1952,14 +1947,7 @@ function renderPortfolio() {
     Array.from(container.querySelectorAll(".stock-wrapper")).forEach((w) => {
       // ドロワーが開いたカードを消す場合は先にドロワーを閉じる
       // (detached ラッパーへの描画とチャート取り残しを防ぐ)。
-      if (currentDrawerActiveWrapper === w) {
-        closeStockDetailDrawer();
-      }
-      w.querySelectorAll("canvas").forEach((canvas) => destroyChart(canvas));
-      if (cardIntersectionObserver) {
-        cardIntersectionObserver.unobserve(w);
-      }
-      unregisterWrapper(w.dataset.stockKey, w);
+      _teardownStockWrapper(w);
     });
     container.textContent = "";
     const empty = document.createElement("div");
@@ -1999,15 +1987,7 @@ function renderPortfolio() {
   Array.from(container.querySelectorAll(".stock-wrapper")).forEach((w) => {
     if (!existingKeys.has(w.dataset.stockKey)) {
       // 保有解消でカードが消える場合もドロワーを先に閉じる(FE-ui-2)。
-      if (currentDrawerActiveWrapper === w) {
-        closeStockDetailDrawer();
-      }
-      w.querySelectorAll("canvas").forEach((canvas) => destroyChart(canvas));
-      if (cardIntersectionObserver) {
-        cardIntersectionObserver.unobserve(w);
-      }
-      unregisterWrapper(w.dataset.stockKey, w);
-      w.remove();
+      _teardownStockWrapper(w, { removeNode: true });
     }
   });
 

@@ -9,6 +9,7 @@ import math
 import queue
 import threading
 import time
+from collections.abc import Callable
 from decimal import ROUND_DOWN, Decimal
 from typing import Any, TypedDict
 
@@ -81,7 +82,65 @@ class FetchJob(TypedDict, total=False):
     done: threading.Event
     step: str
     start_time: float
+    start_mono: float
     message: str
+
+
+def _ai_portfolio_job_elapsed_sec(job: FetchJob) -> float:
+    """Return elapsed job runtime in seconds, preferring monotonic timing."""
+    start_mono = job.get("start_mono")
+    if isinstance(start_mono, (int, float)):
+        return round(max(0.0, time.monotonic() - start_mono), 1)
+    return round(max(0.0, time.time() - job.get("start_time", time.time())), 1)
+
+
+def _submit_ai_portfolio_job(
+    inflight_key: str,
+    result_holder: FetchJob,
+    req_token: str | None,
+    job_fn: Callable[[], None],
+    *,
+    job_label: str,
+) -> tuple[Any, int] | None:
+    """Submit a background AI portfolio job, handling queue saturation and failure cleanup."""
+    try:
+        import route_helpers
+
+        route_helpers._submit_in_app_context(app_state.execution.executor, job_fn)
+    except queue.Full as exc:
+        current_app.logger.warning(
+            "%s job queue is full id=%s: %s",
+            job_label,
+            getattr(g, "request_id", "-"),
+            sanitize_upstream_log_message(exc),
+        )
+        with ai_portfolio_fetch_lock:
+            ai_portfolio_fetch_inflight.pop(inflight_key, None)
+            if req_token is not None:
+                ai_portfolio_token_records.pop(req_token, None)
+        result_holder["error"] = exc
+        result_holder["done"].set()
+        return error_response(
+            ErrorCode.TOO_MANY_REQUESTS,
+            details={
+                "reason": "サーバーの処理容量を超えました。しばらくしてから再試行してください。"
+            },
+            status_code=503,
+        )
+    except Exception as exc:
+        current_app.logger.error(
+            "Failed to schedule %s job: %s",
+            job_label,
+            sanitize_upstream_log_message(exc),
+        )
+        with ai_portfolio_fetch_lock:
+            ai_portfolio_fetch_inflight.pop(inflight_key, None)
+            if req_token is not None:
+                ai_portfolio_token_records.pop(req_token, None)
+        result_holder["error"] = exc
+        result_holder["done"].set()
+        return error_response(ErrorCode.INTERNAL_SERVER_ERROR, status_code=500)
+    return None
 
 
 def _clean_copy_stock_name(raw_name: Any, *, max_len: int = 100) -> str:
@@ -351,6 +410,7 @@ def api_generate_ai_portfolio() -> Any:
                     "done": threading.Event(),
                     "step": "generating",
                     "start_time": time.time(),
+                    "start_mono": time.monotonic(),
                     "message": f"AIポートフォリオ（テーマ: {theme}）を生成中...",
                 }
                 ai_portfolio_fetch_inflight[inflight_key] = new_result_holder
@@ -415,44 +475,19 @@ def api_generate_ai_portfolio() -> Any:
                     )
                 result_holder["done"].set()
 
-        try:
-            import route_helpers
-
-            route_helpers._submit_in_app_context(app_state.execution.executor, _run_ai_portfolio_job)
-        except queue.Full as exc:
-            current_app.logger.warning(
-                "AI portfolio job queue is full id=%s: %s",
-                getattr(g, "request_id", "-"),
-                sanitize_upstream_log_message(exc),
-            )
-            with ai_portfolio_fetch_lock:
-                ai_portfolio_fetch_inflight.pop(inflight_key, None)
-                if req_token is not None:
-                    ai_portfolio_token_records.pop(req_token, None)
-            result_holder["error"] = exc
-            result_holder["done"].set()
-            return error_response(
-                ErrorCode.TOO_MANY_REQUESTS,
-                details={
-                    "reason": "サーバーの処理容量を超えました。しばらくしてから再試行してください。"
-                },
-                status_code=503,
-            )
-        except Exception as exc:
-            current_app.logger.error(
-                "Failed to schedule AI portfolio job: %s", sanitize_upstream_log_message(exc)
-            )
-            with ai_portfolio_fetch_lock:
-                ai_portfolio_fetch_inflight.pop(inflight_key, None)
-                if req_token is not None:
-                    ai_portfolio_token_records.pop(req_token, None)
-            result_holder["error"] = exc
-            result_holder["done"].set()
-            return error_response(ErrorCode.INTERNAL_SERVER_ERROR, status_code=500)
+        submit_err = _submit_ai_portfolio_job(
+            inflight_key,
+            result_holder,
+            req_token,
+            _run_ai_portfolio_job,
+            job_label="AI portfolio",
+        )
+        if submit_err is not None:
+            return submit_err
 
     finished = result_holder["done"].wait(timeout=3.0)
     if not finished:
-        elapsed = round(time.time() - result_holder.get("start_time", time.time()), 1)
+        elapsed = _ai_portfolio_job_elapsed_sec(result_holder)
         return ok_response({
             "fetching": True,
             "step": result_holder.get("step", "generating"),
@@ -533,6 +568,7 @@ def api_rebalance_ai_portfolio() -> Any:
                     "done": threading.Event(),
                     "step": "rebalancing",
                     "start_time": time.time(),
+                    "start_mono": time.monotonic(),
                     "message": f"AIポートフォリオ（テーマ: {theme}）をリバランス中...",
                 }
                 ai_portfolio_fetch_inflight[inflight_key] = new_result_holder
@@ -599,44 +635,19 @@ def api_rebalance_ai_portfolio() -> Any:
                         )
                 result_holder["done"].set()
 
-        try:
-            import route_helpers
-
-            route_helpers._submit_in_app_context(app_state.execution.executor, _run_ai_rebalance_job)
-        except queue.Full as exc:
-            current_app.logger.warning(
-                "AI rebalance job queue is full id=%s: %s",
-                getattr(g, "request_id", "-"),
-                sanitize_upstream_log_message(exc),
-            )
-            with ai_portfolio_fetch_lock:
-                ai_portfolio_fetch_inflight.pop(inflight_key, None)
-                if req_token is not None:
-                    ai_portfolio_token_records.pop(req_token, None)
-            result_holder["error"] = exc
-            result_holder["done"].set()
-            return error_response(
-                ErrorCode.TOO_MANY_REQUESTS,
-                details={
-                    "reason": "サーバーの処理容量を超えました。しばらくしてから再試行してください。"
-                },
-                status_code=503,
-            )
-        except Exception as exc:
-            current_app.logger.error(
-                "Failed to schedule AI rebalance job: %s", sanitize_upstream_log_message(exc)
-            )
-            with ai_portfolio_fetch_lock:
-                ai_portfolio_fetch_inflight.pop(inflight_key, None)
-                if req_token is not None:
-                    ai_portfolio_token_records.pop(req_token, None)
-            result_holder["error"] = exc
-            result_holder["done"].set()
-            return error_response(ErrorCode.INTERNAL_SERVER_ERROR, status_code=500)
+        submit_err = _submit_ai_portfolio_job(
+            inflight_key,
+            result_holder,
+            req_token,
+            _run_ai_rebalance_job,
+            job_label="AI rebalance",
+        )
+        if submit_err is not None:
+            return submit_err
 
     finished = result_holder["done"].wait(timeout=3.0)
     if not finished:
-        elapsed = round(time.time() - result_holder.get("start_time", time.time()), 1)
+        elapsed = _ai_portfolio_job_elapsed_sec(result_holder)
         return ok_response({
             "fetching": True,
             "step": result_holder.get("step", "rebalancing"),

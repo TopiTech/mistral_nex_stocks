@@ -994,3 +994,27 @@ def test_openai_reasoning_effort_none_uses_max_tokens_and_canonical_cache_key():
         == high_key
     )
     assert high_key != base_key
+
+
+def test_verify_openai_connection_uses_monotonic_clock_for_latency():
+    """Wall-clock backward jumps must not yield negative latency_ms during verification."""
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {"data": [{"id": "gpt-4o-mini"}]}
+
+    mono_ticks = iter([500.0, 500.25])
+    wall_ticks = iter([2000.0, 1000.0])
+
+    with (
+        patch("httpx.Client.get", return_value=mock_resp),
+        patch("services.openai_service.time.monotonic", side_effect=lambda: next(mono_ticks)),
+        patch("services.openai_service.time.time", side_effect=lambda: next(wall_ticks)),
+    ):
+        res = verify_openai_connection(
+            base_url="https://api.openai.com/v1",
+            api_key="sk-test-key",
+            timeout_sec=5.0,
+        )
+
+    assert res["ok"] is True
+    assert res["latency_ms"] == 250

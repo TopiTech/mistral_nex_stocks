@@ -199,6 +199,11 @@ def _reset_caches_and_sessions(app_state: object) -> None:
 
         with _stream_mod._initial_snapshot_lock:
             _stream_mod._initial_snapshot_cache.clear()
+        with getattr(_stream_mod, "_sse_frame_dedup_lock", nullcontext()):
+            if hasattr(_stream_mod, "_initial_snapshot_log_seqs"):
+                _stream_mod._initial_snapshot_log_seqs.clear()
+            if hasattr(_stream_mod, "_mode2_frame_log_seqs"):
+                _stream_mod._mode2_frame_log_seqs.clear()
     except (ImportError, AttributeError):
         pass
 
@@ -271,6 +276,10 @@ def _reset_caches_and_sessions(app_state: object) -> None:
         with _api_analysis.news_fetch_lock:
             _api_analysis.news_fetch_inflight.clear()
             _api_analysis.news_result_cache.clear()
+            if hasattr(_api_analysis, "news_completed_tokens"):
+                _api_analysis.news_completed_tokens.clear()
+            if hasattr(_api_analysis, "news_uncacheable_results"):
+                _api_analysis.news_uncacheable_results.clear()
     except (ImportError, AttributeError):
         pass
 

@@ -2044,3 +2044,82 @@ def test_ext006_manifest_keeps_sidepanel_without_static_default_popup():
     manifest = json.loads((ROOT / "chrome_extension" / "manifest.json").read_text(encoding="utf-8"))
     assert "default_popup" not in manifest.get("action", {})
     assert manifest.get("side_panel", {}).get("default_path") == "popup.html"
+
+
+def test_constellation_compare_finally_checks_active_stocks_map():
+    """ConstellationController keeps aiCompareBtn disabled when connectedSymbols includes unloaded tickers."""
+    output = _run_node(
+        r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync("static/js/experimental/constellation-controller.js", "utf8");
+let fetchCount = 0;
+const ctx = {
+  window: {
+    createRequestToken: () => `tok-constell-${fetchCount}`,
+    csrfFetch: () => {
+      fetchCount += 1;
+      // Simulate a market switch clearing MSFT out of stocks mid-flight on the first call
+      if (fetchCount === 1) {
+        ctx.__stocks.delete("MSFT");
+      }
+      return Promise.reject(new Error("network down"));
+    },
+  },
+  document: {
+    createElement: () => ({
+      className: "",
+      textContent: "",
+      style: {},
+      classList: { add() {}, remove() {} },
+      appendChild() {},
+      querySelector() { return null; },
+    }),
+    createTextNode: (t) => ({ nodeValue: t }),
+    getElementById: () => null,
+  },
+  AbortController,
+  DOMException,
+  setTimeout,
+  clearTimeout,
+  console,
+};
+ctx.__stocks = new Map([
+  ["AAPL", { symbol: "AAPL", market: "us", price: 100 }],
+  ["MSFT", { symbol: "MSFT", market: "us", price: 200 }],
+]);
+ctx.window.document = ctx.document;
+vm.createContext(ctx);
+vm.runInContext(src, ctx);
+
+const aiCompareBtn = { disabled: false, addEventListener() {}, removeEventListener() {} };
+const aiResultContainer = {
+  textContent: "",
+  children: [],
+  classList: { add() {}, remove() {} },
+  appendChild(el) { this.children.push(el); },
+};
+const fakeState = {
+  state: { connectedSymbols: ["AAPL", "MSFT"], stocks: ctx.__stocks },
+  subscribe() { return () => {}; },
+};
+const ctrl = new ctx.window.ConstellationController(fakeState, { aiCompareBtn, aiResultContainer });
+
+Promise.resolve(ctrl.runAiComparison()).then(() => {
+  assert.strictEqual(fetchCount, 1);
+  assert.strictEqual(aiCompareBtn.disabled, true, "single remaining active stock must keep compare button disabled");
+  ctx.__stocks.set("MSFT", { symbol: "MSFT", market: "us", price: 200 });
+  return ctrl.runAiComparison();
+}).then(() => {
+  assert.strictEqual(fetchCount, 2);
+  assert.strictEqual(aiCompareBtn.disabled, false, "two active stocks must re-enable compare button");
+  process.stdout.write("OK");
+}).catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    )
+    assert output == "OK"

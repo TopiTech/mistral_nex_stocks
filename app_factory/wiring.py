@@ -9,6 +9,7 @@ import signal
 import sys
 import threading
 import time
+from collections import OrderedDict
 
 from flask import Flask
 from werkzeug.security import safe_join
@@ -113,7 +114,7 @@ def _configure_static_cache_buster(app: Flask) -> None:
     normal request context in tests) can use ``static_url()`` without it being
     undefined.
     """
-    _static_mtime_cache: dict[str, tuple[float, int]] = {}
+    _static_mtime_cache: OrderedDict[str, tuple[float, int]] = OrderedDict()
     _static_mtime_cache_lock = threading.Lock()
     _static_mtime_cache_max_entries = 256
 
@@ -124,22 +125,24 @@ def _configure_static_cache_buster(app: Flask) -> None:
         if safe_path is None:
             return url_for("static", filename=filename)
 
-        now = time.time()
+        now = time.monotonic()
         with _static_mtime_cache_lock:
             cached = _static_mtime_cache.get(filename)
             if cached and (now - cached[0]) < STATIC_MTIME_CACHE_TTL:
+                _static_mtime_cache.move_to_end(filename)
                 return url_for("static", filename=filename) + f"?v={cached[1]}"
         try:
             mtime = int(os.path.getmtime(safe_path))
             with _static_mtime_cache_lock:
-                if len(_static_mtime_cache) >= _static_mtime_cache_max_entries:
-                    _static_mtime_cache.clear()
                 _static_mtime_cache[filename] = (now, mtime)
+                _static_mtime_cache.move_to_end(filename)
+                while len(_static_mtime_cache) > _static_mtime_cache_max_entries:
+                    _static_mtime_cache.popitem(last=False)
             return url_for("static", filename=filename) + f"?v={mtime}"
         except (OSError, ValueError):
             return url_for("static", filename=filename)
 
-    app.jinja_env.globals["static_url"] = static_url  # type: ignore
+    app.add_template_global(static_url, "static_url")
 
 
 def _register_signal_handlers(app: Flask) -> None:

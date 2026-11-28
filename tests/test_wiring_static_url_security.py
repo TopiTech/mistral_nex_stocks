@@ -107,3 +107,26 @@ def test_static_url_empty_static_folder() -> None:
         url = static_url_func("style.css")
         assert url == "/static/style.css"
         assert "?v=" not in url
+
+
+def test_static_url_cache_evicts_lru_without_wiping_hot_entry() -> None:
+    """Exceeding the mtime cache limit should evict only the oldest entry."""
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        for i in range(258):
+            (Path(tmp_dir) / f"file_{i}.js").write_text("console.log(1);", encoding="utf-8")
+
+        app = Flask(__name__, static_folder=tmp_dir, static_url_path="/static")
+        _configure_static_cache_buster(app)
+
+        with app.test_request_context():
+            static_url_func = app.jinja_env.globals.get("static_url")
+            assert callable(static_url_func)
+            for i in range(256):
+                static_url_func(f"file_{i}.js")
+            # Refresh file_0 so file_1 becomes least-recently used
+            url_0 = static_url_func("file_0.js")
+            url_256 = static_url_func("file_256.js")
+            assert "?v=" in url_0 and "?v=" in url_256
+            # Delete file_0 on disk: if LRU kept it cached, the cached mtime still serves
+            (Path(tmp_dir) / "file_0.js").unlink()
+            assert static_url_func("file_0.js") == url_0

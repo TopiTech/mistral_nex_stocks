@@ -64,6 +64,38 @@ def test_preview_mode_enable_and_state(client):
     assert is_medium_or_large_model() is True
 
 
+def test_local_openai_setup_supersedes_preview_mode(client):
+    """Switching from preview mode to a keyless local OpenAI endpoint must exit preview mode."""
+    from credential_manager import get_openai_api_key
+
+    res_preview = client.post(
+        "/api/credentials",
+        json={"preview_mode": True},
+        headers={"Origin": "http://localhost:5000"},
+    )
+    assert res_preview.status_code == 200
+    assert is_preview_mode() is True
+
+    res_local = client.post(
+        "/api/credentials",
+        json={
+            "ai_provider": "openai_compatible",
+            "openai_base_url": "http://localhost:11434/v1",
+            "openai_model": "qwen2.5:14b",
+        },
+        headers={"Origin": "http://localhost:5000"},
+    )
+    assert res_local.status_code == 200
+    data = res_local.get_json()
+    assert data["ok"] is True
+    assert data["ai_provider"] == "openai_compatible"
+    assert data["is_local_openai_base_url"] is True
+    assert data["has_ai_access"] is True
+    assert data["preview_mode"] is False
+    assert is_preview_mode() is False
+    assert get_openai_api_key() is None
+
+
 def test_preview_mode_chat_output():
     """Test call_mistral_chat and stream_mistral_chat return sample output in preview mode."""
     save_api_credentials(preview_mode=True)

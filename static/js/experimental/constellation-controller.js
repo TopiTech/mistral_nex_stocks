@@ -577,7 +577,14 @@
       } finally {
         if (aiCompareBtn && abortController === this._abortController) {
           const currentSymbols = this.state?.state?.connectedSymbols || [];
-          aiCompareBtn.disabled = currentSymbols.length < 2;
+          const stocksMap = this.state?.state?.stocks;
+          const activeCount = currentSymbols.filter(
+            (sym) =>
+              stocksMap &&
+              typeof stocksMap.has === "function" &&
+              stocksMap.has(sym),
+          ).length;
+          aiCompareBtn.disabled = activeCount < 2;
         }
       }
     }

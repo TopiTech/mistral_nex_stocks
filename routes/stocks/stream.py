@@ -356,8 +356,10 @@ def api_stocks_stream() -> Any:
                         yield f"id: {initial_seq}\n{initial_frame}"
 
                     heartbeat_interval = SSE_HEARTBEAT_INTERVAL
-                    last_heartbeat_time = time.time()
-                    last_mode2_full_ts = last_heartbeat_time if send_initial else 0.0
+                    last_heartbeat_mono = time.monotonic()
+                    last_mode2_full_mono: float | None = (
+                        last_heartbeat_mono if send_initial else None
+                    )
 
                     def _queued_frame(item: str | tuple[Any, Any]) -> str:
                         if isinstance(item, tuple):
@@ -388,7 +390,7 @@ def api_stocks_stream() -> Any:
                         if dropped:
                             break
 
-                        now = time.time()
+                        now_mono = time.monotonic()
                         if sse_mode == 2:
                             try:
                                 deltas = realtime_market_engine.get_market_deltas(rt_client_id)
@@ -425,8 +427,12 @@ def api_stocks_stream() -> Any:
                                     "Failed fetching realtime engine deltas: %s", e
                                 )
 
-                            if now - last_mode2_full_ts >= SSE_MODE2_FULL_SNAPSHOT_INTERVAL_SEC:
-                                last_mode2_full_ts = now
+                            if (
+                                last_mode2_full_mono is None
+                                or (now_mono - last_mode2_full_mono)
+                                >= SSE_MODE2_FULL_SNAPSHOT_INTERVAL_SEC
+                            ):
+                                last_mode2_full_mono = now_mono
                                 try:
                                     snapshot = realtime_market_engine.get_market_snapshot(
                                         rt_client_id
@@ -450,10 +456,12 @@ def api_stocks_stream() -> Any:
                                         "Failed emitting mode-2 periodic snapshot: %s", e
                                     )
 
-                        if now - last_heartbeat_time >= heartbeat_interval:
-                            heartbeat_data = json.dumps({"type": "heartbeat", "timestamp": now})
+                        if now_mono - last_heartbeat_mono >= heartbeat_interval:
+                            heartbeat_data = json.dumps(
+                                {"type": "heartbeat", "timestamp": time.time()}
+                            )
                             yield f"event: heartbeat\ndata: {heartbeat_data}\n\n"
-                            last_heartbeat_time = now
+                            last_heartbeat_mono = now_mono
 
                         if sse_mode == 2 and rt_client_id is not None:
                             realtime_market_engine.wait_for_updates(rt_client_id, timeout=0.5)

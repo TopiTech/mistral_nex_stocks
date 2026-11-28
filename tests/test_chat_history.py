@@ -308,6 +308,36 @@ def test_sqlite_chat_history_context_manager(temp_db):
     assert getattr(store._local, "conn", None) is None
 
 
+def test_sqlite_chat_history_discards_connection_opened_across_close_all(temp_db, monkeypatch):
+    """Connections opened concurrently across close_all() must not survive under the new epoch."""
+    import sqlite3
+
+    import utils.chat_history as ch_mod
+
+    store = SQLiteChatHistoryStore()
+    real_connect = sqlite3.connect
+    opened_conns = []
+    injected = {"done": False}
+
+    def _connect_with_close_all(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        opened_conns.append(conn)
+        if not injected["done"]:
+            injected["done"] = True
+            store.close_all()
+        return conn
+
+    monkeypatch.setattr(ch_mod.sqlite3, "connect", _connect_with_close_all)
+    final_conn = store._get_connection()
+    assert len(opened_conns) == 2
+    # The first connection opened before close_all completed must have been closed cleanly.
+    with pytest.raises(sqlite3.ProgrammingError):
+        opened_conns[0].execute("SELECT 1")
+    assert final_conn is opened_conns[1]
+    assert final_conn.execute("SELECT 1").fetchone()[0] == 1
+    store.close_all()
+
+
 def test_sqlite_chat_history_reset_for_testing(temp_db):
     """Test _reset_for_testing properly closes all live instances and clears tracking."""
     store1 = SQLiteChatHistoryStore()

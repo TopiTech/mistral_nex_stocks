@@ -260,7 +260,7 @@ def api_credentials():
 
     try:
         # --- API mode (chat / agents) / agent id / preview mode ---------------
-        from credential_manager import get_agent_id, get_api_mode
+        from credential_manager import get_agent_id, get_ai_provider, get_api_mode
 
         effective_api_mode = target_api_mode or get_api_mode()
         effective_agent_id = target_agent_id if target_agent_id is not None else get_agent_id()
@@ -379,17 +379,25 @@ def api_credentials():
             details={"reason": reason_msg},
         )
 
+    logged_provider = target_provider or get_ai_provider()
+    logged_model = (
+        target_model_name
+        or target_openai_model
+        or data.get("mistral_model")
+        or data.get("openai_model")
+        or "-"
+    )
     current_app.logger.info(
         "Credentials/Settings saved id=%s provider=%s mistral=%s openai=%s langsearch=%s tavily=%s alpha=%s custom_prompt_len=%d model=%s",
         getattr(g, "request_id", "-"),
-        target_provider or "mistral",
+        logged_provider,
         _token_fingerprint(mistral_api_key),
         _token_fingerprint(openai_api_key),
         _token_fingerprint(langsearch_api_key),
         _token_fingerprint(tavily_api_key),
         _token_fingerprint(alphavantage_api_key),
         len(str(data.get("custom_ai_prompt") or "")),
-        data.get("mistral_model", "-"),
+        logged_model,
     )
     return ok_response(_build_safe_credentials_response())
 
@@ -581,7 +589,11 @@ def api_credentials_verify():
             }
         )
 
-    start_ts = time.time()
+    start_mono = time.monotonic()
+
+    def _latency_ms() -> int:
+        return max(0, int((time.monotonic() - start_mono) * 1000))
+
     try:
         client = app_state.ai.get_or_create_mistral_client(api_key)
         if client is None:
@@ -617,7 +629,7 @@ def api_credentials_verify():
                         extra_fields={"code": "INVALID_API_KEY", "valid": False},
                     )
                 models_response = client.models.list()
-                latency_ms = int((time.time() - start_ts) * 1000)
+                latency_ms = _latency_ms()
                 raw_list = getattr(models_response, "data", []) or []
                 return ok_response(
                     {
@@ -636,6 +648,9 @@ def api_credentials_verify():
             beta_api = getattr(client, "beta", None)
             agents_api = getattr(beta_api, "agents", None) if beta_api is not None else None
             get_agent = getattr(agents_api, "get", None) if agents_api is not None else None
+            attempted_client = callable(get_agent)
+            attempted_sdk = bool(HAS_AGENTS_SDK and mistral_agents is not None)
+            last_transient_exc: Exception | None = None
 
             # Prefer the already-authenticated client: it is the same credential
             # the caller just verified, and it avoids constructing a second SDK
@@ -645,22 +660,32 @@ def api_credentials_verify():
                 try:
                     agent = get_agent(agent_id=agent_id.strip())
                 except Exception as client_err:
+                    if isinstance(
+                        client_err,
+                        (httpx.TimeoutException, TimeoutError, httpx.NetworkError, ConnectionError),
+                    ):
+                        last_transient_exc = client_err
                     current_app.logger.debug(
                         "client.beta.agents.get failed: %s",
                         sanitize_upstream_log_message(client_err),
                     )
 
-            if agent is None and HAS_AGENTS_SDK and mistral_agents is not None:
+            if agent is None and attempted_sdk:
                 try:
                     agent = load_sdk_agent(agent_id.strip(), api_key=api_key)
                 except Exception as sdk_err:
+                    if isinstance(
+                        sdk_err,
+                        (httpx.TimeoutException, TimeoutError, httpx.NetworkError, ConnectionError),
+                    ):
+                        last_transient_exc = sdk_err
                     current_app.logger.debug(
                         "load_sdk_agent fallback failed: %s",
                         sanitize_upstream_log_message(sdk_err),
                     )
 
             if agent is None:
-                if not callable(get_agent):
+                if not attempted_client and not attempted_sdk:
                     sdk_err_msg = "Agents SDK (mistralai-agents) が現在のSDKでサポートされていません。"
                     return error_response(
                         ErrorCode.INVALID_API_KEY,
@@ -669,11 +694,13 @@ def api_credentials_verify():
                         details={"reason": sdk_err_msg},
                         extra_fields={"code": "INVALID_API_KEY", "valid": False},
                     )
+                if last_transient_exc is not None:
+                    raise last_transient_exc
                 # Both lookup paths failed. Surface it through the unified
                 # envelope instead of retrying the same call a second time.
                 raise RuntimeError(f"Agent {agent_id.strip()} could not be retrieved")
 
-            latency_ms = int((time.time() - start_ts) * 1000)
+            latency_ms = _latency_ms()
             agent_model = getattr(agent, "model", None) if agent else ""
             agent_name = getattr(agent, "name", None) if agent else ""
             return ok_response(
@@ -690,7 +717,7 @@ def api_credentials_verify():
             )
 
         models_response = client.models.list()
-        latency_ms = int((time.time() - start_ts) * 1000)
+        latency_ms = _latency_ms()
 
         model_ids = []
         raw_list = getattr(models_response, "data", []) or []
@@ -723,7 +750,7 @@ def api_credentials_verify():
             }
         )
     except (httpx.TimeoutException, TimeoutError) as exc:
-        latency_ms = int((time.time() - start_ts) * 1000)
+        latency_ms = _latency_ms()
         current_app.logger.warning(
             "Mistral API key verification timed out error_type=%s", type(exc).__name__
         )
@@ -741,7 +768,7 @@ def api_credentials_verify():
             },
         )
     except (httpx.NetworkError, ConnectionError) as exc:
-        latency_ms = int((time.time() - start_ts) * 1000)
+        latency_ms = _latency_ms()
         current_app.logger.warning(
             "Mistral API key verification network error error_type=%s", type(exc).__name__
         )
@@ -759,7 +786,7 @@ def api_credentials_verify():
             },
         )
     except Exception as exc:
-        latency_ms = int((time.time() - start_ts) * 1000)
+        latency_ms = _latency_ms()
         current_app.logger.warning(
             "Mistral API key verification failed error_type=%s", type(exc).__name__
         )

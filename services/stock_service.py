@@ -37,6 +37,10 @@ from utils.normalization import (
 logger = logging.getLogger(__name__)
 
 
+class _HistorySemaphoreTimeoutError(TimeoutError):
+    """Raised when local history concurrency slots are saturated (non-upstream failure)."""
+
+
 def _finite_float(value, default: float | None = None) -> float | None:
     """Convert an external numeric value without allowing NaN/Inf downstream.
 
@@ -116,7 +120,9 @@ def _history_with_timeout(period_value, interval_value, symbol, market=None):
             symbol,
             period_value,
         )
-        raise TimeoutError("Timed out waiting for history semaphore (server overloaded)")
+        raise _HistorySemaphoreTimeoutError(
+            "Timed out waiting for history semaphore (server overloaded)"
+        )
 
     try:
         t = safe_get_ticker(symbol)
@@ -390,6 +396,9 @@ def fetch_history_sync_impl(symbol, market, period, interval="auto"):
         return result
     except Exception as exc:
         logger.error("Stock history fetch failed (%s, %s, %s): %s", symbol, period, interval, exc)
+        is_local_overload = isinstance(exc, _HistorySemaphoreTimeoutError) or (
+            isinstance(exc, TimeoutError) and "server overloaded" in str(exc)
+        )
         is_rate_limited = is_yfinance_rate_limit_error(exc) or app_state.market.is_yf_rate_limited()
         is_transient = bool(
             is_rate_limited
@@ -400,21 +409,27 @@ def fetch_history_sync_impl(symbol, market, period, interval="auto"):
             or is_retriable_http_error(exc)
         )
         err_code = int(ErrorCode.API_RATE_LIMITED) if is_rate_limited else int(ErrorCode.FETCH_FAILED)
-        return {
+        payload: dict = {
             "error": get_error_message(err_code, lang="ja"),
             "error_code": err_code,
             "symbol": symbol,
             "transient": is_transient,
         }
+        if is_local_overload:
+            payload["local_overload"] = True
+        return payload
 
 
 def fetch_history_async_task(
     symbol, market, period, cache_key, duration, interval="auto", probe=False
 ):
     probe_success = False
+    probe_local_overload = False
     circuit_key = history_circuit_key(symbol, market)
     try:
         res = fetch_history_sync_impl(symbol, market, period, interval=interval)
+        if isinstance(res, dict) and res.pop("local_overload", False):
+            probe_local_overload = True
         if isinstance(res, dict) and "error" not in res:
             # Final choke point before both the short-lived and persistent
             # caches: a producer added later cannot persist an invalid candle.
@@ -463,6 +478,10 @@ def fetch_history_async_task(
                 if probe_success:
                     app_state.market.report_circuit_result(
                         "yfinance_history", success=True, symbol=circuit_key
+                    )
+                elif probe_local_overload:
+                    app_state.market.release_circuit_probe(
+                        "yfinance_history", symbol=circuit_key
                     )
                 else:
                     app_state.market.report_circuit_result(

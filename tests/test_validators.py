@@ -167,6 +167,51 @@ class ExtractChatContentTestCase(unittest.TestCase):
         result = extract_chat_content(response)
         self.assertEqual(result, "(AIサービスから有効な応答を取得できませんでした)")
 
+    def test_text_chunks_with_null_thinking_fields_are_not_misclassified(self):
+        from types import SimpleNamespace
+
+        dict_resp = {
+            "choices": [
+                {
+                    "message": {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "Visible dict text",
+                                "thinking": None,
+                                "reasoning_content": "",
+                                "reasoning": None,
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+        self.assertEqual(extract_chat_content(dict_resp), "Visible dict text")
+        self.assertEqual(
+            extract_chat_content(dict_resp, preserve_for_history=True),
+            "Visible dict text",
+        )
+
+        obj_resp = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content=[
+                            SimpleNamespace(
+                                type="text",
+                                text="Visible obj text",
+                                thinking=None,
+                                reasoning_content="",
+                                reasoning=None,
+                            )
+                        ]
+                    )
+                )
+            ]
+        )
+        self.assertEqual(extract_chat_content(obj_resp), "Visible obj text")
+
 
 class ExtractJsonPayloadTestCase(unittest.TestCase):
     """extract_json_payload のテスト"""

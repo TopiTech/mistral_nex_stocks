@@ -124,3 +124,64 @@ def test_verify_standard_chat_returns_unified_envelope(mock_mistral_cls, client)
     assert data["success"] is True
     assert data["valid"] is True
     assert data["tier"] == "paid"
+
+
+def test_verify_agents_explicit_id_network_error_preserves_503_and_monotonic_latency(client):
+    """Fallback SDK network errors return 503 instead of false unsupported-SDK 400; latency uses monotonic clock."""
+    from types import SimpleNamespace
+
+    import httpx
+
+    import routes.system.credentials as cred_routes
+
+    no_beta_client = MagicMock(spec=[])
+    with (
+        patch("app_state.app_state.ai.get_or_create_mistral_client", return_value=no_beta_client),
+        patch.object(cred_routes, "HAS_AGENTS_SDK", True),
+        patch.object(cred_routes, "mistral_agents", object()),
+        patch.object(
+            cred_routes,
+            "load_sdk_agent",
+            side_effect=httpx.ConnectError("upstream unreachable"),
+        ),
+    ):
+        resp = client.post(
+            "/api/credentials/verify",
+            json={
+                "mistral_api_key": "01234567890123456789012345678901",
+                "mistral_api_mode": "agents",
+                "mistral_agent_id": "ag_fallback_net_err",
+            },
+            headers={"Origin": "http://localhost:5000"},
+        )
+    assert resp.status_code == 503
+    err_data = resp.get_json()
+    assert err_data["ok"] is False
+
+    # Wall-clock rollback during verify must still report monotonic latency >= 0
+    ok_client = MagicMock()
+    ok_agent = MagicMock()
+    ok_agent.name = "Monotonic Agent"
+    ok_agent.model = "mistral-small-2603"
+    ok_client.beta.agents.get.return_value = ok_agent
+    mono_ticks = iter([100.0, 100.125])
+    wall_ticks = iter([5000.0, 1000.0])
+    fake_time = SimpleNamespace(
+        monotonic=lambda: next(mono_ticks),
+        time=lambda: next(wall_ticks),
+    )
+    with (
+        patch("app_state.app_state.ai.get_or_create_mistral_client", return_value=ok_client),
+        patch.object(cred_routes, "time", fake_time),
+    ):
+        resp_ok = client.post(
+            "/api/credentials/verify",
+            json={
+                "mistral_api_key": "01234567890123456789012345678901",
+                "mistral_api_mode": "agents",
+                "mistral_agent_id": "ag_monotonic_ok",
+            },
+            headers={"Origin": "http://localhost:5000"},
+        )
+    assert resp_ok.status_code == 200
+    assert resp_ok.get_json()["latency_ms"] == 125

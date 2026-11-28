@@ -876,12 +876,13 @@ def cleanup_history_circuit_state(now_ts: float | None = None, stale_after_sec: 
     """
     global _circuit_cleanup_ts
     now_value = time.time() if now_ts is None else now_ts
-    if now_ts is None:
-        if now_value - _circuit_cleanup_ts < _CIRCUIT_CLEANUP_INTERVAL:
-            return
-        _circuit_cleanup_ts = now_value
 
     with app_state.market.history_circuit_lock:
+        if now_ts is None:
+            if now_value - _circuit_cleanup_ts < _CIRCUIT_CLEANUP_INTERVAL:
+                return
+            _circuit_cleanup_ts = now_value
+
         stale_symbols = []
         for sym, state in list(app_state.market.history_circuit_state.items()):
             if state is None:

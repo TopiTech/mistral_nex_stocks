@@ -78,205 +78,208 @@ def api_update_portfolio() -> Any:
     avg_fx_rate = parsed.avg_fx_rate
     warnings: list[str] = []
 
-    with app_state.market.user_stocks_lock:
-        rev_before = app_state.market.user_stocks_rev
-        container = _get_stock_container(market)
-        if container is None:
-            return error_response(ErrorCode.INVALID_MARKET)
+    from routes.stocks import common as _common
 
-        matching_symbol = next(
-            (alias for alias in _stored_symbol_aliases(symbol, market) if alias in container),
-            None,
-        )
-        if matching_symbol is None:
-            if symbol not in _default_stock_names(market):
-                current_app.logger.warning(
-                    "Portfolio update rejected: symbol %s not in %s watch list", symbol, market
-                )
-                return error_response(
-                    ErrorCode.SYMBOL_NOT_FOUND,
-                    details={"reason": "symbol not in watch list; add it before setting holdings"},
-                    status_code=404,
-                )
-            previous_value = None
-            val: Any = {
-                "name": _stock_display_name(symbol, market),
-                "shares": shares,
-                "avg_price": avg_price,
-            }
-        else:
-            previous_value = copy.deepcopy(container.get(matching_symbol))
-            val = container.pop(matching_symbol)
-            if isinstance(val, str):
-                val = {
-                    "name": val,
+    with _common._user_stocks_mutation_lock():
+        with app_state.market.user_stocks_lock:
+            rev_before = app_state.market.user_stocks_rev
+            container = _get_stock_container(market)
+            if container is None:
+                return error_response(ErrorCode.INVALID_MARKET)
+
+            matching_symbol = next(
+                (alias for alias in _stored_symbol_aliases(symbol, market) if alias in container),
+                None,
+            )
+            if matching_symbol is None:
+                if symbol not in _default_stock_names(market):
+                    current_app.logger.warning(
+                        "Portfolio update rejected: symbol %s not in %s watch list", symbol, market
+                    )
+                    return error_response(
+                        ErrorCode.SYMBOL_NOT_FOUND,
+                        details={"reason": "symbol not in watch list; add it before setting holdings"},
+                        status_code=404,
+                    )
+                previous_value = None
+                val: Any = {
+                    "name": _stock_display_name(symbol, market),
                     "shares": shares,
                     "avg_price": avg_price,
                 }
-            elif isinstance(val, dict):
-                val["shares"] = shares
-                val["avg_price"] = avg_price
             else:
-                # R1: a non-str / non-dict stored value (e.g. a manually
-                # corrupted user_stocks.json with an int/list under the
-                # symbol) would otherwise raise TypeError on
-                # val["shares"] = ... and turn into a 500. Roll back the
-                # pop and return a clean validation error so the client
-                # gets a recoverable 400 and the in-memory state is
-                # preserved.
-                current_app.logger.warning(
-                    "Portfolio update rejected: stored value for %s in %s has unexpected type %s",
-                    symbol,
-                    market,
-                    type(val).__name__,
-                )
-                container[matching_symbol] = previous_value
-                return error_response(
-                    ErrorCode.INVALID_INPUT,
-                    details={
-                        "reason": (
-                            f"保管されている {symbol} のデータが不正な形式です。"
-                            "user_stocks.json を修復するか、銘柄を一度削除してから再追加してください。"
+                previous_value = copy.deepcopy(container.get(matching_symbol))
+                val = container.pop(matching_symbol)
+                if isinstance(val, str):
+                    val = {
+                        "name": val,
+                        "shares": shares,
+                        "avg_price": avg_price,
+                    }
+                elif isinstance(val, dict):
+                    val["shares"] = shares
+                    val["avg_price"] = avg_price
+                else:
+                    # R1: a non-str / non-dict stored value (e.g. a manually
+                    # corrupted user_stocks.json with an int/list under the
+                    # symbol) would otherwise raise TypeError on
+                    # val["shares"] = ... and turn into a 500. Roll back the
+                    # pop and return a clean validation error so the client
+                    # gets a recoverable 400 and the in-memory state is
+                    # preserved.
+                    current_app.logger.warning(
+                        "Portfolio update rejected: stored value for %s in %s has unexpected type %s",
+                        symbol,
+                        market,
+                        type(val).__name__,
+                    )
+                    container[matching_symbol] = previous_value
+                    return error_response(
+                        ErrorCode.INVALID_INPUT,
+                        details={
+                            "reason": (
+                                f"保管されている {symbol} のデータが不正な形式です。"
+                                "user_stocks.json を修復するか、銘柄を一度削除してから再追加してください。"
+                            )
+                        },
+                    )
+
+            if market == "jp":
+                is_jp_like = symbol.endswith(".T")
+                if not is_jp_like:
+                    existing_fx = None
+                    if isinstance(previous_value, dict):
+                        existing_fx = previous_value.get("avg_fx_rate")
+                    if existing_fx is not None:
+                        current_app.logger.warning(
+                            "R3: market/symbol mismatch rejected: market=jp symbol=%s holds avg_fx_rate=%s; preserving FX",
+                            symbol,
+                            existing_fx,
                         )
-                    },
-                )
-
-        if market == "jp":
-            is_jp_like = symbol.endswith(".T")
-            if not is_jp_like:
-                existing_fx = None
-                if isinstance(previous_value, dict):
-                    existing_fx = previous_value.get("avg_fx_rate")
-                if existing_fx is not None:
-                    current_app.logger.warning(
-                        "R3: market/symbol mismatch rejected: market=jp symbol=%s holds avg_fx_rate=%s; preserving FX",
-                        symbol,
-                        existing_fx,
-                    )
-                else:
-                    current_app.logger.warning(
-                        "R3: market/symbol mismatch rejected: market=jp symbol=%s not JP-like (expected *.T)",
-                        symbol,
-                    )
-                if matching_symbol is not None and previous_value is not None:
-                    container[matching_symbol] = previous_value
-                return error_response(
-                    ErrorCode.INVALID_MARKET,
-                    details={
-                        "reason": "market/symbol mismatch: JP market requires JP symbol (e.g., 7203.T)"
-                    },
-                    status_code=400,
-                )
-            if avg_fx_rate is not None:
-                current_app.logger.warning(
-                    "Portfolio update: rejecting avg_fx_rate for jp market symbol=%s",
-                    symbol,
-                )
-                warnings.append("日本株ポートフォリオでは為替レート(avg_fx_rate)は無視されます")
-            val.pop("avg_fx_rate", None)
-        elif market == "us":
-            if symbol.endswith(".T"):
-                if matching_symbol is not None and previous_value is not None:
-                    container[matching_symbol] = previous_value
-                return error_response(
-                    ErrorCode.INVALID_MARKET,
-                    details={
-                        "reason": "market/symbol mismatch: US market cannot accept JP symbol (e.g., 7203.T)"
-                    },
-                    status_code=400,
-                )
-            if avg_fx_rate is not None:
-                val["avg_fx_rate"] = avg_fx_rate
-            elif "avg_fx_rate" in parsed.model_fields_set:
-                # Explicit null clears the stored rate. An *omitted* field
-                # preserves it: a client that updates only shares/avg_price
-                # must not silently delete the user's FX basis (which changed
-                # the JPY valuation/P&L to the current rate).
-                val.pop("avg_fx_rate", None)
-        elif market == "idx":
-            # Indices/ETFs do not support FX rate tracking; reject avg_fx_rate
-            # to prevent incorrect portfolio valuation.
-            if avg_fx_rate is not None:
-                current_app.logger.warning(
-                    "Portfolio update: rejecting avg_fx_rate for idx market symbol=%s",
-                    symbol,
-                )
-                warnings.append("指数・ETFポートフォリオでは為替レート(avg_fx_rate)は無視されます")
-            val.pop("avg_fx_rate", None)
-        elif avg_fx_rate is not None:
-            val["avg_fx_rate"] = avg_fx_rate
-        else:
-            val.pop("avg_fx_rate", None)
-
-        container[symbol] = val
-        # API-7: freeze the exact state this request wrote. A concurrent
-        # same-symbol request pops and re-adds this very object after mutating
-        # it in place, so comparing the rollback against the live ``val``
-        # would still match our aliased object (identity == content equality)
-        # and erase the concurrent, already-persisted update. The frozen
-        # snapshot keeps the conditional rollback scoped to this request's
-        # own write, and preserves the API-7 contract for external
-        # new-dict writers, whose content always differs from the snapshot.
-        written_snapshot = copy.deepcopy(val)
-
-    try:
-        save_user_stocks()
-    except UserStocksPersistError as exc:
-        reload_persisted = False
-        with app_state.market.user_stocks_lock:
-            container = _get_stock_container(market)
-            if container is not None:
-                # API-7: conditional rollback — only undo this request's own
-                # write and never overwrite a concurrent mutation committed
-                # between the persist attempt and this re-entry. If another
-                # save committed (e.g. a reset/delete), the on-disk state is
-                # authoritative and a plain restore would resurrect it.
-                if app_state.market.user_stocks_rev == rev_before:
-                    if container.get(symbol) == written_snapshot:
-                        container.pop(symbol, None)
-                    if (
-                        matching_symbol is not None
-                        and previous_value is not None
-                        and matching_symbol not in container
-                    ):
+                    else:
+                        current_app.logger.warning(
+                            "R3: market/symbol mismatch rejected: market=jp symbol=%s not JP-like (expected *.T)",
+                            symbol,
+                        )
+                    if matching_symbol is not None and previous_value is not None:
                         container[matching_symbol] = previous_value
-                else:
-                    reload_persisted = True
-        if reload_persisted:
-            try:
-                from utils.storage import load_user_stocks
+                    return error_response(
+                        ErrorCode.INVALID_MARKET,
+                        details={
+                            "reason": "market/symbol mismatch: JP market requires JP symbol (e.g., 7203.T)"
+                        },
+                        status_code=400,
+                    )
+                if avg_fx_rate is not None:
+                    current_app.logger.warning(
+                        "Portfolio update: rejecting avg_fx_rate for jp market symbol=%s",
+                        symbol,
+                    )
+                    warnings.append("日本株ポートフォリオでは為替レート(avg_fx_rate)は無視されます")
+                val.pop("avg_fx_rate", None)
+            elif market == "us":
+                if symbol.endswith(".T"):
+                    if matching_symbol is not None and previous_value is not None:
+                        container[matching_symbol] = previous_value
+                    return error_response(
+                        ErrorCode.INVALID_MARKET,
+                        details={
+                            "reason": "market/symbol mismatch: US market cannot accept JP symbol (e.g., 7203.T)"
+                        },
+                        status_code=400,
+                    )
+                if avg_fx_rate is not None:
+                    val["avg_fx_rate"] = avg_fx_rate
+                elif "avg_fx_rate" in parsed.model_fields_set:
+                    # Explicit null clears the stored rate. An *omitted* field
+                    # preserves it: a client that updates only shares/avg_price
+                    # must not silently delete the user's FX basis (which changed
+                    # the JPY valuation/P&L to the current rate).
+                    val.pop("avg_fx_rate", None)
+            elif market == "idx":
+                # Indices/ETFs do not support FX rate tracking; reject avg_fx_rate
+                # to prevent incorrect portfolio valuation.
+                if avg_fx_rate is not None:
+                    current_app.logger.warning(
+                        "Portfolio update: rejecting avg_fx_rate for idx market symbol=%s",
+                        symbol,
+                    )
+                    warnings.append("指数・ETFポートフォリオでは為替レート(avg_fx_rate)は無視されます")
+                val.pop("avg_fx_rate", None)
+            elif avg_fx_rate is not None:
+                val["avg_fx_rate"] = avg_fx_rate
+            else:
+                val.pop("avg_fx_rate", None)
 
-                load_user_stocks(force=True)
-            except Exception as reload_exc:
-                current_app.logger.warning(
-                    "Failed to reload user stocks after portfolio rollback: %s", reload_exc
-                )
-        current_app.logger.error("Failed to persist portfolio update for %s: %s", symbol, exc)
-        return error_response(
-            ErrorCode.FILE_ERROR,
-            details={"reason": "ポートフォリオの保存に失敗しました。再試行してください。"},
-            status_code=503,
+            container[symbol] = val
+            # API-7: freeze the exact state this request wrote. A concurrent
+            # same-symbol request pops and re-adds this very object after mutating
+            # it in place, so comparing the rollback against the live ``val``
+            # would still match our aliased object (identity == content equality)
+            # and erase the concurrent, already-persisted update. The frozen
+            # snapshot keeps the conditional rollback scoped to this request's
+            # own write, and preserves the API-7 contract for external
+            # new-dict writers, whose content always differs from the snapshot.
+            written_snapshot = copy.deepcopy(val)
+
+        try:
+            save_user_stocks()
+        except UserStocksPersistError as exc:
+            reload_persisted = False
+            with app_state.market.user_stocks_lock:
+                container = _get_stock_container(market)
+                if container is not None:
+                    # API-7: conditional rollback — only undo this request's own
+                    # write and never overwrite a concurrent mutation committed
+                    # between the persist attempt and this re-entry. If another
+                    # save committed (e.g. a reset/delete), the on-disk state is
+                    # authoritative and a plain restore would resurrect it.
+                    if app_state.market.user_stocks_rev == rev_before:
+                        if container.get(symbol) == written_snapshot:
+                            container.pop(symbol, None)
+                        if (
+                            matching_symbol is not None
+                            and previous_value is not None
+                            and matching_symbol not in container
+                        ):
+                            container[matching_symbol] = previous_value
+                    else:
+                        reload_persisted = True
+            if reload_persisted:
+                try:
+                    from utils.storage import load_user_stocks
+
+                    load_user_stocks(force=True)
+                except Exception as reload_exc:
+                    current_app.logger.warning(
+                        "Failed to reload user stocks after portfolio rollback: %s", reload_exc
+                    )
+            current_app.logger.error("Failed to persist portfolio update for %s: %s", symbol, exc)
+            return error_response(
+                ErrorCode.FILE_ERROR,
+                details={"reason": "ポートフォリオの保存に失敗しました。再試行してください。"},
+                status_code=503,
+            )
+        invalidate_stock_caches(symbol)
+        persisted_fx_rate: float | None = None
+        raw_fx = written_snapshot.get("avg_fx_rate") if isinstance(written_snapshot, dict) else None
+        if isinstance(raw_fx, (int, float)) and not is_bool_like(raw_fx):
+            persisted_fx_rate = float(raw_fx)
+        persisted_name = (
+            str(written_snapshot.get("name") or "") if isinstance(written_snapshot, dict) else ""
+        ) or _stock_display_name(symbol, market)
+        ensure_stock_placeholder_in_caches(
+            symbol,
+            persisted_name,
+            market,
+            shares=shares,
+            avg_price=avg_price,
+            avg_fx_rate=persisted_fx_rate,
         )
-    invalidate_stock_caches(symbol)
-    persisted_fx_rate: float | None = None
-    raw_fx = written_snapshot.get("avg_fx_rate") if isinstance(written_snapshot, dict) else None
-    if isinstance(raw_fx, (int, float)) and not is_bool_like(raw_fx):
-        persisted_fx_rate = float(raw_fx)
-    persisted_name = (
-        str(written_snapshot.get("name") or "") if isinstance(written_snapshot, dict) else ""
-    ) or _stock_display_name(symbol, market)
-    ensure_stock_placeholder_in_caches(
-        symbol,
-        persisted_name,
-        market,
-        shares=shares,
-        avg_price=avg_price,
-        avg_fx_rate=persisted_fx_rate,
-    )
 
-    _invalidate_sse_payload_cache()
-    announce_current_market_state()
-    announce_real_market_state()
+        _invalidate_sse_payload_cache()
+        announce_current_market_state()
+        announce_real_market_state()
     schedule_sync_all_stocks_now()
     response_payload: dict[str, Any] = {}
     if warnings:

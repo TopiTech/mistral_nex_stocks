@@ -973,98 +973,100 @@ def api_copy_ai_portfolio_to_my() -> Any:
     # rollback below can be conditional on the write still being ours.
     written_entries: list[tuple[str, str, dict[str, Any]]] = []
     default_names_by_market = {mkt: _default_stock_names(mkt) for mkt in ("us", "jp")}
-    with app_state.market.user_stocks_lock:
-        rev_before = app_state.market.user_stocks_rev
-        new_by_market: dict[str, int] = {}
-        for symbol, market, _target, _shares in parsed_items:
-            capacity_container = _get_stock_container(market)
-            if capacity_container is None:
-                continue
-            aliases = _stored_symbol_aliases(symbol, market)
-            if any(alias in capacity_container for alias in aliases):
-                continue
-            defaults = default_names_by_market.get(market, {})
-            if any(alias in defaults for alias in aliases):
-                continue
-            new_by_market[market] = new_by_market.get(market, 0) + 1
-        for market, new_count in new_by_market.items():
-            if not _watchlist_has_capacity(market, extra=new_count):
-                return _watchlist_capacity_error(market)
+    with _common._user_stocks_mutation_lock():
+        with app_state.market.user_stocks_lock:
+            rev_before = app_state.market.user_stocks_rev
+            new_by_market: dict[str, int] = {}
+            for symbol, market, _target, _shares in parsed_items:
+                capacity_container = _get_stock_container(market)
+                if capacity_container is None:
+                    continue
+                aliases = _stored_symbol_aliases(symbol, market)
+                if any(alias in capacity_container for alias in aliases):
+                    continue
+                defaults = default_names_by_market.get(market, {})
+                if any(alias in defaults for alias in aliases):
+                    continue
+                new_by_market[market] = new_by_market.get(market, 0) + 1
+            for market, new_count in new_by_market.items():
+                if not _watchlist_has_capacity(market, extra=new_count):
+                    return _watchlist_capacity_error(market)
 
-        for symbol, market, target_price, shares in parsed_items:
-            container = _get_stock_container(market)
-            if container is None:
-                continue
-            if any(alias in container for alias in _stored_symbol_aliases(symbol, market)):
-                skipped_symbols.append(f"{symbol} ({market})")
-                continue
-            resolved_name = (
-                default_names_by_market.get(market, {}).get(symbol)
-                or custom_names.get((symbol, market))
-                or _stock_display_name(symbol, market)
-            )
-            holding_entry: dict[str, Any] = {
-                "name": resolved_name,
-                "shares": shares,
-                "avg_price": target_price,
-            }
-            avg_fx_val = resolved_usdjpy_rate if market == "us" else None
-            if avg_fx_val is not None:
-                holding_entry["avg_fx_rate"] = avg_fx_val
-            container[symbol] = holding_entry
-            # Freeze the value this request wrote. A concurrent portfolio
-            # update mutates the same holding dict in place, so comparing the
-            # live object would still match and the rollback would delete the
-            # other request's already-persisted update.
-            written_entries.append((symbol, market, copy.deepcopy(holding_entry)))
-            added_symbols.append((symbol, market, target_price, shares, avg_fx_val, resolved_name))
-            added_count += 1
+            for symbol, market, target_price, shares in parsed_items:
+                container = _get_stock_container(market)
+                if container is None:
+                    continue
+                if any(alias in container for alias in _stored_symbol_aliases(symbol, market)):
+                    skipped_symbols.append(f"{symbol} ({market})")
+                    continue
+                resolved_name = (
+                    default_names_by_market.get(market, {}).get(symbol)
+                    or custom_names.get((symbol, market))
+                    or _stock_display_name(symbol, market)
+                )
+                holding_entry: dict[str, Any] = {
+                    "name": resolved_name,
+                    "shares": shares,
+                    "avg_price": target_price,
+                }
+                avg_fx_val = resolved_usdjpy_rate if market == "us" else None
+                if avg_fx_val is not None:
+                    holding_entry["avg_fx_rate"] = avg_fx_val
+                container[symbol] = holding_entry
+                # Freeze the value this request wrote. A concurrent portfolio
+                # update mutates the same holding dict in place, so comparing the
+                # live object would still match and the rollback would delete the
+                # other request's already-persisted update.
+                written_entries.append((symbol, market, copy.deepcopy(holding_entry)))
+                added_symbols.append((symbol, market, target_price, shares, avg_fx_val, resolved_name))
+                added_count += 1
 
-    if added_count > 0:
-        try:
-            save_user_stocks()
-        except UserStocksPersistError as exc:
-            logger.warning("save_user_stocks during copy-to-my: %s", exc)
-            reload_persisted = False
-            with app_state.market.user_stocks_lock:
-                # API-7: conditional rollback — only remove entries this
-                # request wrote that no concurrent mutation has replaced.
-                if app_state.market.user_stocks_rev == rev_before:
-                    for sym, mkt, written_entry in written_entries:
-                        container = _get_stock_container(mkt)
-                        if container is not None and container.get(sym) == written_entry:
-                            container.pop(sym, None)
-                else:
-                    reload_persisted = True
-            if reload_persisted:
-                try:
-                    load_user_stocks(force=True)
-                except Exception as reload_exc:
-                    logger.warning(
-                        "Failed to reload user stocks after copy-to-my rollback: %s", reload_exc
-                    )
-            return error_response(
-                ErrorCode.FILE_ERROR,
-                details={"reason": "銘柄設定の保存に失敗しました。再試行してください。"},
-                status_code=503,
-            )
+        if added_count > 0:
+            try:
+                save_user_stocks()
+            except UserStocksPersistError as exc:
+                logger.warning("save_user_stocks during copy-to-my: %s", exc)
+                reload_persisted = False
+                with app_state.market.user_stocks_lock:
+                    # API-7: conditional rollback — only remove entries this
+                    # request wrote that no concurrent mutation has replaced.
+                    if app_state.market.user_stocks_rev == rev_before:
+                        for sym, mkt, written_entry in written_entries:
+                            container = _get_stock_container(mkt)
+                            if container is not None and container.get(sym) == written_entry:
+                                container.pop(sym, None)
+                    else:
+                        reload_persisted = True
+                if reload_persisted:
+                    try:
+                        load_user_stocks(force=True)
+                    except Exception as reload_exc:
+                        logger.warning(
+                            "Failed to reload user stocks after copy-to-my rollback: %s", reload_exc
+                        )
+                return error_response(
+                    ErrorCode.FILE_ERROR,
+                    details={"reason": "銘柄設定の保存に失敗しました。再試行してください。"},
+                    status_code=503,
+                )
 
+        if added_symbols:
+            for sym, mkt, target_price, shares, fx_rate, resolved_name in added_symbols:
+                invalidate_stock_caches(sym)
+                ensure_stock_placeholder_in_caches(
+                    sym,
+                    resolved_name,
+                    mkt,
+                    shares=shares,
+                    avg_price=target_price,
+                    avg_fx_rate=fx_rate,
+                )
+
+            for sym, mkt, *_rest in added_symbols:
+                _common._sync_realtime_symbol(sym, mkt, register=True)
+
+            _common._announce_watchlist_state()
     if added_symbols:
-        for sym, mkt, target_price, shares, fx_rate, resolved_name in added_symbols:
-            invalidate_stock_caches(sym)
-            ensure_stock_placeholder_in_caches(
-                sym,
-                resolved_name,
-                mkt,
-                shares=shares,
-                avg_price=target_price,
-                avg_fx_rate=fx_rate,
-            )
-
-        for sym, mkt, *_rest in added_symbols:
-            _common._sync_realtime_symbol(sym, mkt, register=True)
-
-        _common._announce_watchlist_state()
         schedule_sync_all_stocks_now()
 
     message = f"{added_count} 銘柄をマイポートフォリオに反映しました"

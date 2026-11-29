@@ -45,7 +45,6 @@ from utils.caching import (
     get_cached,
 )
 from utils.env_helpers import _env_bool as _stocks_env_bool
-from utils.env_helpers import _is_testing as _stocks_is_testing
 from utils.normalization import (
     history_circuit_key,
     normalize_optional_number,
@@ -180,6 +179,16 @@ def _submit_async_history_fetch(
         )
         if raise_on_error:
             raise
+        return False
+
+
+def _stocks_is_testing() -> bool:
+    """Return True only for explicit test-mode flags (not MNS_SKIP_BOOTSTRAP)."""
+    if _stocks_env_bool("MNS_TESTING") or _stocks_env_bool("TESTING"):
+        return True
+    try:
+        return bool(current_app.config.get("TESTING"))
+    except RuntimeError:
         return False
 
 

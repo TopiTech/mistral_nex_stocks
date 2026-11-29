@@ -435,7 +435,18 @@ async function addStockViaExtension(base, symbol, market) {
       },
       ADD_STOCK_TIMEOUT_MS,
     );
-    const data = await res.json().catch(() => ({}));
+    const rawData = await res.json().catch((err) => {
+      if (err?.name === "TimeoutError" || err?.name === "AbortError") {
+        throw err;
+      }
+      return null;
+    });
+    const data =
+      rawData && typeof rawData === "object"
+        ? rawData
+        : res.ok
+          ? { ok: false, error: "バックエンド応答の解析に失敗しました" }
+          : {};
     // Only a rejected extension credential justifies spending another native
     // token read. A 403 for remote mode / untrusted origin / a missing
     // extension marker means the request itself is disallowed; refreshing the
@@ -1045,7 +1056,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               },
               SHUTDOWN_TIMEOUT_MS,
             );
-            const data = await res.json().catch(() => ({}));
+            const rawData = await res.json().catch((err) => {
+              if (err?.name === "TimeoutError" || err?.name === "AbortError") {
+                throw err;
+              }
+              return null;
+            });
+            const data =
+              rawData && typeof rawData === "object"
+                ? rawData
+                : res.ok
+                  ? { ok: false, error: "バックエンド応答の解析に失敗しました" }
+                  : {};
             if (!res.ok || data?.ok === false) {
               const rawError = String(data?.error || `HTTP ${res.status}`);
               // 現行バックエンドはトークン失敗を統一エラーエンベロープ

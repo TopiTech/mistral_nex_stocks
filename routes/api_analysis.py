@@ -2168,8 +2168,11 @@ def api_analyze_v2():
                             sc_int = 502
                     except Exception:
                         sc_int = 502
+                    err_details: dict[str, Any] = {"provider_error": sanitized_info}
+                    if "retry_after" in sanitized_info:
+                        err_details["retry_after"] = sanitized_info["retry_after"]
                     result_holder["error"] = ProviderAPIError(
-                        sanitized_err, status_code=sc_int, details=sanitized_info
+                        sanitized_err, status_code=sc_int, details=err_details
                     )
                     return
 
@@ -2199,8 +2202,11 @@ def api_analyze_v2():
                         "AIサービスエラー", err_msg
                     )
                     result_holder["result"] = result
+                    prov_err_details: dict[str, Any] = {"provider_error": prov_err}
+                    if "retry_after" in prov_err:
+                        prov_err_details["retry_after"] = prov_err["retry_after"]
                     result_holder["error"] = ProviderAPIError(
-                        err_msg, status_code=sc_int, details=prov_err
+                        err_msg, status_code=sc_int, details=prov_err_details
                     )
                     return
 

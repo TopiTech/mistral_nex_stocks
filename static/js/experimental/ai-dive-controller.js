@@ -159,6 +159,11 @@
       const modal = this.els.overlay;
       if (!modal) return;
 
+      if (this._abortController) {
+        this._abortController.abort();
+        this._abortController = null;
+      }
+
       if (!modal.contains(document.activeElement)) {
         this._returnFocusTarget = document.activeElement;
       }

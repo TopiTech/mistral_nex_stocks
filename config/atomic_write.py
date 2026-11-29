@@ -217,7 +217,7 @@ def _durable_write_json(path: Path, data: dict) -> None:
     """Write JSON to path with fsync durability before atomic replace."""
     import config_store
 
-    tmp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
     try:
         if config_store._is_windows():
             with open(tmp, "w", encoding="utf-8") as f:

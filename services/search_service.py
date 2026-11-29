@@ -328,7 +328,14 @@ def collect_symbol_research_context(
     return _compact_small_model_context(merged, limit=8, max_chars=2200)
 
 
-def collect_market_trending_titles(market="us", count=10, langsearch_api_key="", tavily_api_key=""):
+def collect_market_trending_titles(
+    market="us",
+    count=10,
+    langsearch_api_key="",
+    tavily_api_key="",
+    *,
+    force_refresh: bool = False,
+):
     """Retrieve trending market titles for UI display."""
     try:
         c = int(count)
@@ -336,6 +343,14 @@ def collect_market_trending_titles(market="us", count=10, langsearch_api_key="",
         c = 10
     capped = max(1, min(c, 15))
     strategy = _determine_search_strategy(tavily_api_key, langsearch_api_key)
+    if force_refresh:
+        return _get_market_trending_titles(
+            market,
+            strategy,
+            langsearch_api_key,
+            tavily_api_key,
+            force_refresh=True,
+        )[:capped]
     return _get_market_trending_titles(market, strategy, langsearch_api_key, tavily_api_key)[
         :capped
     ]
@@ -457,15 +472,21 @@ def _schedule_market_trends_refresh_async(
 
 
 def _get_market_trending_titles(
-    market: str, strategy: str, langsearch_api_key: str, tavily_api_key: str = ""
+    market: str,
+    strategy: str,
+    langsearch_api_key: str,
+    tavily_api_key: str = "",
+    *,
+    force_refresh: bool = False,
 ) -> list[str]:
     cache_key = _market_trends_cache_key(market, strategy)
-    cached = _get_cached_value(cache_key, duration=300, default=None)
+    if not force_refresh:
+        cached = _get_cached_value(cache_key, duration=300, default=None)
 
-    if isinstance(cached, list):
-        return cached
-    if isinstance(cached, str) and cached.strip():
-        return [t.strip() for t in re.split(r"[\n,、]+", cached) if t.strip()]
+        if isinstance(cached, list):
+            return cached
+        if isinstance(cached, str) and cached.strip():
+            return [t.strip() for t in re.split(r"[\n,、]+", cached) if t.strip()]
 
     logger.info(
         "Market trending cache miss, building synchronously: market=%s strategy=%s",

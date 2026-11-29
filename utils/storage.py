@@ -605,96 +605,118 @@ def load_user_stocks(force=False):
             )
         return
     try:
-        # Hold the internal lock for the whole read so a concurrent save_user_stocks()
-        # cannot swap the file under us mid-read (which would raise
-        # JSONDecodeError and force a corrupt-backup). The in-memory version
-        # counter is the authoritative "newer than cached" signal; mtime is a
-        # secondary hint only.
+        # Check revision/pending state under user_stocks_lock, then release the
+        # lock before cross-process file lock waits, keyring/Fernet I/O, and
+        # backup rotation so concurrent readers and SSE broadcasts are not stalled.
         with app_state.market.user_stocks_lock:
-            # Re-check under the same lock that save_user_stocks() uses to
-            # increment the counter.  The early check above is only an
-            # optimization: a save can start during the file-system work
-            # between that check and this acquisition, and publishing the
-            # pre-save disk snapshot here would revert the mutation the save
-            # is about to persist.
             if getattr(app_state.market, "user_stocks_save_pending", 0) > 0:
                 return
             if not force and app_state.market.user_stocks_rev == app_state.market.last_loaded_rev:
                 return
+            start_rev = app_state.market.user_stocks_rev
 
-            lock_file = user_stocks_path.with_suffix(".lock")
+        lock_file = user_stocks_path.with_suffix(".lock")
+        raw_data = _locked_read_user_stocks(lock_file)
+
+        if raw_data is _USER_STOCKS_READ_FAILED:
+            # MNS-005: The locked read above failed (e.g. temporary lock contention).
+            # Wait briefly and retry once before falling back to an unlocked read.
+            time.sleep(0.05)
             raw_data = _locked_read_user_stocks(lock_file)
-
             if raw_data is _USER_STOCKS_READ_FAILED:
-                # MNS-005: The locked read above failed (e.g. temporary lock contention).
-                # Wait briefly and retry once before falling back to an unlocked read.
-                time.sleep(0.05)
-                raw_data = _locked_read_user_stocks(lock_file)
-                if raw_data is _USER_STOCKS_READ_FAILED:
-                    logger.warning(
-                        "Locked read of user_stocks.json failed after retry; reading without lock as last resort"
-                    )
-                    try:
-                        with open(user_stocks_path, "r", encoding="utf-8") as f:
-                            raw_data = json.load(f)
-                    except (OSError, json.JSONDecodeError) as exc:
-                        logger.error("Unlocked read of user_stocks.json also failed: %s", exc)
-                        raw_data = _USER_STOCKS_READ_FAILED
-
-            if raw_data is _USER_STOCKS_READ_FAILED:
-                _mark_user_stocks_load_failure("Failed to read or parse user_stocks.json.")
-                return
-
-            if isinstance(raw_data, dict) and "scheme" in raw_data and "value" in raw_data:
-                _master_key = config_store.get_or_create_master_key()
-                unprotected = unprotect_data(
-                    raw_data, key_name="user_stocks", master_key=_master_key
+                logger.warning(
+                    "Locked read of user_stocks.json failed after retry; reading without lock as last resort"
                 )
-                if unprotected:
-                    try:
-                        data = json.loads(unprotected)
-                    except json.JSONDecodeError:
+                try:
+                    with open(user_stocks_path, "r", encoding="utf-8") as f:
+                        raw_data = json.load(f)
+                except (OSError, json.JSONDecodeError) as exc:
+                    logger.error("Unlocked read of user_stocks.json also failed: %s", exc)
+                    raw_data = _USER_STOCKS_READ_FAILED
+
+        if raw_data is _USER_STOCKS_READ_FAILED:
+            if (
+                getattr(app_state.market, "user_stocks_save_pending", 0) == 0
+                and app_state.market.user_stocks_rev == start_rev
+            ):
+                _mark_user_stocks_load_failure("Failed to read or parse user_stocks.json.")
+            return
+
+        if isinstance(raw_data, dict) and "scheme" in raw_data and "value" in raw_data:
+            _master_key = config_store.get_or_create_master_key()
+            unprotected = unprotect_data(
+                raw_data, key_name="user_stocks", master_key=_master_key
+            )
+            if unprotected:
+                try:
+                    data = json.loads(unprotected)
+                except json.JSONDecodeError:
+                    if (
+                        getattr(app_state.market, "user_stocks_save_pending", 0) == 0
+                        and app_state.market.user_stocks_rev == start_rev
+                    ):
                         _mark_user_stocks_load_failure(
                             "Decrypted user_stocks.json contains invalid JSON."
                         )
-                        return
-                else:
-                    # Decryption failed: DO NOT reset the in-memory lists to {}.
-                    # Wiping them would let a later save_user_stocks() persist an
-                    # empty set over the (backed-up) on-disk data, causing
-                    # irreversible loss of the user's portfolio. Instead we keep
-                    # the current in-memory state, flag the error, and abort the
-                    # load so the on-disk data remains recoverable.
+                    return
+            else:
+                # Decryption failed: DO NOT reset the in-memory lists to {}.
+                # Wiping them would let a later save_user_stocks() persist an
+                # empty set over the (backed-up) on-disk data, causing
+                # irreversible loss of the user's portfolio. Instead we keep
+                # the current in-memory state, flag the error, and abort the
+                # load so the on-disk data remains recoverable.
+                if (
+                    getattr(app_state.market, "user_stocks_save_pending", 0) == 0
+                    and app_state.market.user_stocks_rev == start_rev
+                ):
                     _mark_user_stocks_load_failure(
                         "Failed to decrypt user_stocks.json (master key / keyring mismatch?)."
                     )
-                    return
-            else:
-                data = raw_data
-
-            if not isinstance(data, dict):
-                _mark_user_stocks_load_failure("user_stocks.json root value must be a JSON object.")
                 return
+        else:
+            data = raw_data
 
-            # Reset any prior load error now that we read successfully.
-            app_state.market.user_stocks_load_error = False
+        if not isinstance(data, dict):
+            if (
+                getattr(app_state.market, "user_stocks_save_pending", 0) == 0
+                and app_state.market.user_stocks_rev == start_rev
+            ):
+                _mark_user_stocks_load_failure("user_stocks.json root value must be a JSON object.")
+            return
 
-            # A malformed section must not be normalized to {}: doing so would
-            # let the next save overwrite recoverable holdings with an empty map.
-            invalid_sections = [
-                section
-                for section in ("us", "jp", "idx")
-                if section in data and not isinstance(data.get(section), dict)
-            ]
-            if invalid_sections:
+        # A malformed section must not be normalized to {}: doing so would
+        # let the next save overwrite recoverable holdings with an empty map.
+        invalid_sections = [
+            section
+            for section in ("us", "jp", "idx")
+            if section in data and not isinstance(data.get(section), dict)
+        ]
+        if invalid_sections:
+            if (
+                getattr(app_state.market, "user_stocks_save_pending", 0) == 0
+                and app_state.market.user_stocks_rev == start_rev
+            ):
                 _mark_user_stocks_load_failure(
                     "user_stocks.json contains non-object portfolio sections: "
                     + ", ".join(invalid_sections)
                 )
+            return
+
+        us = data.get("us", {})
+        jp = _normalize_jp_holding_keys(data.get("jp", {}))
+        idx = _normalize_idx_holding_fields(data.get("idx", {}))
+        fx_rate = _coerce_positive_fx_rate(data.get("last_usdjpy_rate"))
+        fx_rate_ts = _coerce_fx_rate_timestamp(data.get("last_usdjpy_rate_ts"))
+
+        with app_state.market.user_stocks_lock:
+            if (
+                getattr(app_state.market, "user_stocks_save_pending", 0) > 0
+                or app_state.market.user_stocks_rev != start_rev
+            ):
                 return
-            us = data.get("us", {})
-            jp = _normalize_jp_holding_keys(data.get("jp", {}))
-            idx = _normalize_idx_holding_fields(data.get("idx", {}))
+            # Reset any prior load error now that we read successfully.
+            app_state.market.user_stocks_load_error = False
             # R17-06: load must preserve the live dict identity (clear/update
             # like save) so a handler holding an old reference does not
             # mutate a detached dict (lost update).
@@ -706,10 +728,7 @@ def load_user_stocks(force=False):
             app_state.market.user_idx.update(idx)
             snapshot_us_keys = list(us.keys())
             snapshot_jp_keys = list(jp.keys())
-            _update_market_usdjpy_rate(
-                _coerce_positive_fx_rate(data.get("last_usdjpy_rate")),
-                _coerce_fx_rate_timestamp(data.get("last_usdjpy_rate_ts")),
-            )
+            _update_market_usdjpy_rate(fx_rate, fx_rate_ts)
             app_state.market.last_loaded_rev = app_state.market.user_stocks_rev
         # register_symbols acquires yahoojp_scraper.lock which can deadlock
         # against _pts_worker_loop's yahoojp_scraper.lock -> user_stocks_lock
@@ -830,7 +849,7 @@ def _write_user_stocks_with_lock(
 
             fd = os.open(str(lock_file), os.O_CREAT | os.O_WRONLY, 0o600)
             locked = False
-            max_lock_retries = 5
+            max_lock_retries = 20
             try:
                 for attempt in range(max_lock_retries):
                     try:
@@ -839,7 +858,7 @@ def _write_user_stocks_with_lock(
                         break
                     except OSError as err:
                         if attempt < max_lock_retries - 1:
-                            time.sleep(0.05 * (attempt + 1))
+                            time.sleep(min(0.05 * (attempt + 1), 0.25))
                             continue
                         raise UserStocksPersistError(
                             f"user_stocks.json lock busy on Windows after {max_lock_retries} retries: {lock_file}"

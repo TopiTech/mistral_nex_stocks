@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import numbers
+from contextlib import nullcontext
 from typing import Any
 
 from flask import current_app, request
@@ -48,6 +49,11 @@ def require_sse_auth(req: Any) -> tuple[bool, str]:
 
 def save_user_stocks() -> None:
     return _storage_mod.save_user_stocks()
+
+
+def _user_stocks_mutation_lock() -> Any:
+    """Return the process-wide lock serializing watchlist/portfolio mutations."""
+    return getattr(app_state.market, "user_stocks_mutation_lock", None) or nullcontext()
 
 
 def is_market_open(market: str) -> bool:

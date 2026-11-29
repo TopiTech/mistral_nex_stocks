@@ -44,7 +44,7 @@ logger = logging.getLogger("bg.sync_worker")
 
 
 
-def _warm_payload_cache_from_disk() -> None:
+def _warm_payload_cache_from_disk(*, sync_current: bool = False) -> None:
     """Load cached stock payloads from disk into target cache on cold start or follower sync."""
     try:
         warmed_indices = False
@@ -57,8 +57,18 @@ def _warm_payload_cache_from_disk() -> None:
                         if isinstance(app_state.market.current_indices_cache, dict)
                         else {}
                     )
-                    app_state.market.current_indices_cache = {
+                    merged_indices = {
                         **existing_indices,
+                        **cached_indices,
+                    }
+                    app_state.market.current_indices_cache = merged_indices
+                    existing_target_indices = (
+                        app_state.market.target_indices_cache
+                        if isinstance(app_state.market.target_indices_cache, dict)
+                        else {}
+                    )
+                    app_state.market.target_indices_cache = {
+                        **existing_target_indices,
                         **cached_indices,
                     }
                 warmed_indices = True
@@ -69,6 +79,7 @@ def _warm_payload_cache_from_disk() -> None:
         load_fn = _get_app_bg_attr("load_user_stocks", load_user_stocks)
         load_fn(force=True)
         warmed = 0
+        pruned_any = False
         expected_keys: set[str] = set()
         for market in ("us", "jp", "idx"):
             user_map = {}
@@ -117,10 +128,40 @@ def _warm_payload_cache_from_disk() -> None:
 
                     _state._last_loaded_mtimes[key] = mtime
                     warmed += 1
-        if warmed > 0:
-            logger.info(
-                "Warmed/Updated %d stock payloads from disk cache (including defaults)", warmed
-            )
+
+            # Prune removed symbols from target_stocks_cache (and current_stocks_cache
+            # when reloading as a follower) so deleted watchlist entries do not linger.
+            with app_state.cache.sse_data_lock:
+                if isinstance(app_state.market.target_stocks_cache, dict):
+                    existing_target = app_state.market.target_stocks_cache.get(market)
+                    if isinstance(existing_target, list):
+                        filtered_target = [
+                            item
+                            for item in existing_target
+                            if not isinstance(item, dict)
+                            or item.get("symbol") in symbols_to_warm
+                        ]
+                        if len(filtered_target) != len(existing_target):
+                            app_state.market.target_stocks_cache[market] = filtered_target
+                            pruned_any = True
+                if sync_current and isinstance(app_state.market.current_stocks_cache, dict):
+                    existing_current = app_state.market.current_stocks_cache.get(market)
+                    if isinstance(existing_current, list):
+                        filtered_current = [
+                            item
+                            for item in existing_current
+                            if not isinstance(item, dict)
+                            or item.get("symbol") in symbols_to_warm
+                        ]
+                        if len(filtered_current) != len(existing_current):
+                            app_state.market.current_stocks_cache[market] = filtered_current
+                            pruned_any = True
+
+        if warmed > 0 or (sync_current and pruned_any):
+            if warmed > 0:
+                logger.info(
+                    "Warmed/Updated %d stock payloads from disk cache (including defaults)", warmed
+                )
 
             def _has_real_prices(stocks_cache: dict) -> bool:
                 for m in ("us", "jp", "idx"):
@@ -133,7 +174,11 @@ def _warm_payload_cache_from_disk() -> None:
                 current_empty = not any(
                     app_state.market.current_stocks_cache.get(m) for m in ("us", "jp", "idx")
                 )
-                if current_empty or not _has_real_prices(app_state.market.current_stocks_cache):
+                if (
+                    sync_current
+                    or current_empty
+                    or not _has_real_prices(app_state.market.current_stocks_cache)
+                ):
                     app_state.market.current_stocks_cache = copy.deepcopy(
                         app_state.market.target_stocks_cache
                     )
@@ -149,7 +194,7 @@ def _warm_payload_cache_from_disk() -> None:
             }
             _state._last_loaded_mtimes.clear()
             _state._last_loaded_mtimes.update(pruned_mtimes)
-        if warmed_indices or warmed > 0:
+        if warmed_indices or warmed > 0 or pruned_any:
             inval_fn = _get_app_bg_attr(
                 "_invalidate_sse_payload_cache", _invalidate_sse_payload_cache
             )

@@ -83,6 +83,7 @@ class MarketDataState:
         self.user_jp: dict[str, Any] = {}
         self.user_idx: dict[str, Any] = {}
         self.user_stocks_lock = threading.RLock()
+        self.user_stocks_mutation_lock = threading.RLock()
 
         self.last_usdjpy_rate = DEFAULT_USDJPY_RATE
         # R5: record the timestamp of the last USDJPY update so consumers can

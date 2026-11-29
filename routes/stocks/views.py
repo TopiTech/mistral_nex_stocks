@@ -324,51 +324,52 @@ def api_add_stock() -> Any:
             ErrorCode.INVALID_MARKET, details={"reason": mismatch}, status_code=400
         )
 
-    with app_state.market.user_stocks_lock:
-        rev_before = app_state.market.user_stocks_rev
-        container = _get_stock_container(market)
-        if container is None:
-            return error_response(ErrorCode.INVALID_MARKET)
-        if _stock_is_default_or_user(symbol, market) or any(
-            alias in container for alias in _stored_symbol_aliases(symbol, market)
-        ):
-            return error_response(ErrorCode.INVALID_INPUT, details={"reason": "既に追加済み"})
-        if not _watchlist_has_capacity(market):
-            return _watchlist_capacity_error(market)
-        container[symbol] = name
-
-    try:
-        save_user_stocks()
-    except UserStocksPersistError as exc:
-        reload_persisted = False
+    with _common._user_stocks_mutation_lock():
         with app_state.market.user_stocks_lock:
+            rev_before = app_state.market.user_stocks_rev
             container = _get_stock_container(market)
-            # API-7: conditional rollback — only undo this request's own write.
-            # An unconditional pop could discard a concurrent mutation
-            # committed between the persist attempt and this re-entry.
-            if app_state.market.user_stocks_rev == rev_before:
-                if container is not None and container.get(symbol) == name:
-                    container.pop(symbol, None)
-            else:
-                reload_persisted = True
-        if reload_persisted:
-            try:
-                load_user_stocks(force=True)
-            except Exception as reload_exc:
-                current_app.logger.warning(
-                    "Failed to reload user stocks after add rollback: %s", reload_exc
-                )
-        current_app.logger.error("Failed to persist added stock %s: %s", symbol, exc)
-        return error_response(
-            ErrorCode.FILE_ERROR,
-            details={"reason": "銘柄設定の保存に失敗しました。再試行してください。"},
-            status_code=503,
-        )
-    invalidate_stock_caches(symbol)
-    ensure_stock_placeholder_in_caches(symbol, name, market)
+            if container is None:
+                return error_response(ErrorCode.INVALID_MARKET)
+            if _stock_is_default_or_user(symbol, market) or any(
+                alias in container for alias in _stored_symbol_aliases(symbol, market)
+            ):
+                return error_response(ErrorCode.INVALID_INPUT, details={"reason": "既に追加済み"})
+            if not _watchlist_has_capacity(market):
+                return _watchlist_capacity_error(market)
+            container[symbol] = name
 
-    _common._announce_watchlist_state()
-    _common._sync_realtime_symbol(symbol, market, register=True)
+        try:
+            save_user_stocks()
+        except UserStocksPersistError as exc:
+            reload_persisted = False
+            with app_state.market.user_stocks_lock:
+                container = _get_stock_container(market)
+                # API-7: conditional rollback — only undo this request's own write.
+                # An unconditional pop could discard a concurrent mutation
+                # committed between the persist attempt and this re-entry.
+                if app_state.market.user_stocks_rev == rev_before:
+                    if container is not None and container.get(symbol) == name:
+                        container.pop(symbol, None)
+                else:
+                    reload_persisted = True
+            if reload_persisted:
+                try:
+                    load_user_stocks(force=True)
+                except Exception as reload_exc:
+                    current_app.logger.warning(
+                        "Failed to reload user stocks after add rollback: %s", reload_exc
+                    )
+            current_app.logger.error("Failed to persist added stock %s: %s", symbol, exc)
+            return error_response(
+                ErrorCode.FILE_ERROR,
+                details={"reason": "銘柄設定の保存に失敗しました。再試行してください。"},
+                status_code=503,
+            )
+        invalidate_stock_caches(symbol)
+        ensure_stock_placeholder_in_caches(symbol, name, market)
+
+        _common._announce_watchlist_state()
+        _common._sync_realtime_symbol(symbol, market, register=True)
     schedule_sync_all_stocks_now()
     return ok_response()
 
@@ -403,53 +404,54 @@ def api_delete_stock() -> Any:
     symbol = parsed["symbol"]
     storage_aliases = _stored_symbol_aliases(symbol, market)
 
-    with app_state.market.user_stocks_lock:
-        rev_before = app_state.market.user_stocks_rev
-        container = _get_stock_container(market)
-        if container is None:
-            return error_response(ErrorCode.INVALID_MARKET)
-        previous_values = {
-            stored_symbol: container.pop(stored_symbol)
-            for stored_symbol in storage_aliases
-            if stored_symbol in container
-        }
-
-    try:
-        save_user_stocks()
-    except UserStocksPersistError as exc:
-        reload_persisted = False
+    with _common._user_stocks_mutation_lock():
         with app_state.market.user_stocks_lock:
+            rev_before = app_state.market.user_stocks_rev
             container = _get_stock_container(market)
-            if app_state.market.user_stocks_rev == rev_before:
-                if container is not None:
-                    # API-7: restore only keys a concurrent request has not
-                    # rewritten since this request removed them.
-                    for stored_symbol, previous in previous_values.items():
-                        if stored_symbol not in container:
-                            container[stored_symbol] = previous
-            else:
-                reload_persisted = True
-        if reload_persisted:
-            try:
-                load_user_stocks(force=True)
-            except Exception as reload_exc:
-                current_app.logger.warning(
-                    "Failed to reload user stocks after delete rollback: %s", reload_exc
-                )
-        current_app.logger.error("Failed to persist deleted stock %s: %s", symbol, exc)
-        return error_response(
-            ErrorCode.FILE_ERROR,
-            details={"reason": "銘柄設定の保存に失敗しました。再試行してください。"},
-            status_code=503,
-        )
-    for stored_symbol in storage_aliases:
-        invalidate_stock_caches(stored_symbol)
-        remove_stock_from_caches(stored_symbol, market)
+            if container is None:
+                return error_response(ErrorCode.INVALID_MARKET)
+            previous_values = {
+                stored_symbol: container.pop(stored_symbol)
+                for stored_symbol in storage_aliases
+                if stored_symbol in container
+            }
 
-    for stored_symbol in storage_aliases:
-        _common._sync_realtime_symbol(stored_symbol, market, register=False)
+        try:
+            save_user_stocks()
+        except UserStocksPersistError as exc:
+            reload_persisted = False
+            with app_state.market.user_stocks_lock:
+                container = _get_stock_container(market)
+                if app_state.market.user_stocks_rev == rev_before:
+                    if container is not None:
+                        # API-7: restore only keys a concurrent request has not
+                        # rewritten since this request removed them.
+                        for stored_symbol, previous in previous_values.items():
+                            if stored_symbol not in container:
+                                container[stored_symbol] = previous
+                else:
+                    reload_persisted = True
+            if reload_persisted:
+                try:
+                    load_user_stocks(force=True)
+                except Exception as reload_exc:
+                    current_app.logger.warning(
+                        "Failed to reload user stocks after delete rollback: %s", reload_exc
+                    )
+            current_app.logger.error("Failed to persist deleted stock %s: %s", symbol, exc)
+            return error_response(
+                ErrorCode.FILE_ERROR,
+                details={"reason": "銘柄設定の保存に失敗しました。再試行してください。"},
+                status_code=503,
+            )
+        for stored_symbol in storage_aliases:
+            invalidate_stock_caches(stored_symbol)
+            remove_stock_from_caches(stored_symbol, market)
 
-    _common._announce_watchlist_state()
+        for stored_symbol in storage_aliases:
+            _common._sync_realtime_symbol(stored_symbol, market, register=False)
+
+        _common._announce_watchlist_state()
     schedule_sync_all_stocks_now()
     return ok_response()
 
@@ -551,52 +553,53 @@ def api_add_stock_ext() -> Any:
             ErrorCode.INVALID_MARKET, details={"reason": mismatch}, status_code=400
         )
 
-    with app_state.market.user_stocks_lock:
-        rev_before = app_state.market.user_stocks_rev
-        container = _get_stock_container(market)
-        if container is None:
-            return error_response(ErrorCode.INVALID_MARKET)
-        if _stock_is_default_or_user(symbol, market) or any(
-            alias in container for alias in _stored_symbol_aliases(symbol, market)
-        ):
-            return ok_response(
-                {"message": f"{symbol} already exists in {market}", "already_exists": True}
-            )
-        if not _watchlist_has_capacity(market):
-            return _watchlist_capacity_error(market)
-        name = parsed["name"] or _stock_display_name(symbol, market)
-        container[symbol] = name
-
-    try:
-        save_user_stocks()
-    except UserStocksPersistError as exc:
-        reload_persisted = False
+    with _common._user_stocks_mutation_lock():
         with app_state.market.user_stocks_lock:
+            rev_before = app_state.market.user_stocks_rev
             container = _get_stock_container(market)
-            # API-7: conditional rollback — never clobber a concurrent write.
-            if app_state.market.user_stocks_rev == rev_before:
-                if container is not None and container.get(symbol) == name:
-                    container.pop(symbol, None)
-            else:
-                reload_persisted = True
-        if reload_persisted:
-            try:
-                load_user_stocks(force=True)
-            except Exception as reload_exc:
-                current_app.logger.warning(
-                    "Failed to reload user stocks after extension add rollback: %s", reload_exc
+            if container is None:
+                return error_response(ErrorCode.INVALID_MARKET)
+            if _stock_is_default_or_user(symbol, market) or any(
+                alias in container for alias in _stored_symbol_aliases(symbol, market)
+            ):
+                return ok_response(
+                    {"message": f"{symbol} already exists in {market}", "already_exists": True}
                 )
-        current_app.logger.error("Failed to persist extension-added stock %s: %s", symbol, exc)
-        return error_response(
-            ErrorCode.FILE_ERROR,
-            details={"reason": "銘柄設定の保存に失敗しました。再試行してください。"},
-            status_code=503,
-        )
-    invalidate_stock_caches(symbol)
-    ensure_stock_placeholder_in_caches(symbol, name, market)
+            if not _watchlist_has_capacity(market):
+                return _watchlist_capacity_error(market)
+            name = parsed["name"] or _stock_display_name(symbol, market)
+            container[symbol] = name
 
-    _common._announce_watchlist_state()
-    _common._sync_realtime_symbol(symbol, market, register=True)
+        try:
+            save_user_stocks()
+        except UserStocksPersistError as exc:
+            reload_persisted = False
+            with app_state.market.user_stocks_lock:
+                container = _get_stock_container(market)
+                # API-7: conditional rollback — never clobber a concurrent write.
+                if app_state.market.user_stocks_rev == rev_before:
+                    if container is not None and container.get(symbol) == name:
+                        container.pop(symbol, None)
+                else:
+                    reload_persisted = True
+            if reload_persisted:
+                try:
+                    load_user_stocks(force=True)
+                except Exception as reload_exc:
+                    current_app.logger.warning(
+                        "Failed to reload user stocks after extension add rollback: %s", reload_exc
+                    )
+            current_app.logger.error("Failed to persist extension-added stock %s: %s", symbol, exc)
+            return error_response(
+                ErrorCode.FILE_ERROR,
+                details={"reason": "銘柄設定の保存に失敗しました。再試行してください。"},
+                status_code=503,
+            )
+        invalidate_stock_caches(symbol)
+        ensure_stock_placeholder_in_caches(symbol, name, market)
+
+        _common._announce_watchlist_state()
+        _common._sync_realtime_symbol(symbol, market, register=True)
     schedule_sync_all_stocks_now()
     return ok_response({"message": f"Added {symbol} to {market}"})
 
@@ -613,90 +616,91 @@ def api_reset_stocks() -> Any:
             status_code=403,
         )
 
-    with app_state.market.user_stocks_lock:
-        rev_before = app_state.market.user_stocks_rev
-        previous_us = dict(app_state.market.user_us)
-        previous_jp = dict(app_state.market.user_jp)
-        previous_idx = dict(app_state.market.user_idx)
-        app_state.market.user_us.clear()
-        app_state.market.user_jp.clear()
-        app_state.market.user_idx.clear()
-
-    try:
-        save_user_stocks()
-    except UserStocksPersistError as exc:
-        reload_persisted = False
+    with _common._user_stocks_mutation_lock():
         with app_state.market.user_stocks_lock:
-            # API-7: a concurrent mutation may have persisted after this
-            # reset's snapshot. A plain merge resurrected symbols that a
-            # concurrent delete had already removed; only restore the
-            # pre-reset dicts when no other save committed in the meantime.
-            # Otherwise the on-disk state is authoritative, so reload it.
-            if app_state.market.user_stocks_rev == rev_before:
-                for target_dict, prev_dict in (
-                    (app_state.market.user_us, previous_us),
-                    (app_state.market.user_jp, previous_jp),
-                    (app_state.market.user_idx, previous_idx),
-                ):
-                    merged = {**prev_dict, **target_dict}
-                    target_dict.clear()
-                    target_dict.update(merged)
-            else:
-                reload_persisted = True
-        if reload_persisted:
-            try:
-                load_user_stocks(force=True)
-            except Exception as reload_exc:
-                current_app.logger.warning(
-                    "Failed to reload user stocks after reset rollback: %s", reload_exc
-                )
-        current_app.logger.error("Failed to persist stock reset: %s", exc)
-        return error_response(
-            ErrorCode.FILE_ERROR,
-            details={"reason": "銘柄設定の保存に失敗しました。再試行してください。"},
-            status_code=503,
-        )
+            rev_before = app_state.market.user_stocks_rev
+            previous_us = dict(app_state.market.user_us)
+            previous_jp = dict(app_state.market.user_jp)
+            previous_idx = dict(app_state.market.user_idx)
+            app_state.market.user_us.clear()
+            app_state.market.user_jp.clear()
+            app_state.market.user_idx.clear()
 
-    with app_state.cache.sse_data_lock:
-        app_state.market.current_stocks_cache = {"us": [], "jp": [], "idx": []}
-        app_state.market.target_stocks_cache = {"us": [], "jp": [], "idx": []}
-        app_state.market.current_indices_cache = {}
-        app_state.market.target_indices_cache = {}
-        mark_fn = getattr(app_state.market, "mark_watchlist_removed", None)
-        clear_fn = getattr(app_state.market, "clear_watchlist_removed", None)
+        try:
+            save_user_stocks()
+        except UserStocksPersistError as exc:
+            reload_persisted = False
+            with app_state.market.user_stocks_lock:
+                # API-7: a concurrent mutation may have persisted after this
+                # reset's snapshot. A plain merge resurrected symbols that a
+                # concurrent delete had already removed; only restore the
+                # pre-reset dicts when no other save committed in the meantime.
+                # Otherwise the on-disk state is authoritative, so reload it.
+                if app_state.market.user_stocks_rev == rev_before:
+                    for target_dict, prev_dict in (
+                        (app_state.market.user_us, previous_us),
+                        (app_state.market.user_jp, previous_jp),
+                        (app_state.market.user_idx, previous_idx),
+                    ):
+                        merged = {**prev_dict, **target_dict}
+                        target_dict.clear()
+                        target_dict.update(merged)
+                else:
+                    reload_persisted = True
+            if reload_persisted:
+                try:
+                    load_user_stocks(force=True)
+                except Exception as reload_exc:
+                    current_app.logger.warning(
+                        "Failed to reload user stocks after reset rollback: %s", reload_exc
+                    )
+            current_app.logger.error("Failed to persist stock reset: %s", exc)
+            return error_response(
+                ErrorCode.FILE_ERROR,
+                details={"reason": "銘柄設定の保存に失敗しました。再試行してください。"},
+                status_code=503,
+            )
+
+        with app_state.cache.sse_data_lock:
+            app_state.market.current_stocks_cache = {"us": [], "jp": [], "idx": []}
+            app_state.market.target_stocks_cache = {"us": [], "jp": [], "idx": []}
+            app_state.market.current_indices_cache = {}
+            app_state.market.target_indices_cache = {}
+            mark_fn = getattr(app_state.market, "mark_watchlist_removed", None)
+            clear_fn = getattr(app_state.market, "clear_watchlist_removed", None)
+            for market, previous in (
+                ("us", previous_us),
+                ("jp", previous_jp),
+                ("idx", previous_idx),
+            ):
+                defaults = _common._default_stock_names(market)
+                if callable(mark_fn):
+                    for symbol in previous:
+                        if not any(
+                            alias in defaults for alias in _stored_symbol_aliases(symbol, market)
+                        ):
+                            mark_fn(symbol, market)
+                if callable(clear_fn):
+                    for default_sym in defaults:
+                        clear_fn(default_sym, market)
         for market, previous in (
             ("us", previous_us),
             ("jp", previous_jp),
             ("idx", previous_idx),
         ):
             defaults = _common._default_stock_names(market)
-            if callable(mark_fn):
-                for symbol in previous:
-                    if not any(
-                        alias in defaults for alias in _stored_symbol_aliases(symbol, market)
-                    ):
-                        mark_fn(symbol, market)
-            if callable(clear_fn):
-                for default_sym in defaults:
-                    clear_fn(default_sym, market)
-    for market, previous in (
-        ("us", previous_us),
-        ("jp", previous_jp),
-        ("idx", previous_idx),
-    ):
-        defaults = _common._default_stock_names(market)
-        for symbol in previous:
-            if not any(
-                alias in defaults for alias in _stored_symbol_aliases(symbol, market)
-            ):
-                _common._sync_realtime_symbol(symbol, market, register=False)
-                invalidate_stock_caches(symbol)
-    try:
-        app_state.payload_disk_cache.delete("indices_cache")
-    except Exception as exc:
-        current_app.logger.debug("Failed to delete indices_cache from disk cache: %s", exc)
-    clear_cache_prefix("stocks")
-    _common._announce_watchlist_state()
+            for symbol in previous:
+                if not any(
+                    alias in defaults for alias in _stored_symbol_aliases(symbol, market)
+                ):
+                    _common._sync_realtime_symbol(symbol, market, register=False)
+                    invalidate_stock_caches(symbol)
+        try:
+            app_state.payload_disk_cache.delete("indices_cache")
+        except Exception as exc:
+            current_app.logger.debug("Failed to delete indices_cache from disk cache: %s", exc)
+        clear_cache_prefix("stocks")
+        _common._announce_watchlist_state()
     schedule_sync_all_stocks_now()
     # "ok" keeps the unified success envelope; "success" is retained for the
     # existing frontend/settings.js and test consumers.

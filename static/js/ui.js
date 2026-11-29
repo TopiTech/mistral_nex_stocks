@@ -3102,6 +3102,11 @@ function openAiDrawer(symbol, name, market) {
 }
 
 function closeAiDrawer() {
+  aiDrawerSendGeneration += 1;
+  if (aiDrawerAbortController) {
+    aiDrawerAbortController.abort();
+    aiDrawerAbortController = null;
+  }
   const overlay = document.getElementById("ai-drawer-overlay");
   if (overlay && !overlay.classList.contains("hidden")) {
     if (overlay.contains(document.activeElement)) {
@@ -3518,6 +3523,9 @@ function initStockDetailDrawerEvents() {
     chartContent?.removeAttribute("hidden");
     aiContent?.classList.add("hidden");
     aiContent?.setAttribute("hidden", "");
+    chartContent?.querySelectorAll("canvas").forEach((canvas) => {
+      chartInstances.get(canvas)?.resize();
+    });
     chartTabBtn?.focus();
   }
 
@@ -3693,6 +3701,18 @@ function openStockDetailDrawer(stock, wrapper) {
 
   const chartContent = document.getElementById("drawerTabChartContent");
   const aiContent = document.getElementById("drawerTabAiContent");
+  const chartTabBtn = document.getElementById("drawerTabChartBtn");
+  const aiTabBtn = document.getElementById("drawerTabAiBtn");
+  chartTabBtn?.classList.add("active");
+  chartTabBtn?.setAttribute("aria-selected", "true");
+  chartTabBtn?.setAttribute("tabindex", "0");
+  aiTabBtn?.classList.remove("active");
+  aiTabBtn?.setAttribute("aria-selected", "false");
+  aiTabBtn?.setAttribute("tabindex", "-1");
+  chartContent?.classList.remove("hidden");
+  chartContent?.removeAttribute("hidden");
+  aiContent?.classList.add("hidden");
+  aiContent?.setAttribute("hidden", "");
 
   const detailPanel = wrapper ? wrapper.querySelector(".detail-panel") : null;
 

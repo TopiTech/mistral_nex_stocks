@@ -339,7 +339,6 @@ function handleUrlSearchParam() {
   const searchInput = DOM.get("searchInput");
   if (searchInput) {
     searchInput.value = qParam;
-    setTimeout(() => searchStocks(), 500);
   }
 
   // Deep links from the browser extension must open the requested card, not
@@ -351,6 +350,7 @@ function handleUrlSearchParam() {
   const deepLinkGeneration = (handleUrlSearchParam._generation || 0) + 1;
   handleUrlSearchParam._generation = deepLinkGeneration;
   let attempts = 0;
+  let fallbackSearchTriggered = false;
   const openRequestedCard = () => {
     if (handleUrlSearchParam._generation !== deepLinkGeneration) return;
     attempts += 1;
@@ -371,6 +371,11 @@ function handleUrlSearchParam() {
       const key = makeStockKey(stock.market, stock.symbol);
       const wrapper = findWrapperByStockKey(key);
       if (wrapper) {
+        if (stock.market && typeof setActiveTab === "function") {
+          setActiveTab(stock.market);
+        }
+        const searchResults = DOM.get("searchResults");
+        if (searchResults) searchResults.style.display = "none";
         // The inline detail-panel is permanently hidden by CSS
         // (.detail-panel { display:none !important }); the detail drawer is
         // the real detail UI, so deep links must open the drawer — same path
@@ -379,6 +384,10 @@ function handleUrlSearchParam() {
         wrapper.scrollIntoView({ behavior: "smooth", block: "nearest" });
         return;
       }
+    }
+    if (attempts === 2 && !fallbackSearchTriggered && searchInput) {
+      fallbackSearchTriggered = true;
+      searchStocks();
     }
     if (attempts < 40) setTimeout(openRequestedCard, 250);
   };
@@ -437,24 +446,101 @@ async function initializeApp() {
   handleUrlSearchParam();
 }
 
+let _portfolioSnapshotGeneration = 0;
+let _portfolioSnapshotAbortController = null;
+
+function invalidatePendingPortfolioSnapshot() {
+  _portfolioSnapshotGeneration += 1;
+  if (_portfolioSnapshotAbortController) {
+    _portfolioSnapshotAbortController.abort();
+    _portfolioSnapshotAbortController = null;
+  }
+}
+
 async function loadPortfolioSnapshot() {
+  invalidatePendingPortfolioSnapshot();
+  const requestGeneration = _portfolioSnapshotGeneration;
+  const controller = new AbortController();
+  _portfolioSnapshotAbortController = controller;
   try {
     const { data } = await apiFetch(
       "/api/stocks/portfolio/snapshot",
-      { method: "POST" },
+      { method: "POST", signal: controller.signal },
       { showToast: false },
     );
+    if (
+      requestGeneration !== _portfolioSnapshotGeneration ||
+      controller.signal.aborted
+    ) {
+      return;
+    }
     if (!data?.stocks) return;
-    state.updateStocks(
-      mergeStocksWithExistingHistory(data.stocks, state.stocks, false, {
-        preserveLiveQuotes: true,
-      }),
-    );
+
+    const currentStocks = state.stocks;
+    const hasCurrentStocks =
+      currentStocks &&
+      ["us", "jp", "idx"].some(
+        (m) => Array.isArray(currentStocks[m]) && currentStocks[m].length > 0,
+      );
+
+    if (!hasCurrentStocks) {
+      state.updateStocks(
+        mergeStocksWithExistingHistory(data.stocks, currentStocks, false, {
+          preserveLiveQuotes: true,
+        }),
+      );
+    } else {
+      // Merge only portfolio holding fields onto the current live stock list
+      // so concurrent add/delete/SSE updates are never overwritten by a stale
+      // full snapshot.
+      const mergedByMarket = { us: [], jp: [], idx: [] };
+      const portfolioFields = [
+        "shares",
+        "avg_price",
+        "avg_fx_rate",
+        "portfolio_value",
+        "portfolio_pl",
+      ];
+      for (const market of ["us", "jp", "idx"]) {
+        const snapRows = Array.isArray(data.stocks[market])
+          ? data.stocks[market]
+          : [];
+        const snapBySymbol = new Map();
+        for (const row of snapRows) {
+          if (row && typeof row.symbol === "string") {
+            snapBySymbol.set(row.symbol, row);
+          }
+        }
+        const curRows = Array.isArray(currentStocks[market])
+          ? currentStocks[market]
+          : [];
+        mergedByMarket[market] = curRows.map((cur) => {
+          if (!cur || typeof cur.symbol !== "string") return cur;
+          const snap = snapBySymbol.get(cur.symbol);
+          if (!snap) return cur;
+          const updated = { ...cur };
+          for (const field of portfolioFields) {
+            if (Object.prototype.hasOwnProperty.call(snap, field)) {
+              updated[field] = snap[field];
+            }
+          }
+          return updated;
+        });
+      }
+      state.updateStocks(mergedByMarket);
+    }
     if (document.querySelector(".tab.active")?.id === "tab-portfolio") {
       renderPortfolio();
     }
   } catch (error) {
+    if (error?.name === "AbortError" || controller.signal.aborted) {
+      return;
+    }
     logger.warn("Failed to load portfolio snapshot:", error);
+  } finally {
+    if (_portfolioSnapshotAbortController === controller) {
+      _portfolioSnapshotAbortController = null;
+    }
   }
 }
 

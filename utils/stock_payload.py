@@ -772,13 +772,24 @@ def _is_finite_market_number(value: Any, *, positive: bool = False) -> bool:
     return num > 0 if positive else True
 
 
-def _build_portfolio_metrics(shares, avg_price, avg_fx_rate, currency, current_price):
+def _build_portfolio_metrics(
+    shares,
+    avg_price,
+    avg_fx_rate,
+    currency,
+    current_price,
+    *,
+    usdjpy_rate: float | None = None,
+):
     """Calculate portfolio value and P&L in JPY."""
     portfolio_val_raw = shares * current_price
     portfolio_pl_raw = (current_price - avg_price) * shares
 
     if currency == "USD":
-        current_fx, _ = get_current_usdjpy_rate(default_rate=DEFAULT_USDJPY_RATE)
+        if usdjpy_rate is not None:
+            current_fx = usdjpy_rate
+        else:
+            current_fx, _ = get_current_usdjpy_rate(default_rate=DEFAULT_USDJPY_RATE)
         value_jpy = portfolio_val_raw * current_fx
         cost_jpy = (shares * avg_price) * (avg_fx_rate if avg_fx_rate is not None else current_fx)
         pl_jpy = value_jpy - cost_jpy
@@ -833,9 +844,6 @@ def build_stock_payload(
         if price_fmt is None:
             return None
 
-        df = hist.copy()
-        df["MA5"] = df["Close"].rolling(window=5, min_periods=1).mean()
-        df["MA25"] = df["Close"].rolling(window=25, min_periods=1).mean()
         # Lightweight payloads (heatmap / screener rows) do not consume the
         # chart/OHLC series: building them converts the whole DataFrame into
         # Python dicts on every background sync cycle (365 rows x symbol count).
@@ -844,6 +852,9 @@ def build_stock_payload(
         if lightweight:
             chart, ohlc_data = [], []
         else:
+            df = hist.copy()
+            df["MA5"] = df["Close"].rolling(window=5, min_periods=1).mean()
+            df["MA25"] = df["Close"].rolling(window=25, min_periods=1).mean()
             chart, ohlc_data = _build_chart_ohlc_data(df)
 
         market_state = "REGULAR" if is_market_open(market) else "CLOSED"
@@ -1028,7 +1039,13 @@ def _strip_portfolio_fields(row: Any) -> Any:
     return sanitized
 
 
-def _attach_portfolio_fields(row: Any, holding: Any, market: str | None = None) -> Any:
+def _attach_portfolio_fields(
+    row: Any,
+    holding: Any,
+    market: str | None = None,
+    *,
+    usdjpy_rate: float | None = None,
+) -> Any:
     """Merge encrypted in-memory holdings into a market-data row."""
     if not isinstance(row, dict):
         return row
@@ -1051,7 +1068,12 @@ def _attach_portfolio_fields(row: Any, holding: Any, market: str | None = None) 
         current_price = 0.0
     currency = str(merged.get("currency") or "JPY")
     portfolio_value, portfolio_pl = _build_portfolio_metrics(
-        shares, avg_price, avg_fx_rate, currency, current_price
+        shares,
+        avg_price,
+        avg_fx_rate,
+        currency,
+        current_price,
+        usdjpy_rate=usdjpy_rate,
     )
     merged["portfolio_value"] = portfolio_value
     merged["portfolio_pl"] = portfolio_pl
@@ -1090,16 +1112,19 @@ def _resolve_stocks_for_response(*, include_portfolio: bool = False, real_data_o
     """
     empty: dict[str, list[Any]] = {"us": [], "jp": [], "idx": []}
     holdings: dict[str, dict[str, Any]] = {"us": {}, "jp": {}, "idx": {}}
+    resolved_usdjpy_rate: float | None = None
     if include_portfolio:
-        # Snapshot holdings before taking the SSE cache lock. Other write paths
-        # acquire user_stocks_lock before sse_data_lock, so avoiding nested locks
-        # here preserves a single lock order and prevents deadlocks.
+        # Snapshot holdings and FX rate BEFORE taking sse_data_lock.
+        # get_current_usdjpy_rate() may consult realtime_market_engine.store_lock
+        # or stock_disk_cache; resolving it once here preserves lock ordering
+        # and avoids disk I/O under sse_data_lock.
         with app_state.market.user_stocks_lock:
             holdings = {
                 "us": copy.deepcopy(app_state.market.user_us),
                 "jp": copy.deepcopy(app_state.market.user_jp),
                 "idx": copy.deepcopy(app_state.market.user_idx),
             }
+        resolved_usdjpy_rate, _ = get_current_usdjpy_rate(default_rate=DEFAULT_USDJPY_RATE)
     with app_state.cache.sse_data_lock:
         current = (
             app_state.market.current_stocks_cache
@@ -1130,7 +1155,14 @@ def _resolve_stocks_for_response(*, include_portfolio: bool = False, real_data_o
                         symbol = row.get("symbol")
                         if isinstance(symbol, str):
                             holding = market_holdings.get(symbol)
-                    portfolio_rows.append(_attach_portfolio_fields(row, holding, market=market))
+                    portfolio_rows.append(
+                        _attach_portfolio_fields(
+                            row,
+                            holding,
+                            market=market,
+                            usdjpy_rate=resolved_usdjpy_rate,
+                        )
+                    )
                 resolved[market] = portfolio_rows
             else:
                 resolved[market] = [_strip_portfolio_fields(row) for row in rows]
@@ -1198,7 +1230,12 @@ def _resolve_stocks_for_response(*, include_portfolio: bool = False, real_data_o
                                     )
                                     cur = str(r_copy.get("currency") or "JPY")
                                     p_val, p_pl = _build_portfolio_metrics(
-                                        sh, ap, afx, cur, float(rt_info["price"])
+                                        sh,
+                                        ap,
+                                        afx,
+                                        cur,
+                                        float(rt_info["price"]),
+                                        usdjpy_rate=resolved_usdjpy_rate,
                                     )
                                     r_copy["portfolio_value"] = p_val
                                     r_copy["portfolio_pl"] = p_pl

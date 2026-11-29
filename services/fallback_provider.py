@@ -714,6 +714,30 @@ class Nikkei225JPProvider(_CurlCffiSessionProvider):
             return True
         return False
 
+    _MAX_STALE_ON_ERROR_SEC = 300.0
+
+    def _stale_adr_cache_on_error(self, max_age: float) -> dict[str, list[str]]:
+        if max_age <= 0:
+            return {}
+        with self._cache_lock:
+            if (
+                self._adr_cache
+                and (time.time() - self._adr_cache_time) <= self._MAX_STALE_ON_ERROR_SEC
+            ):
+                return self._adr_cache
+        return {}
+
+    def _stale_index_cache_on_error(self, max_age: float) -> dict[int, list[str]]:
+        if max_age <= 0:
+            return {}
+        with self._cache_lock:
+            if (
+                self._index_cache
+                and (time.time() - self._index_cache_time) <= self._MAX_STALE_ON_ERROR_SEC
+            ):
+                return self._index_cache
+        return {}
+
     def _refresh_adr_cache(
         self, client: Any, is_session: bool, max_age: float = 10.0
     ) -> dict[str, list[str]]:
@@ -723,6 +747,7 @@ class Nikkei225JPProvider(_CurlCffiSessionProvider):
                 return self._adr_cache
 
         resp: Any = None
+        refreshed = False
         try:
             resp = (
                 client.get(self.ADR_ALL_URL, timeout=6.0)
@@ -730,7 +755,7 @@ class Nikkei225JPProvider(_CurlCffiSessionProvider):
                 else client.get(self.ADR_ALL_URL, impersonate="chrome120", timeout=6.0)
             )
             if self._report_http_block(resp):
-                return self._adr_cache
+                return self._stale_adr_cache_on_error(max_age)
             if resp.status_code == 200:
                 text = (
                     resp.text
@@ -742,13 +767,16 @@ class Nikkei225JPProvider(_CurlCffiSessionProvider):
                     with self._cache_lock:
                         self._adr_cache = cache
                         self._adr_cache_time = time.time()
+                    refreshed = True
         except Exception as exc:
             logger.debug("Nikkei225JPProvider failed fetching _adr_all.js: %s", exc)
         finally:
             close_response_quietly(resp)
 
-        with self._cache_lock:
-            return self._adr_cache
+        if refreshed:
+            with self._cache_lock:
+                return self._adr_cache
+        return self._stale_adr_cache_on_error(max_age)
 
     def _refresh_index_cache(
         self, client: Any, is_session: bool, max_age: float = 10.0
@@ -808,9 +836,9 @@ class Nikkei225JPProvider(_CurlCffiSessionProvider):
             with self._cache_lock:
                 self._index_cache = cache
                 self._index_cache_time = time.time()
+                return self._index_cache
 
-        with self._cache_lock:
-            return self._index_cache
+        return self._stale_index_cache_on_error(max_age)
 
     def get_latest_quote(self, symbol: str) -> dict | None:
         if _is_scraper_blocked():

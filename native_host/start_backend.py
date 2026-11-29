@@ -285,7 +285,8 @@ def get_backend_verification(port: int | None = None) -> bool | None:
     except (OSError, TypeError, ValueError):
         return False
     identity = _pid_is_backend_process(pid)
-    if identity is False:
+    stale_pid = identity is False and not is_running(pid)
+    if identity is False and not stale_pid:
         return False
     if identity is None:
         return None
@@ -309,6 +310,16 @@ def get_backend_verification(port: int | None = None) -> bool | None:
         if connection_pid is None:
             unknown_owner = True
             continue
+        if stale_pid:
+            # Stale .backend.pid from an earlier crash/kill: verify the live
+            # listener directly so a manually restarted backend is not blocked.
+            listener_identity = _pid_is_backend_process(connection_pid)
+            if listener_identity is True:
+                return True
+            if listener_identity is None:
+                unknown_owner = True
+                continue
+            return False
         if connection_pid == pid:
             return True
         # Accept a verified app.py descendant of the recorded PID: venv

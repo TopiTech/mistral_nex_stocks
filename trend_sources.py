@@ -520,7 +520,11 @@ def _request_json(
         if body_bytes is not None:
             encoding = getattr(response, "encoding", None)
             enc = encoding if isinstance(encoding, str) and encoding else "utf-8"
-            data = json.loads(body_bytes.decode(enc, errors="replace"))
+            try:
+                decoded = body_bytes.decode(enc, errors="replace")
+            except LookupError:
+                decoded = body_bytes.decode("utf-8", errors="replace")
+            data = json.loads(decoded)
         else:
             data = response.json()
         return data if isinstance(data, dict) else {}
@@ -688,6 +692,8 @@ def _trend_queries_for_keyword(keyword: str, market: str, limit: int = 5) -> lis
             time.sleep(delay)
 
         with _GOOGLE_TRENDS_CLIENT_CALL_LOCK:
+            if _is_collection_deadline_exceeded():
+                return []
             pytrends = _google_trends_client(market)
             suggestions = pytrends.suggestions(keyword) or []
             out: list[str] = []
@@ -698,6 +704,9 @@ def _trend_queries_for_keyword(keyword: str, market: str, limit: int = 5) -> lis
                         out.append(title)
                     if len(out) >= limit:
                         return out
+
+                if _is_collection_deadline_exceeded():
+                    return out[:limit]
 
                 try:
                     market_key = _market_key(market)

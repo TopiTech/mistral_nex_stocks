@@ -355,10 +355,12 @@ def save_api_credentials(
             raise RuntimeError(
                 "Refusing to save API credentials while configuration is corrupted or unreadable."
             )
+        previous_cfg = copy.deepcopy(cfg)
+        saved_config = False
         # R17-07: os.environ is mutated AFTER save_config() commits. Snapshot
         # the env values it is about to touch so a failure mid-loop can be
-        # rolled back together with the secret storage, instead of leaving
-        # config new / environ partially old.
+        # rolled back together with the secret storage and config.json,
+        # instead of leaving config new / environ or secret storage old.
         _snapshot_env = {
             env: os.environ.get(env) for env in _ENV_VAR_BY_KEY.values()
         }
@@ -412,12 +414,25 @@ def save_api_credentials(
                 # Configuring a keyless local OpenAI-compatible endpoint supersedes preview mode.
                 cfg["preview_mode"] = False
             config_store.save_config(cfg)
+            saved_config = True
             for k, value in requested.items():
                 os.environ[_ENV_VAR_BY_KEY[k]] = value
             for k in cleared_keys:
                 os.environ.pop(_ENV_VAR_BY_KEY[k], None)
         except Exception:
-            # R17-07 rollback: restore env snapshot as well as secret storage.
+            # Roll back config.json, secret storage, and os.environ together.
+            if saved_config:
+                try:
+                    config_store.save_config(
+                        previous_cfg,
+                        create_backup=False,
+                        preserve_protected=False,
+                    )
+                except Exception as rb_exc:
+                    logger.warning(
+                        "Failed to roll back config.json after credential save failure: %s",
+                        type(rb_exc).__name__,
+                    )
             _restore_secret_storage(previous_keyring_values, previous_ephemeral_values)
             for _ev, _prev in _snapshot_env.items():
                 if _prev is None:
@@ -651,9 +666,123 @@ def get_model_tier(model_name: str | None = None) -> str:
 _INTERNAL_EPHEMERAL_KEYS = frozenset({"mns_master_key"})
 
 
+def _resolve_secret_from_blob(blob: dict[str, Any], key_name: str, env_var: str) -> str | None:
+    stored = crypto_utils._decode_secret(blob.get(key_name), key_name)
+    if stored and str(stored).strip():
+        return str(stored).strip()
+    env_key = os.environ.get(env_var)
+    if env_key and env_key.strip():
+        return env_key.strip()
+    return None
+
+
 def get_api_credential_state() -> dict[str, Any]:
-    """API認証情報の設定状況を取得"""
-    model_name = get_model_name()
+    """API認証情報の設定状況を取得（単一コンフィグスナップショットから一貫算出）"""
+    cfg = config_store.load_config()
+    blob = _get_api_credentials_blob(cfg)
+
+    has_mistral = bool(_resolve_secret_from_blob(blob, "mistral_api_key", "MISTRAL_API_KEY"))
+    has_openai = bool(_resolve_secret_from_blob(blob, "openai_api_key", "OPENAI_API_KEY"))
+    has_langsearch = bool(
+        _resolve_secret_from_blob(blob, "langsearch_api_key", "LANGSEARCH_API_KEY")
+    )
+    has_tavily = bool(_resolve_secret_from_blob(blob, "tavily_api_key", "TAVILY_API_KEY"))
+    has_alphavantage = bool(
+        _resolve_secret_from_blob(blob, "alphavantage_api_key", "ALPHAVANTAGE_API_KEY")
+    )
+
+    raw_prov = cfg.get("ai_provider")
+    ai_provider = raw_prov if raw_prov in VALID_PROVIDERS else PROVIDER_MISTRAL
+    is_openai = ai_provider == PROVIDER_OPENAI
+
+    raw_base_url = cfg.get("openai_base_url")
+    openai_base_url = (
+        raw_base_url.strip().rstrip("/")
+        if isinstance(raw_base_url, str) and raw_base_url.strip()
+        else "https://api.openai.com/v1"
+    )
+    is_local_openai = is_local_openai_base_url(openai_base_url)
+
+    raw_openai_model = cfg.get("openai_model")
+    openai_model = (
+        raw_openai_model.strip()
+        if isinstance(raw_openai_model, str) and raw_openai_model.strip()
+        else "gpt-4o-mini"
+    )
+    raw_openai_emb = cfg.get("openai_embeddings_model")
+    openai_embeddings_model = (
+        raw_openai_emb.strip()
+        if isinstance(raw_openai_emb, str) and raw_openai_emb.strip()
+        else "text-embedding-3-small"
+    )
+
+    raw_mode = cfg.get("mistral_api_mode")
+    api_mode = raw_mode if raw_mode in VALID_API_MODES else API_MODE_CHAT
+    is_agents = api_mode == API_MODE_AGENTS
+
+    raw_agent_id = cfg.get("mistral_agent_id")
+    agent_id = raw_agent_id.strip() if isinstance(raw_agent_id, str) else ""
+
+    if has_mistral or has_openai or (is_openai and is_local_openai):
+        preview_mode = False
+    else:
+        preview_mode = cfg.get("preview_mode") is True
+
+    if is_openai:
+        ai_access = has_openai or is_local_openai or preview_mode
+    else:
+        ai_access = has_mistral or preview_mode
+
+    configured_model = cfg.get("mistral_model")
+    if isinstance(configured_model, str) and configured_model.strip():
+        model_name = configured_model.strip()
+    else:
+        default_model = config_store.DEFAULT_CONFIG.get("mistral_model")
+        model_name = (
+            default_model.strip()
+            if isinstance(default_model, str) and default_model.strip()
+            else "mistral-medium-3.5"
+        )
+
+    from config_utils import resolve_model_target
+    from constants import (
+        LANGSEARCH_API_KEY_MIN_LENGTH,
+        MISTRAL_API_KEY_MIN_LENGTH,
+        MISTRAL_FREE_TIER_MODELS,
+        SSE_HEARTBEAT_INTERVAL,
+        TAVILY_API_KEY_MIN_LENGTH,
+    )
+
+    resolved_model = resolve_model_target(model_name)
+    target_name = (
+        resolved_model.get("name", model_name)
+        if isinstance(resolved_model, dict)
+        else model_name
+    )
+    target_lower = str(target_name).lower()
+    model_name_lower = model_name.lower()
+
+    if is_openai or is_agents or preview_mode:
+        is_tech_lines_eligible = True
+    else:
+        is_tech_lines_eligible = (
+            "medium" in target_lower
+            or "large" in target_lower
+            or "medium" in model_name_lower
+            or "large" in model_name_lower
+        )
+
+    if is_openai or is_agents:
+        free_tier = False
+    else:
+        free_tier = (
+            target_name in MISTRAL_FREE_TIER_MODELS
+            or "small" in target_lower
+            or "ministral" in target_lower
+            or "codestral" in target_lower
+        )
+    model_tier = "OpenAI Beta" if is_openai else ("free" if free_tier else "paid")
+
     ephemeral_active = crypto_utils.is_ephemeral_active(exclude=_INTERNAL_EPHEMERAL_KEYS)
     ephemeral_keys = crypto_utils.get_ephemeral_keys(exclude=_INTERNAL_EPHEMERAL_KEYS)
     ephemeral_warning = (
@@ -661,39 +790,32 @@ def get_api_credential_state() -> dict[str, Any]:
         if ephemeral_active
         else None
     )
-    from constants import (
-        LANGSEARCH_API_KEY_MIN_LENGTH,
-        MISTRAL_API_KEY_MIN_LENGTH,
-        SSE_HEARTBEAT_INTERVAL,
-        TAVILY_API_KEY_MIN_LENGTH,
-    )
 
-    is_openai = is_openai_provider()
     return {
-        "has_mistral_api_key": has_mistral_api_key(),
-        "has_openai_api_key": has_openai_api_key(),
-        "has_langsearch_api_key": has_langsearch_api_key(),
-        "has_tavily_api_key": has_tavily_api_key(),
-        "has_alphavantage_api_key": has_alphavantage_api_key(),
-        "has_ai_access": has_ai_access(),
-        "ai_provider": get_ai_provider(),
+        "has_mistral_api_key": has_mistral,
+        "has_openai_api_key": has_openai,
+        "has_langsearch_api_key": has_langsearch,
+        "has_tavily_api_key": has_tavily,
+        "has_alphavantage_api_key": has_alphavantage,
+        "has_ai_access": ai_access,
+        "ai_provider": ai_provider,
         "is_beta_provider": is_openai,
         "provider_notice": "当プロジェクトはMistral APIに最適化されています。OpenAI互換プロバイダはベータ機能です。",
-        "openai_base_url": get_openai_base_url(),
-        "openai_model": get_openai_model(),
-        "openai_embeddings_model": get_openai_embeddings_model(),
-        "is_local_openai_base_url": is_local_openai_base_url(),
-        "api_mode": get_api_mode(),
-        "agent_id": get_agent_id(),
-        "preview_mode": is_preview_mode(),
+        "openai_base_url": openai_base_url,
+        "openai_model": openai_model,
+        "openai_embeddings_model": openai_embeddings_model,
+        "is_local_openai_base_url": is_local_openai,
+        "api_mode": api_mode,
+        "agent_id": agent_id,
+        "preview_mode": preview_mode,
         # Agents API: model is fixed only while agents mode is active and a
         # specific deployed agent_id is configured. A stale agent_id kept for
         # a later switch back must not lock model selection in chat mode.
-        "model_selectable": True if is_openai else not (is_agents_mode() and bool(get_agent_id())),
+        "model_selectable": True if is_openai else not (is_agents and bool(agent_id)),
         "mistral_model": model_name,
-        "is_ai_technical_lines_eligible": True if is_openai else is_medium_or_large_model(model_name),
-        "is_free_tier_model": False if is_openai else is_free_tier_model(model_name),
-        "model_tier": "OpenAI Beta" if is_openai else get_model_tier(model_name),
+        "is_ai_technical_lines_eligible": is_tech_lines_eligible,
+        "is_free_tier_model": free_tier,
+        "model_tier": model_tier,
         "credentials_ephemeral": ephemeral_active,
         "credentials_ephemeral_keys": ephemeral_keys,
         "credentials_ephemeral_warning": ephemeral_warning,

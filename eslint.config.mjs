@@ -15,7 +15,7 @@ export default [
   // no-fallthrough, no-redeclare, no-constant-condition, ...) was missing.
   js.configs.recommended,
   {
-    files: ["static/js/**/*.js", "chrome_extension/**/*.js"],
+    files: ["static/js/**/*.js"],
     languageOptions: {
       ecmaVersion: "latest",
       // The frontend scripts are classic (non-module) scripts loaded via multiple
@@ -266,6 +266,86 @@ export default [
       // Deliberate fallback-on-invalid-input catch blocks are this codebase's
       // documented pattern (parse failures fall through to the next strategy;
       // storage access failures in restricted contexts).
+      "no-empty": ["error", { allowEmptyCatch: true }],
+    },
+  },
+  // EXT-4: MV3 service worker (background.js) has no DOM globals (window, document,
+  // localStorage, etc.). Lint it with strict service-worker globals only so accidental
+  // DOM references fail lint instead of crashing at runtime.
+  {
+    files: ["chrome_extension/background.js"],
+    languageOptions: {
+      ecmaVersion: "latest",
+      sourceType: "script",
+      globals: {
+        self: "readonly",
+        chrome: "readonly",
+        console: "readonly",
+        navigator: "readonly",
+        fetch: "readonly",
+        Headers: "readonly",
+        URL: "readonly",
+        URLSearchParams: "readonly",
+        AbortController: "readonly",
+        DOMException: "readonly",
+        setTimeout: "readonly",
+        clearTimeout: "readonly",
+        setInterval: "readonly",
+        clearInterval: "readonly",
+      },
+    },
+    rules: {
+      "no-unused-vars": [
+        "error",
+        {
+          argsIgnorePattern: "^_",
+          varsIgnorePattern: "^_",
+          caughtErrorsIgnorePattern: "^_",
+          vars: "local",
+        },
+      ],
+      "no-undef": "error",
+      "no-empty": ["error", { allowEmptyCatch: true }],
+    },
+  },
+  // Extension popup and content scripts run in browser DOM contexts with chrome APIs,
+  // without sharing static/js/ web-app globals.
+  {
+    files: ["chrome_extension/popup.js", "chrome_extension/content.js"],
+    languageOptions: {
+      ecmaVersion: "latest",
+      sourceType: "script",
+      globals: {
+        window: "readonly",
+        document: "readonly",
+        chrome: "readonly",
+        console: "readonly",
+        navigator: "readonly",
+        location: "readonly",
+        fetch: "readonly",
+        AbortController: "readonly",
+        CSS: "readonly",
+        URL: "readonly",
+        URLSearchParams: "readonly",
+        HTMLElement: "readonly",
+        MutationObserver: "readonly",
+        setTimeout: "readonly",
+        clearTimeout: "readonly",
+        setInterval: "readonly",
+        clearInterval: "readonly",
+      },
+    },
+    rules: {
+      "no-unused-vars": [
+        "error",
+        {
+          argsIgnorePattern: "^_",
+          varsIgnorePattern: "^_",
+          caughtErrorsIgnorePattern: "^_",
+          vars: "local",
+        },
+      ],
+      "no-undef": "error",
       "no-empty": ["error", { allowEmptyCatch: true }],
     },
   },

@@ -339,19 +339,34 @@ def _try_acquire_advisory_file_lock(
     with _LEADER_LOCK_MUTEX:
         lock_f = _get_leader_lock_file()
         if lock_f is not None:
+            can_reuse = False
             try:
-                lock_f.seek(0)
-                lock_f.truncate(0)
-                lock_f.write(str(pid))
-                lock_f.flush()
-                _set_leader_lock_mode("advisory", lock_path)
-                return True
-            except (ValueError, OSError):
+                if _get_leader_lock_mode() == "advisory" and _get_leader_lock_path() == lock_path:
+                    fd_stat = os.fstat(lock_f.fileno())
+                    path_stat = os.stat(lock_path)
+                    can_reuse = (
+                        fd_stat.st_dev == path_stat.st_dev
+                        and fd_stat.st_ino == path_stat.st_ino
+                    )
+            except (ValueError, OSError, AttributeError):
+                can_reuse = False
+
+            if can_reuse:
                 try:
-                    lock_f.close()
-                except (OSError, ValueError):
+                    lock_f.seek(0)
+                    lock_f.truncate(0)
+                    lock_f.write(str(pid))
+                    lock_f.flush()
+                    _set_leader_lock_mode("advisory", lock_path)
+                    return True
+                except (ValueError, OSError):
                     pass
-                _set_leader_lock_file(None)
+
+            try:
+                lock_f.close()
+            except (OSError, ValueError):
+                pass
+            _set_leader_lock_file(None)
 
         lock_path.touch(exist_ok=True)
         with contextlib.ExitStack() as stack:

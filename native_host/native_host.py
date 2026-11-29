@@ -2,6 +2,7 @@
 """Native host wrapper for Chrome native messaging and backend startup."""
 
 import importlib
+import io
 import json
 import logging
 import math
@@ -58,14 +59,20 @@ class StdoutRedirectionGuard:
 
     def fileno(self):
         """stderrのファイル記述子を返す"""
+        if sys.stderr is None:
+            raise io.UnsupportedOperation("stderr is unavailable")
         return sys.stderr.fileno()
 
     def write(self, data):
         """データをstderrに書き込む"""
-        sys.stderr.write(data)
+        if sys.stderr is None:
+            return len(data) if isinstance(data, (str, bytes)) else 0
+        return sys.stderr.write(data)
 
     def flush(self):
         """stderrをフラッシュする"""
+        if sys.stderr is None:
+            return
         sys.stderr.flush()
 
 
@@ -211,8 +218,10 @@ if _file_handler is None:
     _log_dir = Path(tempfile.gettempdir()) / _temp_fallback_dir_name()
     _file_handler = _build_file_handler(_log_dir, enforce_secure_dir=True)
 
-_stream_handler = logging.StreamHandler(sys.stderr)
-_stream_handler.setFormatter(SanitizedFormatter(_log_format))
+_stream_handler: logging.Handler | None = None
+if sys.stderr is not None:
+    _stream_handler = logging.StreamHandler(sys.stderr)
+    _stream_handler.setFormatter(SanitizedFormatter(_log_format))
 
 logging.basicConfig(
     level=logging.DEBUG,

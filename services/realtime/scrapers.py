@@ -219,7 +219,9 @@ class SBISecuritiesScraper(_BaseFallbackScraper):
         """Return the decoded stock detail HTML for *symbol*, or None."""
         if _is_scraper_blocked():
             return None
-        code = symbol.replace(".T", "").replace(".t", "")
+        code = symbol.replace(".T", "").replace(".t", "").strip()
+        if not is_jp_stock_code(code):
+            return None
         params = {**self.DETAIL_PARAMS, "sIssue": code, "getFlg": "on"}
         resp: Any = None
         try:
@@ -463,14 +465,17 @@ class Nikkei225JPScraper(_BaseFallbackScraper):
             return self.fetch_index_quote(symbol)
 
         clean_code = symbol.replace(".T", "").replace(".t", "").strip()
+        if not is_jp_stock_code(clean_code):
+            return None
         adr_cache = self._refresh_adr_cache()
         parts = adr_cache.get(clean_code)
 
         if not parts:
             resp: Any = None
             try:
-                url = f"{self.ADR_URL}?a={clean_code}"
-                resp = self._get_session().get(url, timeout=6.0)
+                resp = self._get_session().get(
+                    self.ADR_URL, params={"a": clean_code}, timeout=6.0
+                )
                 _mark_scraper_blocked_from_status(
                     resp.status_code, propagate_to_yfinance=False, response=resp
                 )
@@ -522,6 +527,8 @@ class Nikkei225JPScraper(_BaseFallbackScraper):
             return None
 
         clean_code = symbol.replace(".T", "").replace(".t", "").strip()
+        if not is_jp_stock_code(clean_code):
+            return None
         adr_cache = self._refresh_adr_cache()
         parts = adr_cache.get(clean_code)
         if not parts or len(parts) < 21:
@@ -615,7 +622,9 @@ class MinkabuScraper(_BaseFallbackScraper):
             return None
         if _is_scraper_blocked():
             return None
-        code = symbol.replace(".T", "").replace(".t", "")
+        code = symbol.replace(".T", "").replace(".t", "").strip()
+        if not is_jp_stock_code(code):
+            return None
         url = f"{self.BASE_URL}{code}"
         resp: Any = None
         try:

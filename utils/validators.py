@@ -818,14 +818,14 @@ def extract_json_payload(content, required_fields=None):
         try:
             obj = json.loads(s)
             return obj, s
-        except (json.JSONDecodeError, TypeError):
+        except (json.JSONDecodeError, TypeError, RecursionError):
             pass
 
         # 2. strict=False (allows raw newlines inside string literals)
         try:
             obj = json.loads(s, strict=False)
             return obj, json.dumps(obj, ensure_ascii=False)
-        except (json.JSONDecodeError, TypeError):
+        except (json.JSONDecodeError, TypeError, RecursionError):
             pass
 
         # 3. Single quote keys fix
@@ -833,7 +833,7 @@ def extract_json_payload(content, required_fields=None):
             sq_fixed = re.sub(r"'([a-zA-Z0-9_]+)'\s*:", r'"\1":', s)
             obj = json.loads(sq_fixed, strict=False)
             return obj, json.dumps(obj, ensure_ascii=False)
-        except (json.JSONDecodeError, TypeError):
+        except (json.JSONDecodeError, TypeError, RecursionError):
             pass
 
         # 4. Escape unescaped newlines inside strings (R7: linear scan, no ReDoS)
@@ -841,7 +841,7 @@ def extract_json_payload(content, required_fields=None):
             escaped = _escape_newlines_linear(s)
             obj = json.loads(escaped, strict=False)
             return obj, json.dumps(obj, ensure_ascii=False)
-        except (json.JSONDecodeError, TypeError):
+        except (json.JSONDecodeError, TypeError, RecursionError):
             pass
 
         return None, s

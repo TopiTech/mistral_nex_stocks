@@ -291,6 +291,20 @@ class TradingViewWSClient:
                             cb_exc,
                         )
 
+    def is_symbol_subscribed(self, symbol: str) -> bool:
+        """Return True if *symbol* (or its exchange-prefixed/dot variant) is subscribed."""
+        with self.lock:
+            if not self._subscriptions_managed:
+                return True
+            if symbol in self.symbols:
+                return True
+            dot_sym = symbol.replace("-", ".")
+            for sub in self.symbols:
+                bare = sub.split(":")[-1] if ":" in sub else sub
+                if bare == symbol or bare == dot_sym:
+                    return True
+            return False
+
     def _on_ws_error(self, ws: Any, err: Any) -> None:
         self.connected = False
         err_str = str(err)
@@ -367,8 +381,14 @@ class TradingViewWSClient:
                         self.session_id = session_id
                         self.ws = ws_app
 
-                    def _on_open(ws: Any, current_session_id: str = session_id) -> None:
-                        nonlocal backoff
+                    session_connected_mono: list[float | None] = [None]
+                    session_quote_count_start = len(self._last_quotes)
+
+                    def _on_open(
+                        ws: Any,
+                        current_session_id: str = session_id,
+                        connected_slot: list[float | None] = session_connected_mono,
+                    ) -> None:
                         with self._lifecycle_lock:
                             is_current = self.running and epoch == self._worker_epoch
                         if not is_current:
@@ -415,7 +435,7 @@ class TradingViewWSClient:
                             if not (self.running and epoch == self._worker_epoch):
                                 return
                             self.connected = True
-                            backoff = 1.0
+                            connected_slot[0] = time.monotonic()
                             self.last_connected_at = time.time()
                         with self.lock:
                             sym_list = list(self.symbols)
@@ -431,6 +451,11 @@ class TradingViewWSClient:
 
                     ws_app.on_open = _on_open
                     ws_app.run_forever(ping_interval=20, ping_timeout=10)
+                    if session_connected_mono[0] is not None and (
+                        (time.monotonic() - session_connected_mono[0]) >= 30.0
+                        or len(self._last_quotes) > session_quote_count_start
+                    ):
+                        backoff = 1.0
                 except Exception as exc:
                     if self._is_worker_current(epoch):
                         logger.info("TradingView WS Exception: %s", exc)
@@ -443,7 +468,19 @@ class TradingViewWSClient:
                         self.ws = None
                 logger.info("Reconnecting TradingView WS in %.1f seconds...", backoff)
                 sleep_fn = _get_rt_attr("_interruptible_sleep", _interruptible_sleep)
-                sleep_fn(lambda: self._is_worker_current(epoch), backoff)
+                try:
+                    from app_state import app_state as _app_state
+
+                    _shutdown_ev = _app_state.execution.shutdown_event
+                except Exception:
+                    _shutdown_ev = None
+                sleep_fn(
+                    lambda ev=_shutdown_ev: (
+                        self._is_worker_current(epoch)
+                        and (ev is None or not ev.is_set())
+                    ),
+                    backoff,
+                )
                 backoff = min(backoff * 1.5, 10.0)
         finally:
             restart_pending = False

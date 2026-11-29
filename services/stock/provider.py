@@ -1009,6 +1009,11 @@ class YFinanceProvider(BaseStockProvider):
                     if isinstance(metadata, (dict, Mapping)) and metadata.get("currency"):
                         currency = metadata.get("currency")
                 except Exception as exc:
+                    if _is_yfinance_rate_limit_error(exc) or is_retriable_http_error(exc):
+                        raise
+                    exc_name = type(exc).__name__
+                    if "Timeout" in exc_name or "Connection" in exc_name:
+                        raise
                     logger.debug("Failed to retrieve history metadata for %s: %s", symbol, exc)
             if currency is None:
                 # quoteSummary (t.info) は呼ばず、シンボル suffix から推測する。
@@ -1034,6 +1039,11 @@ class YFinanceProvider(BaseStockProvider):
                             or metadata.get("exchange")
                         )
                 except Exception as exc:
+                    if _is_yfinance_rate_limit_error(exc) or is_retriable_http_error(exc):
+                        raise
+                    exc_name = type(exc).__name__
+                    if "Timeout" in exc_name or "Connection" in exc_name:
+                        raise
                     logger.debug(
                         "Failed to retrieve history metadata exchange for %s: %s", symbol, exc
                     )
@@ -1577,10 +1587,14 @@ class YFinanceProvider(BaseStockProvider):
                 )
             return results
         except Exception as exc:
-            logger.error("yfinance Search failed (%s): %s", query, exc)
+            logger.error(
+                "yfinance Search failed query_length=%d error_type=%s",
+                len(str(query)),
+                type(exc).__name__,
+            )
             if _is_yfinance_rate_limit_error(exc):
                 _shim()._handle_yf_rate_limit(
-                    exc, m_state, context=f"search query={query}"
+                    exc, m_state, context=f"search query_length={len(str(query))}"
                 )
                 return []
             return []
@@ -1629,9 +1643,13 @@ class YFinanceProvider(BaseStockProvider):
                 )
             return results
         except Exception as exc:
-            logger.error("yfinance search fallback failed (%s): %s", query, exc)
+            logger.error(
+                "yfinance search fallback failed query_length=%d error_type=%s",
+                len(str(query)),
+                type(exc).__name__,
+            )
             if _is_yfinance_rate_limit_error(exc):
                 _shim()._handle_yf_rate_limit(
-                    exc, m_state, context=f"search_fallback query={query}"
+                    exc, m_state, context=f"search_fallback query_length={len(str(query))}"
                 )
             return []

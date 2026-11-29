@@ -1559,13 +1559,18 @@ document.addEventListener("DOMContentLoaded", () => {
       // 「何も入力がない」判定は ai_provider 書き込み前に行う。無条件に先で
       // 書いてしまうと空判定が常に非空となり、警告パスが死にコードになる。
       // プロバイダ切替のみ(既存値と異なる)は保存対象として残す。
+      // 初期読込未完了で _currentCredentialsData が未取得の場合は、
+      // 既存プロバイダを誤って上書きしないよう providerChanged を false とする。
+      const knownProvider = _currentCredentialsData?.ai_provider;
       const providerChanged =
-        selectedProvider !== _currentCredentialsData?.ai_provider;
+        Boolean(knownProvider) && selectedProvider !== knownProvider;
       if (Object.keys(payload).length === 0 && !providerChanged) {
         showToast("変更する設定またはAPIキーを入力してください", "#ff9800");
         return;
       }
-      payload.ai_provider = selectedProvider;
+      if (providerChanged || Object.keys(payload).length > 0) {
+        payload.ai_provider = selectedProvider;
+      }
 
       credentialsStateGeneration += 1;
       if (credentialsAbortController) {
@@ -1648,6 +1653,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const oaKeyInput = document.getElementById("openai-api-key-input");
   [
     mistralInput,
+    agentSettingsInput,
     tavilyInput,
     alphaInput,
     oaBaseUrlInput,

@@ -3107,6 +3107,13 @@ def stream_mistral_chat(
                             "it will exit on the next provider event."
                         )
 
+                if not saw_upstream_chunk:
+                    if circuit_probe_claimed:
+                        app_state.market.release_circuit_probe("mistral")
+                        circuit_probe_claimed = False
+                    logger.warning("Mistral Agent SDK stream ended with zero chunks model=%s", model)
+                    yield {"type": "done", "text": ""}
+                    return
                 app_state.market.report_circuit_result("mistral", success=True)
                 circuit_probe_claimed = False
                 app_state.ai.reset_mistral_streak()
@@ -3143,6 +3150,14 @@ def stream_mistral_chat(
                 extracted_chunk_usage = _extract_stream_chunk_usage(chunk)
                 if extracted_chunk_usage:
                     last_usage = extracted_chunk_usage
+
+            if not saw_upstream_chunk:
+                if circuit_probe_claimed:
+                    app_state.market.release_circuit_probe("mistral")
+                    circuit_probe_claimed = False
+                logger.warning("Mistral SDK stream ended with zero chunks model=%s", model)
+                yield {"type": "done", "text": ""}
+                return
 
             app_state.market.report_circuit_result("mistral", success=True)
             circuit_probe_claimed = False

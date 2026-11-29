@@ -137,12 +137,14 @@ function Resolve-PythonPath {
     return $resolvedRequested
   }
   $candidates = New-Object System.Collections.Generic.List[string]
-  foreach ($p in @((Join-Path $RootDir '.venv\Scripts\pythonw.exe'),(Join-Path $RootDir '.venv\Scripts\python.exe'),(Join-Path $RootDir 'venv\Scripts\pythonw.exe'),(Join-Path $RootDir 'venv\Scripts\python.exe'),(Join-Path $RootDir 'Scripts\pythonw.exe'),(Join-Path $RootDir 'Scripts\python.exe'))) { if ($p) { [void]$candidates.Add($p) } }
-  foreach ($cmd in @('pythonw.exe','python.exe','python3.exe','pyw.exe','py.exe')) { try { $g = Get-Command $cmd -ErrorAction Stop; if ($g.Source) { [void]$candidates.Add($g.Source) } } catch {} }
+  foreach ($p in @((Join-Path $RootDir '.venv\Scripts\python.exe'),(Join-Path $RootDir '.venv\Scripts\pythonw.exe'),(Join-Path $RootDir 'venv\Scripts\python.exe'),(Join-Path $RootDir 'venv\Scripts\pythonw.exe'),(Join-Path $RootDir 'Scripts\python.exe'),(Join-Path $RootDir 'Scripts\pythonw.exe'))) { if ($p) { [void]$candidates.Add($p) } }
+  foreach ($cmd in @('python.exe','python3.exe','py.exe','pythonw.exe','pyw.exe')) { try { $g = Get-Command $cmd -ErrorAction Stop; if ($g.Source) { [void]$candidates.Add($g.Source) } } catch {} }
 
+  $windowsAppsDir = if ($env:LOCALAPPDATA) { (Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps').ToLowerInvariant() } else { '' }
   foreach ($candidate in ($candidates | Select-Object -Unique)) {
     try {
       $resolved = (Resolve-Path -LiteralPath $candidate -ErrorAction Stop).Path
+      if ($windowsAppsDir -and $resolved.ToLowerInvariant().StartsWith($windowsAppsDir)) { continue }
       if (Test-Path -LiteralPath $resolved -PathType Leaf) { return $resolved }
     } catch {}
   }

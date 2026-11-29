@@ -894,17 +894,12 @@ def normalize_chart_image_url(image_data: str) -> tuple[str | None, str | None]:
             return None, "画像URLに認証情報を含めることはできません。"
         if not parsed.hostname:
             return None, "画像URLが不正です。"
-        cleaned_host = parsed.hostname.strip().split("%", 1)[0].strip()
-        try:
-            literal_addr = ipaddress.ip_address(cleaned_host)
-        except ValueError:
-            literal_addr = None
-        if literal_addr is not None and _is_blocked_ip(literal_addr):
+        if is_blocked_outbound_host(parsed.hostname):
             return None, "セキュリティポリシーにより、この画像URLは使用できません。"
-        if clean_img.startswith(parsed.scheme):
-            normalized_scheme = parsed.scheme.lower()
-            if normalized_scheme != parsed.scheme:
-                return normalized_scheme + clean_img[len(parsed.scheme) :], None
+        if lower_img.startswith("http://") and not clean_img.startswith("http://"):
+            return "http://" + clean_img[len("http://") :], None
+        if lower_img.startswith("https://") and not clean_img.startswith("https://"):
+            return "https://" + clean_img[len("https://") :], None
         return clean_img, None
 
     if ":" in clean_img.split("/", 1)[0]:

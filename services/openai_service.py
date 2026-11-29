@@ -714,7 +714,7 @@ def _build_openai_cache_key(
         "credential_scope": credential_scope,
     }
     dumped = json.dumps(raw_key, sort_keys=True, ensure_ascii=False, default=str)
-    return f"openai_{hashlib.sha256(dumped.encode('utf-8')).hexdigest()}"
+    return f"openai_{hashlib.sha256(dumped.encode('utf-8', errors='ignore')).hexdigest()}"
 
 
 def call_openai_chat(
@@ -778,7 +778,7 @@ def call_openai_chat(
             token_limit = min(max(3000, token_limit), OPENAI_MAX_TOKENS_CEIL)
 
     cred_scope = (
-        hashlib.sha256(api_key.strip().encode("utf-8")).hexdigest()[:16]
+        hashlib.sha256(api_key.strip().encode("utf-8", errors="ignore")).hexdigest()[:16]
         if api_key and api_key.strip()
         else None
     )
@@ -1393,6 +1393,7 @@ def stream_openai_chat(
 
             stream_cm = None
             stream = None
+            prefetched_err_detail: str | None = None
             try:
                 stream_cm = _open_stream(payload)
                 stream = stream_cm.__enter__()
@@ -1400,6 +1401,7 @@ def stream_openai_chat(
                 # Retry handler for common 400 parameter rejections (e.g. reasoning_effort / temperature / max_tokens)
                 if stream.status_code in (400, 422):
                     err_detail = _read_bounded_stream_error_text(stream)
+                    prefetched_err_detail = err_detail
                     err_detail_lower = err_detail.lower()
                     modified = False
 
@@ -1438,6 +1440,7 @@ def stream_openai_chat(
                         _close_stream_context(stream_cm, stream)
                         stream_cm = None
                         stream = None
+                        prefetched_err_detail = None
                         stream_cm = _open_stream(payload)
                         stream = stream_cm.__enter__()
 
@@ -1459,7 +1462,11 @@ def stream_openai_chat(
 
                 if stream.status_code >= 400:
                     stream_errored = True
-                    err_detail = _read_bounded_stream_error_text(stream)
+                    err_detail = (
+                        prefetched_err_detail
+                        if prefetched_err_detail is not None
+                        else _read_bounded_stream_error_text(stream)
+                    )
                     try:
                         err_json = json.loads(err_detail)
                         if isinstance(err_json, dict) and "error" in err_json:

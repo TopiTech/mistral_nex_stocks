@@ -63,19 +63,28 @@ def parse_retry_after(resp_or_exc: Any) -> float | None:
 
     raw = None
     if isinstance(headers, dict):
-        raw = headers.get("Retry-After") or headers.get("retry-after")
+        raw = headers.get("Retry-After")
+        if raw is None:
+            raw = headers.get("retry-after")
+        if raw is None:
+            for k, v in headers.items():
+                if isinstance(k, str) and k.lower() == "retry-after":
+                    raw = v
+                    break
     else:
         # e.g., requests.structures.CaseInsensitiveDict or email Message
         get = getattr(headers, "get", None)
         if get is not None:
-            raw = get("Retry-After") or get("retry-after")
+            raw = get("Retry-After")
+            if raw is None:
+                raw = get("retry-after")
 
-    if not raw:
+    if raw is None or isinstance(raw, bool) or (isinstance(raw, str) and not raw.strip()):
         return None
 
     try:
         return _clamp_retry_after(float(raw))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         try:
             dt = parsedate_to_datetime(str(raw))
             if dt.tzinfo is None:

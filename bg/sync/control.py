@@ -128,7 +128,10 @@ def sync_all_stocks_now(force_fetch: bool = False) -> None:
             warm_fn = _get_app_bg_attr(
                 "_warm_payload_cache_from_disk", _warm_payload_cache_from_disk
             )
-            warm_fn()
+            try:
+                warm_fn(sync_current=True)
+            except TypeError:
+                warm_fn()
             inval_fn = _get_app_bg_attr(
                 "_invalidate_sse_payload_cache", _invalidate_sse_payload_cache
             )

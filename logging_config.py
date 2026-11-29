@@ -382,16 +382,16 @@ def init_logging(app) -> None:
             return
 
     data_dir_override = (
-        os.environ.get("MNS_LOG_DIR")
-        or os.environ.get("MNS_DATA_DIR")
-        or os.environ.get("MNS_APP_DATA_DIR")
+        os.environ.get("MNS_LOG_DIR", "").strip()
+        or os.environ.get("MNS_DATA_DIR", "").strip()
+        or os.environ.get("MNS_APP_DATA_DIR", "").strip()
     )
     # Default log destination is the writable runtime data directory, matching
     # the startup crash-log policy. The source tree may be read-only in a
     # packaged/container deployment; logging must not prevent startup there.
     # Explicit MNS_LOG_DIR / MNS_DATA_DIR / MNS_APP_DATA_DIR overrides win.
     if data_dir_override:
-        log_dir = Path(data_dir_override)
+        log_dir = Path(data_dir_override).expanduser()
     else:
         try:
             from config_store import APP_DATA_DIR

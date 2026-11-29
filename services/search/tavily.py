@@ -1,13 +1,16 @@
 import logging
 import time
+from contextvars import ContextVar
 from typing import Any
 
 from tenacity import (
     retry,
     retry_if_exception,
     stop_after_attempt,
+    stop_any,
     wait_exponential,
 )
+from tenacity.stop import stop_base
 
 import trend_sources as ts
 from utils.http_utils import extract_external_error_metadata as _external_error_metadata
@@ -18,6 +21,23 @@ logger = logging.getLogger(__name__)
 _TAVILY_REQUEST_TIMEOUT_SEC = 10.0
 _TAVILY_TOTAL_DEADLINE_SEC = 18.0
 _TAVILY_CIRCUIT_NAME = "tavily"
+_TAVILY_SHARED_DEADLINE: ContextVar[float | None] = ContextVar(
+    "tavily_shared_deadline", default=None
+)
+
+
+class _StopBeforeSharedTavilyDeadline(stop_base):
+    """Stop before retry sleep would cross the current Tavily collection deadline."""
+
+    def __call__(self, retry_state: Any) -> bool:
+        deadline = _TAVILY_SHARED_DEADLINE.get()
+        if deadline is None:
+            return False
+        upcoming_sleep = float(getattr(retry_state, "upcoming_sleep", 0.0) or 0.0)
+        return time.monotonic() + upcoming_sleep >= deadline
+
+
+_STOP_BEFORE_SHARED_TAVILY_DEADLINE = _StopBeforeSharedTavilyDeadline()
 
 
 def _is_tavily_circuit_open() -> bool:
@@ -147,9 +167,6 @@ def _tavily_request_retryable(exc: BaseException) -> bool:
     HTTP 429/5xx); application-level errors (invalid key, quota exhaustion) are
     not retried.
     """
-    msg = str(exc).lower()
-    if "timeout" in msg or "timed out" in msg or "connection" in msg:
-        return True
     response = getattr(exc, "response", None)
     status = getattr(response, "status_code", None)
     if status is None:
@@ -157,12 +174,18 @@ def _tavily_request_retryable(exc: BaseException) -> bool:
         status = getattr(exc, "status_code", None)
     if status is not None:
         return status in (429, 500, 502, 503, 504)
+    msg = str(exc).lower()
+    if "timeout" in msg or "timed out" in msg or "connection" in msg:
+        return True
     return "429" in msg or "too many requests" in msg or "rate limit" in msg
 
 
 @retry(
     retry=retry_if_exception(_tavily_request_retryable),
-    stop=stop_after_attempt(3),
+    stop=stop_any(
+        stop_after_attempt(3),
+        _STOP_BEFORE_SHARED_TAVILY_DEADLINE,
+    ),
     wait=wait_exponential(multiplier=1, min=1, max=8),
     reraise=True,
     before_sleep=_log_tavily_retry,
@@ -337,47 +360,51 @@ def _collect_tavily_items(
     query_list = list(queries)
     deadline = time.monotonic() + _TAVILY_TOTAL_DEADLINE_SEC
     local_errors = errors_out if isinstance(errors_out, list) else []
+    deadline_token = _TAVILY_SHARED_DEADLINE.set(deadline)
 
-    for q in query_list[:eff_query_limit]:
-        if len(items) >= eff_limit * 2:
-            break
-        if time.monotonic() >= deadline or _is_tavily_circuit_open():
-            break
-        err_start = len(local_errors)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        # The retry helper can make up to three attempts plus exponential
-        # backoff. Reserve the remaining total budget for that whole sequence
-        # instead of letting one query spend 3 x the per-request timeout.
-        per_attempt_timeout = max(
-            1.0,
-            min(_TAVILY_REQUEST_TIMEOUT_SEC, remaining / 4.0),
-        )
-        try:
-            results = tavily_search(
-                q,
-                api_key=api_key,
-                max_results=max_results,
-                timelimit=timelimit,
-                topic=topic,
-                errors_out=local_errors,
-                timeout=per_attempt_timeout,
-            )
-            items.extend(_format_tavily_items(results))
-        except (ValueError, RuntimeError) as exc:
-            error_type, status = _external_error_metadata(exc)
-            logger.warning(
-                "Tavily search failed query_length=%s error_type=%s status=%s",
-                len(str(q)),
-                error_type,
-                status,
-            )
-            if _is_tavily_fatal_batch_error(exc):
+    try:
+        for q in query_list[:eff_query_limit]:
+            if len(items) >= eff_limit * 2:
                 break
-            continue
-        if any(_is_tavily_fatal_batch_error(e) for e in local_errors[err_start:]):
-            logger.info("Aborting remaining Tavily queries after terminal auth/rate-limit error")
-            break
+            if time.monotonic() >= deadline or _is_tavily_circuit_open():
+                break
+            err_start = len(local_errors)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            # The retry helper can make up to three attempts plus exponential
+            # backoff. Reserve the remaining total budget for that whole sequence
+            # instead of letting one query spend 3 x the per-request timeout.
+            per_attempt_timeout = max(
+                1.0,
+                min(_TAVILY_REQUEST_TIMEOUT_SEC, remaining / 4.0),
+            )
+            try:
+                results = tavily_search(
+                    q,
+                    api_key=api_key,
+                    max_results=max_results,
+                    timelimit=timelimit,
+                    topic=topic,
+                    errors_out=local_errors,
+                    timeout=per_attempt_timeout,
+                )
+                items.extend(_format_tavily_items(results))
+            except (ValueError, RuntimeError) as exc:
+                error_type, status = _external_error_metadata(exc)
+                logger.warning(
+                    "Tavily search failed query_length=%s error_type=%s status=%s",
+                    len(str(q)),
+                    error_type,
+                    status,
+                )
+                if _is_tavily_fatal_batch_error(exc):
+                    break
+                continue
+            if any(_is_tavily_fatal_batch_error(e) for e in local_errors[err_start:]):
+                logger.info("Aborting remaining Tavily queries after terminal auth/rate-limit error")
+                break
+    finally:
+        _TAVILY_SHARED_DEADLINE.reset(deadline_token)
 
     return ts.dedupe_items(items)[:eff_limit]

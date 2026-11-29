@@ -144,6 +144,7 @@ class NewsService:
                 8,
                 langsearch_api_key,
                 tavily_api_key,
+                force_refresh=bool(force_refresh),
             )
             fut_jp_trends = inner_pool.submit(
                 collect_market_trending_titles,
@@ -151,6 +152,7 @@ class NewsService:
                 8,
                 langsearch_api_key,
                 tavily_api_key,
+                force_refresh=bool(force_refresh),
             )
 
             # 2. タイムアウト待機

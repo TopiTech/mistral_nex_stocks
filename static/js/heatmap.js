@@ -1052,8 +1052,28 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     };
 
-    const onClick = () => {
+    let pointerDownPos = null;
+    const DRAG_THRESHOLD_PX = 6;
+    const onPointerDown = (event) => {
+      if (state.viewMode !== "3d") return;
+      pointerDownPos = { x: event.clientX, y: event.clientY };
+    };
+
+    const onClick = (event) => {
       if (state.viewMode !== "3d" || !state.three.hoveredMesh) return;
+      if (
+        event &&
+        typeof event.clientX === "number" &&
+        typeof event.clientY === "number" &&
+        pointerDownPos
+      ) {
+        const dx = event.clientX - pointerDownPos.x;
+        const dy = event.clientY - pointerDownPos.y;
+        pointerDownPos = null;
+        if (Math.hypot(dx, dy) > DRAG_THRESHOLD_PX) {
+          return;
+        }
+      }
       const stock = state.three.hoveredMesh.userData?.stock;
       if (stock && stock.symbol) {
         const market = stock.market || state.currentMarket || "";
@@ -1116,6 +1136,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     };
 
+    renderer.domElement.addEventListener("pointerdown", onPointerDown);
     renderer.domElement.addEventListener("mousemove", onMouseMove);
     renderer.domElement.addEventListener("click", onClick);
     renderer.domElement.addEventListener("keydown", onKeyDown);

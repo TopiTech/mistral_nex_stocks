@@ -259,6 +259,13 @@ class RealtimeMarketEngine:
         with self.store_lock:
             if registration is not None and not self._registration_is_current_locked(registration):
                 return
+            if (
+                registration is None
+                and payload.get("source") == "tradingview"
+                and hasattr(self.tv_client, "is_symbol_subscribed")
+                and not self.tv_client.is_symbol_subscribed(symbol)
+            ):
+                return
             existing = self.market_store.get(symbol)
             self._apply_resolved_volume_locked(existing, payload, inc_vol_f, yf_vol_fallback)
             self.market_store[symbol] = payload
@@ -1012,6 +1019,16 @@ class RealtimeMarketEngine:
                 self._pts_epoch += 1
                 thread = self.pts_thread
                 bg_executor = getattr(self, "_bg_executor", None)
+            # Stop active network producers and executor immediately BEFORE
+            # waiting on any in-flight PTS HTTP drain (up to 35s) so they stop
+            # emitting upstream traffic and mutating market_store promptly.
+            try:
+                if bg_executor is not None:
+                    bg_executor.shutdown(wait=False, cancel_futures=True)
+            except Exception as exc:
+                logger.debug("Failed shutting down realtime bg executor: %s", exc)
+            self.tv_client.stop()
+            self.yahoojp_scraper.stop()
             # Release _lifecycle_lock before draining/joining so _pts_worker_loop
             # can check _is_pts_worker_current() and exit without deadlocking.
             if (
@@ -1038,13 +1055,6 @@ class RealtimeMarketEngine:
                 if self.pts_thread is not None and not self.pts_thread.is_alive():
                     self.pts_thread = None
                 pts_stopped = self.pts_thread is None
-            try:
-                if bg_executor is not None:
-                    bg_executor.shutdown(wait=False, cancel_futures=True)
-            except Exception as exc:
-                logger.debug("Failed shutting down realtime bg executor: %s", exc)
-            self.tv_client.stop()
-            self.yahoojp_scraper.stop()
             self.yahoojp_scraper.close()
             self.sbi_scraper.close()
             self.nikkei225jp_scraper.close()

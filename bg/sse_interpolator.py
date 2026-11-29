@@ -69,6 +69,8 @@ def _interpolate_and_fluctuate_market(
                 "currency",
                 "sector",
                 "industry",
+                "previous_close",
+                "open",
                 "high",
                 "low",
                 "volume",

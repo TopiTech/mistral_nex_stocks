@@ -5,6 +5,7 @@ Extracted from app_state.py to reduce module complexity.
 Manages stock data, market status, yfinance rate limiting, and circuit breakers.
 """
 
+import inspect
 import logging
 import math
 import threading
@@ -62,6 +63,12 @@ def read_usdjpy_snapshot_from(obj: Any) -> UsdjpySnapshot | None:
     so callers keep their attribute fallback for lightweight test doubles.
     """
     if not isinstance(obj, _UsdjpySnapshotSource):
+        return None
+    # Python 3.11's runtime_checkable Protocol uses getattr()/hasattr(), which
+    # invokes MagicMock.__getattr__ and auto-creates attributes (Python 3.12+
+    # uses getattr_static). Require a real static attribute too so bare
+    # MagicMock / unconfigured spec doubles fall through on all Python versions.
+    if inspect.getattr_static(obj, "get_usdjpy_rate_snapshot", None) is None:
         return None
     if not callable(obj.get_usdjpy_rate_snapshot):
         return None

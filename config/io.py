@@ -75,7 +75,9 @@ def _sync_legacy_preferences_into_runtime(action: str) -> None:
                 legacy_data = json.load(lf)
             with open(config_store.CONFIG_FILE, "r", encoding="utf-8") as rf:
                 runtime_data = json.load(rf)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
+            # RecursionError (deeply nested JSON) is a verification failure:
+            # the legacy file is kept, the sync reports incomplete.
             raise RuntimeError(f"legacy config {action} could not verify mns_master_key") from exc
         if type(legacy_data) is not dict or type(runtime_data) is not dict:
             raise RuntimeError(f"legacy config {action} found non-object JSON")
@@ -366,6 +368,9 @@ def load_config() -> dict[str, Any]:
                         except OSError:
                             pass
                 except (ImportError, OSError) as exc:
+                    # RecursionError from json.load escapes this handler on
+                    # purpose: the unlocked fallback cannot parse it either,
+                    # and the outer corruption handler (M26) owns that case.
                     logger.debug("msvcrt shared lock read failed, falling back: %s", exc)
             else:  # Unix
                 try:
@@ -416,6 +421,8 @@ def load_config() -> dict[str, Any]:
                         except OSError:
                             pass
                 except (ImportError, OSError) as exc:
+                    # RecursionError: see the Windows branch — the outer
+                    # corruption handler owns deeply nested JSON.
                     logger.debug("fcntl shared lock read failed, falling back: %s", exc)
 
             # Fallback to unlocked read if locking failed or was not supported (with bounded retry for Windows sharing violations)
@@ -431,7 +438,15 @@ def load_config() -> dict[str, Any]:
                             except OSError:
                                 read_key = None
                         break
-                    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as read_exc:
+                    except (json.JSONDecodeError, UnicodeDecodeError, OSError, RecursionError) as read_exc:
+                        # RecursionError (deeply nested JSON) is permanent,
+                        # not transient: the loop must not retry it into
+                        # `raise last_err` as if transient. Re-raising sends
+                        # it to the corruption handler below (M26 contract);
+                        # the unlocked-read retry exists only for sharing
+                        # violations from AV/backup tools.
+                        if isinstance(read_exc, RecursionError):
+                            raise
                         last_err = read_exc
                         if attempt < 2:
                             time.sleep(0.05)

@@ -98,6 +98,18 @@ class RealtimeMarketEngine:
         self._dirty_pts_symbols: set[str] = set()
         self._client_pending: dict[str, set[str]] = {}
         self._client_pts_pending: dict[str, set[str]] = {}
+        # Per-client tombstones: market/PTS keys purged by unregister_symbol
+        # that each registered SSE cursor has not yet been told about. The
+        # regular (mode-1) SSE path already announces watchlist removals as
+        # ``_removed`` diff rows, but the mode-2 realtime path is delta-only:
+        # purging the stores/cursors here used to make a removal invisible to
+        # mode-2 clients, whose cards were never deleted (the periodic
+        # full snapshot is applied as more deltas, also without deletions).
+        # Each set is drained by the owning client's next delta poll and
+        # dropped with the client, so it cannot grow past the symbols that
+        # client actually held when they were unregistered.
+        self._removed_market_keys: dict[str, set[str]] = {}
+        self._removed_pts_keys: dict[str, set[str]] = {}
 
         self.sbi_scraper = SBISecuritiesScraper()
         self.nikkei225jp_scraper = Nikkei225JPScraper()
@@ -424,6 +436,8 @@ class RealtimeMarketEngine:
                 self._client_pts_states.pop(cid, None)
                 self._client_pending.pop(cid, None)
                 self._client_pts_pending.pop(cid, None)
+                self._removed_market_keys.pop(cid, None)
+                self._removed_pts_keys.pop(cid, None)
                 evt = self._client_events.pop(cid, None)
                 if evt:
                     evt.set()
@@ -457,6 +471,8 @@ class RealtimeMarketEngine:
             self._client_pts_states.pop(client_id, None)
             self._client_pending.pop(client_id, None)
             self._client_pts_pending.pop(client_id, None)
+            self._removed_market_keys.pop(client_id, None)
+            self._removed_pts_keys.pop(client_id, None)
             evt = self._client_events.pop(client_id, None)
             if evt:
                 evt.set()
@@ -573,24 +589,36 @@ class RealtimeMarketEngine:
                 )
 
     def unregister_symbol(self, symbol: str, market: str) -> None:
-        """Unregister a symbol and purge its stored quote state (incl. PTS)."""
+        """Unregister a symbol and purge its stored quote state (incl. PTS).
+
+        Keys actually purged from the market/PTS stores are queued as
+        per-client tombstones so every connected mode-2 cursor learns the
+        symbol is gone on its next delta poll (see ``_removed_market_keys``).
+        Clients registering later never held the symbol in this engine and
+        correctly receive no tombstone.
+        """
         self._invalidate_registration(symbol, market)
         if market in ("us", "idx"):
             self.tv_client.remove_symbol(_normalize_tv_symbol(symbol))
         elif market == "jp":
             self.yahoojp_scraper.remove_symbol(symbol)
         purge_keys = set(_tv_purge_key_variants(symbol))
+        purged_market_keys: set[str] = set()
+        purged_pts_keys: set[str] = set()
         with self.store_lock:
             for key in list(self.market_store):
                 if key in purge_keys:
                     self.market_store.pop(key, None)
                     self.previous_store.pop(key, None)
                     self._dirty_symbols.discard(key)
+                    purged_market_keys.add(key)
                     for client_state in self._client_states.values():
                         client_state.pop(key, None)
                     for client_pending in self._client_pending.values():
                         client_pending.discard(key)
             for pkey in purge_keys:
+                if pkey in self.pts_store:
+                    purged_pts_keys.add(pkey)
                 self.pts_store.pop(pkey, None)
                 self.previous_pts_store.pop(pkey, None)
                 self._dirty_pts_symbols.discard(pkey)
@@ -598,6 +626,43 @@ class RealtimeMarketEngine:
                     client_state.pop(pkey, None)
                 for client_pending in self._client_pts_pending.values():
                     client_pending.discard(pkey)
+            if purged_market_keys:
+                for cid in self._client_states:
+                    self._removed_market_keys.setdefault(cid, set()).update(
+                        purged_market_keys
+                    )
+            if purged_pts_keys:
+                for cid in self._client_pts_states:
+                    self._removed_pts_keys.setdefault(cid, set()).update(purged_pts_keys)
+        if purged_market_keys or purged_pts_keys:
+            self._notify_all_clients()
+
+    def _drain_removed_tombstones_locked(
+        self,
+        removed_by_client: dict[str, set[str]],
+        client_id: str | None,
+        store: dict[str, TickerPayload],
+        prev_store: dict[str, TickerPayload],
+        deltas: dict[str, TickerPayload],
+    ) -> None:
+        """Fold queued removal tombstones into *deltas* (caller holds store_lock).
+
+        A tombstone is ``{"symbol": key, "_removed": True}`` — the same
+        removal marker the mode-1 diff path uses. It is emitted exactly once
+        per client. A key that is back in *store* (unregister immediately
+        followed by re-register + fresh quote before this poll) gets no
+        tombstone: the pending-quote path already delivered/will deliver a
+        real payload for it. The default (client-less) cursor predates
+        per-client cursors, is never driven by the SSE stream, and keeps its
+        historical no-tombstone behaviour.
+        """
+        if client_id is None:
+            return
+        for sym in removed_by_client.pop(client_id, set()):
+            if sym in store or sym in deltas:
+                continue
+            deltas[sym] = {"symbol": sym, "_removed": True}
+            prev_store.pop(sym, None)
 
     def get_market_snapshot(self, client_id: str | None = None) -> dict[str, TickerPayload]:
         """Return a copy of the current unified market snapshot.
@@ -641,6 +706,17 @@ class RealtimeMarketEngine:
                     deltas[sym] = dict(current)
                     prev_store[sym] = dict(current)
                 pending.clear()
+                # Empty-cursor case: a client seeded from an empty store
+                # (or whose only symbol was just purged) has an empty
+                # prev_store, so tombstones must drain here too — otherwise
+                # they would sit queued forever and leak until disconnect.
+                self._drain_removed_tombstones_locked(
+                    self._removed_market_keys,
+                    client_id,
+                    self.market_store,
+                    prev_store,
+                    deltas,
+                )
             else:
                 for sym in list(pending):
                     cur = self.market_store.get(sym)
@@ -658,6 +734,13 @@ class RealtimeMarketEngine:
                         deltas[sym] = dict(cur)
                         prev_store[sym] = dict(cur)
                     pending.discard(sym)
+                self._drain_removed_tombstones_locked(
+                    self._removed_market_keys,
+                    client_id,
+                    self.market_store,
+                    prev_store,
+                    deltas,
+                )
         if deltas:
             logger.debug(
                 "[Realtime Engine] Market deltas generated for %d symbol(s): %s",
@@ -687,6 +770,15 @@ class RealtimeMarketEngine:
                     deltas[sym] = dict(current)
                     prev_store[sym] = dict(current)
                 pending.clear()
+                # Empty-cursor case: drain tombstones here as well (see
+                # get_market_deltas) or they leak until disconnect.
+                self._drain_removed_tombstones_locked(
+                    self._removed_pts_keys,
+                    client_id,
+                    self.pts_store,
+                    prev_store,
+                    deltas,
+                )
             else:
                 for sym in list(pending):
                     cur = self.pts_store.get(sym)
@@ -706,6 +798,13 @@ class RealtimeMarketEngine:
                         deltas[sym] = dict(cur)
                         prev_store[sym] = dict(cur)
                     pending.discard(sym)
+                self._drain_removed_tombstones_locked(
+                    self._removed_pts_keys,
+                    client_id,
+                    self.pts_store,
+                    prev_store,
+                    deltas,
+                )
         if deltas:
             logger.debug(
                 "[Realtime Engine] PTS deltas generated for %d symbol(s): %s",

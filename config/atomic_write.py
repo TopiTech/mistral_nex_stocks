@@ -91,8 +91,9 @@ def _is_complete_json_object(path: Path) -> bool:
     try:
         with open(path, encoding="utf-8") as handle:
             return isinstance(json.load(handle), dict)
-    except (OSError, ValueError):
-        # ValueError covers JSONDecodeError and UnicodeDecodeError.
+    except (OSError, ValueError, RecursionError):
+        # ValueError covers JSONDecodeError and UnicodeDecodeError;
+        # RecursionError (deeply nested JSON) is the same "incomplete" verdict.
         return False
 
 

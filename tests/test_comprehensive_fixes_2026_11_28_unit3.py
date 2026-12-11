@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-import builtins
-import importlib
+import os
+import subprocess
 import sys
+import textwrap
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -71,32 +73,63 @@ def test_stock_service_allows_raw_cache_and_fallback_during_yf_rate_limit() -> N
     assert res_fb["history"][-1]["c"] == 150.25
 
 
-def test_stock_provider_imports_survive_missing_yfinance_exceptions(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    real_import = builtins.__import__
+def test_stock_provider_imports_survive_missing_yfinance_exceptions() -> None:
+    # C-01 (2026-12-11): this check previously popped services.stock.errors
+    # and services.stock_provider out of sys.modules and re-imported them
+    # under a fake yfinance.exceptions, then restored the old module
+    # objects. The re-imported facade kept referencing freshly created
+    # submodule objects, so after the test sys.modules["services.stock_provider"]
+    # (restored) and the facade resolved through services.stock._shim()
+    # (left behind by the re-import) were different module objects. Writes
+    # to _TICKER_CACHE_MAX through one identity were invisible to the other
+    # (test_get_ticker_cache_is_bounded failed) and services.stock.errors
+    # was left absent from sys.modules (reload() raised ImportError).
+    # Run the missing-exceptions import in a child process instead: the
+    # parent's module identities stay untouched and nothing is left behind.
+    child_code = textwrap.dedent(
+        """
+        import builtins
+        import sys
+        import types
 
-    def _guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
-        if name == "yfinance.exceptions":
-            raise ImportError("simulated older yfinance without exceptions module")
-        return real_import(name, globals, locals, fromlist, level)
+        # Import yfinance fully first so yfinance's own modules keep the real
+        # yfinance.exceptions; then simulate an older build in which the
+        # three provider-facing exception classes are absent by presenting
+        # an attribute-free stand-in only to the modules under test.
+        import yfinance  # noqa: F401
 
-    saved_errors = sys.modules.pop("services.stock.errors", None)
-    saved_provider = sys.modules.pop("services.stock_provider", None)
-    try:
-        monkeypatch.setattr(builtins, "__import__", _guarded_import)
-        errors_mod = importlib.import_module("services.stock.errors")
-        provider_mod = importlib.import_module("services.stock_provider")
+        real_exc_mod = sys.modules["yfinance.exceptions"]
+        fake_exc_mod = types.ModuleType("yfinance.exceptions")
+        for _name in dir(real_exc_mod):
+            if _name not in ("YFRateLimitError", "YFPricesMissingError", "YFTickerMissingError"):
+                setattr(fake_exc_mod, _name, getattr(real_exc_mod, _name))
+        sys.modules["yfinance.exceptions"] = fake_exc_mod
+
+        import services.stock.errors as errors_mod
+        import services.stock_provider as provider_mod
+
         assert provider_mod.YFPricesMissingError is errors_mod.YFPricesMissingError
         assert provider_mod.YFTickerMissingError is errors_mod.YFTickerMissingError
-    finally:
-        monkeypatch.undo()
-        sys.modules.pop("services.stock_provider", None)
-        sys.modules.pop("services.stock.errors", None)
-        if saved_errors is not None:
-            sys.modules["services.stock.errors"] = saved_errors
-        if saved_provider is not None:
-            sys.modules["services.stock_provider"] = saved_provider
+        assert provider_mod.YFRateLimitError is errors_mod.YFRateLimitError
+        assert errors_mod._is_yfinance_rate_limit_error(
+            RuntimeError("429 Too Many Requests")
+        )
+        print("OK")
+        """
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent)
+    env.setdefault("MNS_SKIP_BOOTSTRAP", "1")
+    result = subprocess.run(
+        [sys.executable, "-c", child_code],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "OK" in result.stdout
 
 
 def test_fallback_provider_yahoo_block_marks_session_manager_once(

@@ -300,7 +300,10 @@ def _user_stocks_target_is_complete(path: Path) -> bool:
             return False
         with path.open("r", encoding="utf-8") as handle:
             data = json.load(handle)
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, RecursionError):
+        # RecursionError: a hand-crafted deeply nested file parses beyond the
+        # recursion limit; an incomplete/corrupt target must read as False
+        # (same rule config/io.py applies), not escape _migrate's caller too.
         return False
     if not isinstance(data, dict) or not data:
         return False
@@ -348,6 +351,8 @@ def _migrate_legacy_user_stocks() -> bool:
         tmp_target: Path | None = None
         try:
             with legacy.open("r", encoding="utf-8") as source:
+                # Handled by the fail-closed handler below: RecursionError
+                # from deeply nested JSON keeps the legacy file intact.
                 data = json.load(source)
             if not isinstance(data, dict):
                 raise TypeError("legacy user stocks payload must be a JSON object")
@@ -431,6 +436,10 @@ def _migrate_legacy_user_stocks() -> bool:
             # Another thread/process atomically won O_EXCL creation; leave it intact.
             return True
         except (OSError, TypeError, ValueError, RuntimeError) as exc:
+            # RecursionError (deeply nested JSON) is a RuntimeError subclass,
+            # so it lands here too: a deeply nested legacy payload fails
+            # closed (return False, keep the only recoverable copy) like
+            # every other unparseable input, never escapes into load.
             if tmp_target is not None:
                 try:
                     tmp_target.unlink(missing_ok=True)
@@ -494,7 +503,7 @@ def _locked_read_user_stocks(lock_file: Path):
                     os.close(fd)
                 except OSError:
                     pass
-        except (ImportError, OSError, json.JSONDecodeError) as exc:
+        except (ImportError, OSError, json.JSONDecodeError, RecursionError) as exc:
             logger.debug("msvcrt shared lock read failed for user_stocks: %s", exc)
             return _USER_STOCKS_READ_FAILED
     else:  # Unix
@@ -535,7 +544,7 @@ def _locked_read_user_stocks(lock_file: Path):
                     os.close(lock_fd)
                 except OSError:
                     pass
-        except (ImportError, OSError, json.JSONDecodeError) as exc:
+        except (ImportError, OSError, json.JSONDecodeError, RecursionError) as exc:
             logger.debug("fcntl shared lock read failed for user_stocks: %s", exc)
             return _USER_STOCKS_READ_FAILED
     return _USER_STOCKS_READ_FAILED
@@ -638,7 +647,7 @@ def load_user_stocks(force=False):
                 try:
                     with open(user_stocks_path, "r", encoding="utf-8") as f:
                         raw_data = json.load(f)
-                except (OSError, json.JSONDecodeError) as exc:
+                except (OSError, json.JSONDecodeError, RecursionError) as exc:
                     logger.error("Unlocked read of user_stocks.json also failed: %s", exc)
                     raw_data = _USER_STOCKS_READ_FAILED
 
@@ -656,7 +665,7 @@ def load_user_stocks(force=False):
             if unprotected:
                 try:
                     data = json.loads(unprotected)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, RecursionError):
                     _mark_user_stocks_load_failure(
                         "Decrypted user_stocks.json contains invalid JSON.", start_rev=start_rev
                     )

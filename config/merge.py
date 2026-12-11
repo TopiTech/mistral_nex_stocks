@@ -42,7 +42,7 @@ def _merge_configs(legacy_path: Path, runtime_path: Path) -> bool:
         try:
             with open(legacy_path, "r", encoding="utf-8") as f:
                 legacy_data = json.load(f)
-        except Exception as exc:
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
             logger.warning("Failed to load legacy config for merging: %s", exc)
             return False
 
@@ -55,7 +55,7 @@ def _merge_configs(legacy_path: Path, runtime_path: Path) -> bool:
                     runtime_data = json.load(f)
             else:
                 runtime_data = {}
-        except Exception as exc:
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
             logger.warning("Failed to load runtime config for merging: %s", exc)
             # If runtime config exists but is corrupted, abort merging to avoid writing on corrupt file
             return False
@@ -114,7 +114,9 @@ def _remove_stale_legacy_config(legacy_path: Path, runtime_path: Path) -> bool:
             runtime_data = json.load(f)
         with open(legacy_path, "r", encoding="utf-8") as f:
             legacy_data = json.load(f)
-    except (OSError, RuntimeError, ValueError) as exc:
+    except (OSError, RuntimeError, ValueError, RecursionError) as exc:
+        # RecursionError (deeply nested JSON): validation failed, so the
+        # stale legacy file is kept — the safe direction for credential files.
         logger.debug("Could not validate stale legacy config before removal: %s", exc)
         return False
 

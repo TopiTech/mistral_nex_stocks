@@ -359,10 +359,141 @@
       );
     }
 
+    /**
+     * Tombstone row sent by the engine when a symbol was unregistered: it
+     * carries no usable price, only the removal marker. A row is a removal
+     * iff it is a plain object with ``_removed === true`` and no price — a
+     * genuine quote always carries a positive price, so a producer payload
+     * can never be misread as a removal. Malformed/absent values are not
+     * tombstones (they fall through to the existing invalid-price guards).
+     * @param {Object} data - One delta row.
+     * @returns {boolean}
+     */
+    _isRemovalTombstone(data) {
+      return (
+        data !== null &&
+        typeof data === "object" &&
+        !Array.isArray(data) &&
+        data._removed === true &&
+        this._parsePositivePrice(data.price) === null
+      );
+    }
+
+    /**
+     * Remove every DOM card and state entry for a removed symbol, reusing
+     * the single-owner teardown/purge helpers the mode-1 `_removed` diff
+     * path already uses, so a mode-2 removal leaves no residue either:
+     * chart/abort-controller teardown, wrapper unregistration, per-stockKey
+     * cache purge, and the `window.state.stocks` entry. DOM-cache entries
+     * are evicted (they would otherwise keep returning the detached
+     * wrappers until the registry version changes). Card counting and the
+     * portfolio tab are refreshed when the helpers exist.
+     * @param {string} symbol - Delta key (any market_store spelling).
+     * @param {Object} data - Tombstone row (may carry a market hint).
+     */
+    _applyRemovalTombstone(symbol, data) {
+      const cached = this._getElements(symbol);
+      const marketHint =
+        data && typeof data.market === "string" ? data.market : null;
+
+      // Drop the state entries first (splice-safe: in-place mutation keeps
+      // the arrays api.js renders from consistent for the next snapshot).
+      if (window.state && window.state.stocks) {
+        ["us", "jp", "idx"].forEach((m) => {
+          if (marketHint && m !== marketHint) return;
+          const list = window.state.stocks[m];
+          if (!Array.isArray(list)) return;
+          for (let i = list.length - 1; i >= 0; i -= 1) {
+            const st = list[i];
+            if (
+              st &&
+              (st.symbol === symbol ||
+                st.symbol === cached.bareSymbol ||
+                st.symbol === `${cached.cleanCode}.T` ||
+                st.symbol === cached.cleanCode)
+            ) {
+              list.splice(i, 1);
+            }
+          }
+        });
+      }
+
+      const seenWrappers = new Set();
+      const seenStockKeys = new Set();
+      const teardownWrapper = (wrapper) => {
+        if (!wrapper || seenWrappers.has(wrapper)) return;
+        seenWrappers.add(wrapper);
+        const stockKey =
+          wrapper.dataset && wrapper.dataset.stockKey
+            ? wrapper.dataset.stockKey
+            : null;
+        if (typeof window._teardownStockWrapper === "function" && stockKey) {
+          window._teardownStockWrapper(wrapper, {
+            purgeCaches: true,
+            removeNode: true,
+          });
+        } else {
+          if (stockKey) seenStockKeys.add(stockKey);
+          if (typeof wrapper.remove === "function") wrapper.remove();
+        }
+      };
+      (cached.wrappers || []).forEach(teardownWrapper);
+      // Also catch cards the domCache did not know about (e.g. created after
+      // the last lookup): query by every spelling the cache lookup uses.
+      if (typeof document !== "undefined") {
+        const esc =
+          typeof CSS !== "undefined" && typeof CSS.escape === "function"
+            ? CSS.escape
+            : function (s) {
+                return String(s).replace(/[^a-zA-Z0-9_-]/g, function (c) {
+                  return "\\" + c;
+                });
+              };
+        const selectors = [
+          `.stock-wrapper[data-symbol="${esc(symbol)}"]`,
+          `.stock-wrapper[data-symbol="${esc(cached.bareSymbol)}"]`,
+          `.stock-wrapper[data-symbol="${esc(`${cached.cleanCode}.T`)}"]`,
+          `.stock-wrapper[data-symbol="${esc(cached.cleanCode)}"]`,
+        ];
+        document.querySelectorAll(selectors.join(",")).forEach(teardownWrapper);
+      }
+      seenStockKeys.forEach((stockKey) => {
+        if (typeof window.purgeStockKeyCaches === "function") {
+          window.purgeStockKeyCaches(stockKey);
+        }
+      });
+      // Evict every domCache spelling so a later lookup cannot resurrect
+      // the detached wrappers.
+      [
+        symbol,
+        cached.bareSymbol,
+        `${cached.cleanCode}.T`,
+        cached.cleanCode,
+      ].forEach((key) => {
+        if (typeof key === "string" && key) this.domCache.delete(key);
+      });
+
+      if (typeof window !== "undefined") {
+        if (typeof window.updateTabCounts === "function") {
+          window.updateTabCounts();
+        }
+        if (
+          document.querySelector?.(".tab.active")?.id === "tab-portfolio" &&
+          typeof window.debouncedRenderPortfolio === "function"
+        ) {
+          window.debouncedRenderPortfolio();
+        }
+      }
+    }
+
     _applyPtsDeltasNow(deltas) {
       Object.keys(deltas).forEach((symbol) => {
         const rawData = deltas[symbol];
         if (!rawData) return;
+        if (this._isRemovalTombstone(rawData)) {
+          this._applyRemovalTombstone(symbol, rawData);
+          return;
+        }
 
         const rawPrice = rawData.price;
         const isExplicitClear =
@@ -452,6 +583,11 @@
       Object.keys(deltas).forEach((symbol) => {
         const data = deltas[symbol];
         if (!data) return;
+        if (this._isRemovalTombstone(data)) {
+          this._applyRemovalTombstone(symbol, data);
+          hasStockUpdate = true;
+          return;
+        }
 
         const validPrice = this._parsePositivePrice(data.price);
         const newPrice = validPrice;

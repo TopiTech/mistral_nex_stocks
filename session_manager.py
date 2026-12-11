@@ -239,8 +239,9 @@ def reset_yfinance_auth() -> None:
 
         if hasattr(yfc, "get_cookie_cache"):
             cc = yfc.get_cookie_cache()
-            if hasattr(cc, "clear") and callable(cc.clear):
-                cc.clear()
+            clear = getattr(cc, "clear", None)
+            if callable(clear):
+                clear()
                 found.append("cookie_cache.clear()")
             elif hasattr(cc, "store") and callable(cc.store):
                 # In yfinance 1.5.1, storing None deletes the strategy row from the SQLite database

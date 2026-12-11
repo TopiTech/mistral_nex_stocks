@@ -148,7 +148,15 @@ jobs:
         run: uv run --locked --group security bandit --configfile pyproject.toml -r . --severity-level medium -f txt -o bandit_report.txt
 
       - name: Run pip-audit
-        run: uv run --locked --group security pip-audit --strict
+        # 2026-12-11: orjson 3.13.0 is the newest release and has no fixed
+        # version yet (PYSEC-2026-4403..4406). Drop these ignores as soon as
+        # orjson ships a fix.
+        run: |
+          uv run --locked --group security pip-audit --strict \
+            --ignore-vuln PYSEC-2026-4403 \
+            --ignore-vuln PYSEC-2026-4404 \
+            --ignore-vuln PYSEC-2026-4405 \
+            --ignore-vuln PYSEC-2026-4406
 
       - name: Verify SRI Hashes in HTML
         run: |

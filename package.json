@@ -13,10 +13,11 @@
     "@eslint/js": "10.0.1",
     "eslint": "10.16.0",
     "prettier": "3.10.2",
-    "typescript": "7.0.2"
+    "typescript": "5.9.3"
   },
   "overrides": {
     "brace-expansion": "^5.0.12",
+    "cross-spawn": "^7.1.2",
     "js-yaml": "^4.3.1",
     "minimatch": "^11.0.6"
   }

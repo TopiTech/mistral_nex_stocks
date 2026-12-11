@@ -448,9 +448,9 @@ def api_stock_history() -> Any:
             resp = jsonify(payload)
         if is_cacheable and isinstance(payload, dict) and "error" not in payload and not payload.get("fetching"):
             if is_market_open(market):
-                resp.headers["Cache-Control"] = "public, max-age=60"
+                resp.headers["Cache-Control"] = "private, max-age=60"
             else:
-                resp.headers["Cache-Control"] = "public, max-age=3600"
+                resp.headers["Cache-Control"] = "private, max-age=3600"
         else:
             resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
         return resp

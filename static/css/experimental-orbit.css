@@ -46,6 +46,7 @@ body.observatory-page .orbit-canvas {
   -webkit-backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--cosmic-border);
   display: flex;
+  flex-direction: row;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
@@ -404,6 +405,12 @@ body.observatory-page .orbit-canvas {
   background: rgba(245, 158, 11, 0.2);
   color: var(--cosmic-amber);
   border: 1px solid rgba(245, 158, 11, 0.4);
+}
+
+.time-badge.error {
+  background: rgba(244, 63, 94, 0.2);
+  color: #fb7185;
+  border: 1px solid rgba(244, 63, 94, 0.45);
 }
 
 .timeline-display-text {

@@ -221,6 +221,15 @@
       }
     }
 
+    suspend() {
+      this.stopTimelapse();
+      this.clearRetryTimers();
+      for (const controller of this.inFlightRequests.values()) {
+        controller.abort();
+      }
+      this.inFlightRequests.clear();
+    }
+
     destroy() {
       if (typeof this._unsubState === "function") {
         this._unsubState();
@@ -467,7 +476,7 @@
           }
           if (this.els.timeBadge) {
             this.els.timeBadge.textContent = "ERROR";
-            this.els.timeBadge.className = "time-badge scrubbed";
+            this.els.timeBadge.className = "time-badge error";
           }
           if (this.els.timeSlider) {
             this.els.timeSlider.disabled = true;
@@ -519,7 +528,7 @@
       }
       if (this.els.timeBadge) {
         this.els.timeBadge.textContent = "ERROR";
-        this.els.timeBadge.className = "time-badge scrubbed";
+        this.els.timeBadge.className = "time-badge error";
       }
       if (this.els.timeSlider) {
         this.els.timeSlider.disabled = true;

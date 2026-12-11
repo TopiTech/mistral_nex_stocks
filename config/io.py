@@ -19,6 +19,7 @@ from typing import Any, Literal
 import config_store
 from config.atomic_write import (
     _migrate_legacy_runtime_file,
+    _replace_with_retry,
     _sweep_stale_tmp_files,
     _write_and_replace_with_lock,
 )
@@ -74,15 +75,11 @@ def _sync_legacy_preferences_into_runtime(action: str) -> None:
                 legacy_data = json.load(lf)
             with open(config_store.CONFIG_FILE, "r", encoding="utf-8") as rf:
                 runtime_data = json.load(rf)
-        except (OSError, ValueError):
-            legacy_data = None
-            runtime_data = None
-        if (
-            isinstance(legacy_data, dict)
-            and isinstance(runtime_data, dict)
-            and legacy_data.get("mns_master_key")
-            and not runtime_data.get("mns_master_key")
-        ):
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"legacy config {action} could not verify mns_master_key") from exc
+        if type(legacy_data) is not dict or type(runtime_data) is not dict:
+            raise RuntimeError(f"legacy config {action} found non-object JSON")
+        if legacy_data.get("mns_master_key") and not runtime_data.get("mns_master_key"):
             logger.warning(
                 "Keeping legacy config %s because runtime config lacks mns_master_key",
                 config_store.LEGACY_CONFIG_FILE,
@@ -674,7 +671,8 @@ def save_config(
                     # (clear_api_credentials relies on that contract).
                     existing_credentials = existing_data.get("api_credentials")
                     if (
-                        "api_credentials" not in cfg
+                        preserve_protected
+                        and "api_credentials" not in cfg
                         and isinstance(existing_credentials, dict)
                         and existing_credentials
                     ):
@@ -733,20 +731,22 @@ def save_config(
                     with restrictive_umask_lock():
                         old_umask = os.umask(0o077)
                         try:
-                            fd = os.open(str(backup_tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                            with safe_fdopen(fd, "w", encoding="utf-8") as f:
-                                json.dump(backup_data, f, ensure_ascii=False, indent=2)
-                                f.flush()
-                                try:
-                                    os.fsync(f.fileno())
-                                except OSError:
-                                    pass
+                            fd = os.open(
+                                str(backup_tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+                            )
                         finally:
                             os.umask(old_umask)
+                    with safe_fdopen(fd, "w", encoding="utf-8") as f:
+                        json.dump(backup_data, f, ensure_ascii=False, indent=2)
+                        f.flush()
+                        try:
+                            os.fsync(f.fileno())
+                        except OSError:
+                            pass
                 backup_file = config_store.CONFIG_FILE.with_suffix(
                     config_store.CONFIG_FILE.suffix + ".bak"
                 )
-                os.replace(backup_tmp, backup_file)
+                _replace_with_retry(backup_tmp, backup_file)
                 if not config_store._is_windows() and backup_file.exists():
                     try:
                         os.chmod(backup_file, 0o600)

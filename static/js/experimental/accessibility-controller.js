@@ -124,6 +124,14 @@
         );
         this._onHelpCloseClick = null;
       }
+      if (this._announceRafId && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(this._announceRafId);
+        this._announceRafId = null;
+      }
+      if (this._announceTimerId) {
+        clearTimeout(this._announceTimerId);
+        this._announceTimerId = null;
+      }
       if (this._motionMediaQuery && this._motionListener) {
         try {
           this._motionMediaQuery.removeEventListener(
@@ -197,26 +205,11 @@
       switch (e.key) {
         case "Escape":
           if (
-            this.els.searchModal &&
-            !this.els.searchModal.classList.contains("hidden")
-          ) {
-            this.closeSearchModal();
-            e.preventDefault();
-          } else if (this.state.state.aiDiveOpen) {
-            this.state.closeAiDive();
-            e.preventDefault();
-          } else if (
             this.state.state.isConnectMode ||
             this.state.state.connectedSymbols.length > 0
           ) {
             this.state.clearConnectedSymbols();
             this.state.toggleConnectMode(false);
-            e.preventDefault();
-          } else if (
-            this.els.helpModal &&
-            !this.els.helpModal.classList.contains("hidden")
-          ) {
-            this.closeHelpModal();
             e.preventDefault();
           }
           break;
@@ -441,7 +434,27 @@
 
     announce(message) {
       if (!this.els.liveRegion || !message) return;
-      this.els.liveRegion.textContent = message;
+      this.els.liveRegion.textContent = "";
+      if (this._announceRafId && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(this._announceRafId);
+        this._announceRafId = null;
+      }
+      if (this._announceTimerId) {
+        clearTimeout(this._announceTimerId);
+        this._announceTimerId = null;
+      }
+      const applyMessage = () => {
+        this._announceRafId = null;
+        this._announceTimerId = null;
+        if (this.els.liveRegion) {
+          this.els.liveRegion.textContent = message;
+        }
+      };
+      if (typeof requestAnimationFrame === "function") {
+        this._announceRafId = requestAnimationFrame(applyMessage);
+      } else {
+        this._announceTimerId = setTimeout(applyMessage, 16);
+      }
     }
 
     updatePauseUI(isPaused) {

@@ -110,7 +110,7 @@ def sanitize_ai_portfolio(portfolio: dict[str, Any]) -> dict[str, Any]:
             clean[key] = _strip_html_tags(val.strip())[:_MAX_TEXT_LEN]
 
     raw_id = str(portfolio.get("id") or "").strip()
-    clean["id"] = _strip_html_tags(raw_id)[:_MAX_ID_LEN] or f"custom-{uuid.uuid4().hex[:8]}"
+    clean["id"] = _strip_html_tags(raw_id).strip()[:_MAX_ID_LEN] or f"custom-{uuid.uuid4().hex[:8]}"
 
     items = portfolio.get("items")
     clean_items: list[dict[str, Any]] = []
@@ -181,7 +181,7 @@ def sanitize_ai_portfolio(portfolio: dict[str, Any]) -> dict[str, Any]:
                     "name": item_name,
                     "weight_pct": round(weight_pct, 2),
                     "target_price": target_price,
-                    "rationale": _strip_html_tags(str(it.get("rationale") or ""))[
+                    "rationale": _strip_html_tags(str(it.get("rationale") or "")).strip()[
                         :_MAX_RATIONALE_LEN
                     ],
                     "risk_level": risk_level,
@@ -300,7 +300,8 @@ def _sanitize_stored_ai_portfolios(raw_items: list[Any]) -> list[dict[str, Any]]
         if not isinstance(item, dict):
             continue
         raw_id = item.get("id")
-        if isinstance(raw_id, str) and raw_id.strip():
+        stripped_id = _strip_html_tags(raw_id).strip()[:_MAX_ID_LEN] if isinstance(raw_id, str) else ""
+        if stripped_id:
             candidate = item
         else:
             candidate = dict(item)
@@ -534,8 +535,14 @@ def delete_custom_ai_portfolio(portfolio_id: str) -> bool:
         # I/O failure (OSError, AV-induced Windows lock) reported the id as
         # missing. Storage failures re-raise as the typed error so the route's
         # existing 503 branch reports them honestly.
-        logger.error("Failed to delete custom AI portfolio (%s): %s", _safe_log_theme(portfolio_id), e)
-        raise PortfolioStorageError(f"Failed to delete portfolio {portfolio_id}: {e}") from e
+        logger.error(
+            "Failed to delete custom AI portfolio (%s) error_type=%s",
+            _safe_log_theme(portfolio_id),
+            type(e).__name__,
+        )
+        raise PortfolioStorageError(
+            f"Failed to delete portfolio {_safe_log_theme(portfolio_id)}"
+        ) from e
 
 
 def _theme_matches_keywords(
@@ -818,6 +825,27 @@ def _get_ai_generation_event(key: str) -> threading.Event | None:
         return _AI_GEN_INFLIGHT.get(key)
 
 
+_ORIG_ACQUIRE_AI_GEN_SLOT = _acquire_ai_generation_slot
+_ORIG_GET_AI_GEN_EVENT = _get_ai_generation_event
+
+
+def _acquire_or_get_ai_generation_event(key: str) -> tuple[bool, threading.Event | None]:
+    """Atomically claim the generation slot or return the active leader's Event."""
+    if (
+        _acquire_ai_generation_slot is not _ORIG_ACQUIRE_AI_GEN_SLOT
+        or _get_ai_generation_event is not _ORIG_GET_AI_GEN_EVENT
+    ):
+        acquired = bool(_acquire_ai_generation_slot(key))
+        return acquired, (None if acquired else _get_ai_generation_event(key))
+    with _AI_GEN_LOCK:
+        existing = _AI_GEN_INFLIGHT.get(key)
+        if existing is not None:
+            return False, existing
+        event = threading.Event()
+        _AI_GEN_INFLIGHT[key] = event
+        return True, event
+
+
 def _record_ai_generation_outcome(
     key: str,
     *,
@@ -921,7 +949,9 @@ def generate_ai_portfolio_by_theme(
     # Serialize concurrent generations for the same theme: if another request
     # is already generating it, wait for that request to finish and reuse the
     # portfolio it persisted instead of starting a second generation.
-    if not _acquire_ai_generation_slot(key):
+    acquired_slot, inflight_event = _acquire_or_get_ai_generation_event(key)
+    acquired_after_wait = False
+    if not acquired_slot:
         logger.info("AI portfolio generation in progress for theme/id: %s; waiting", safe_log_id)
         # A third request can win the slot between our event wake-up and the
         # re-acquisition. Re-check the leader's outcome / saved result and retry
@@ -929,16 +959,18 @@ def generate_ai_portfolio_by_theme(
         # into a 503, while ensuring force_rebalance waiters never silently
         # return stale pre-rebalance disk data on leader failure or timeout.
         deadline = time.monotonic() + _AI_GEN_HANDOFF_TIMEOUT_SEC
-        acquired_after_wait = False
+        current_event: threading.Event | None = inflight_event
         for _attempt in range(_AI_GEN_HANDOFF_MAX_ATTEMPTS):
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
                 break
-            inflight_event = _get_ai_generation_event(key)
-            waited = bool(inflight_event is not None and inflight_event.wait(remaining))
+            waited = bool(current_event is not None and current_event.wait(remaining))
             if waited:
-                outcome = _get_ai_generation_outcome(inflight_event)
+                outcome = _get_ai_generation_outcome(current_event)
                 if outcome is not None:
+                    leader_error = outcome.get("error")
+                    if isinstance(leader_error, PortfolioStorageError):
+                        raise leader_error
                     leader_result = outcome.get("result")
                     if isinstance(leader_result, dict):
                         logger.info(
@@ -962,14 +994,13 @@ def generate_ai_portfolio_by_theme(
                         safe_log_id,
                     )
                     return saved
-            if _acquire_ai_generation_slot(key):
+            reacquired, next_event = _acquire_or_get_ai_generation_event(key)
+            if reacquired:
                 acquired_after_wait = True
                 break
+            current_event = next_event
             if not waited:
-                # No event existed at the observed instant (the owner released
-                # between our lookup and wait) or the wait timed out. Yield
-                # briefly so a concurrent owner can publish its event rather
-                # than spinning.
+                # Yield briefly when wait timed out or no progress occurred.
                 time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
         if not acquired_after_wait:
             logger.warning(
@@ -982,23 +1013,14 @@ def generate_ai_portfolio_by_theme(
             )
 
     try:
-        # Perform Web Search to gather real-time market news & stock research for theme
-        tavily_key = get_tavily_api_key()
-        langsearch_key = get_langsearch_api_key()
-        search_context = ""
-        try:
-            search_context = collect_symbol_research_context(
-                symbol=search_theme,
-                name=search_theme,
-                market="us",
-                langsearch_api_key=langsearch_key,
-                tavily_api_key=tavily_key,
-            )
-        except Exception as se:
-            logger.warning(
-                "Web search for AI portfolio theme encountered issue theme_length=%s error_type=%s",
-                len(search_theme),
-                type(se).__name__,
+        if acquired_after_wait:
+            existing_saved = _find_saved_ai_portfolio(clean_id, search_theme)
+            if existing_saved and isinstance(existing_saved.get("theme"), str) and not preset_config:
+                search_theme = existing_saved["theme"]
+            existing_custom_id = (
+                existing_saved.get("id")
+                if (existing_saved and isinstance(existing_saved.get("id"), str))
+                else None
             )
 
         if not api_key:
@@ -1016,6 +1038,43 @@ def generate_ai_portfolio_by_theme(
                 api_key = get_mistral_api_key()
         from credential_manager import is_preview_api_key
 
+        if is_preview_api_key(api_key):
+            logger.info(
+                "AI portfolio generation skipped external calls in preview mode for theme: %s",
+                _safe_log_theme(search_theme),
+            )
+            res = _fallback_or_preserve_existing(
+                "APIキーが未設定またはプレビューモードのため、以前保存したポートフォリオを表示しています。"
+            )
+            _record_ai_generation_outcome(key, result=res)
+            return res
+
+        # Sanitize the user-supplied theme before passing it to search/LLM:
+        # strip control/XML metacharacters and cap length to prevent log injection
+        # or prompt/query blowup (S5-02).
+        prompt_theme = _sanitize_prompt_text(search_theme, max_len=120)
+        research_query = _safe_log_theme(prompt_theme) or _safe_log_theme(search_theme)
+
+        # Perform Web Search to gather real-time market news & stock research for theme
+        tavily_key = get_tavily_api_key()
+        langsearch_key = get_langsearch_api_key()
+        search_context = ""
+        try:
+            search_context = collect_symbol_research_context(
+                symbol=research_query,
+                name=research_query,
+                market="us",
+                langsearch_api_key=langsearch_key,
+                tavily_api_key=tavily_key,
+                context_label=f"ai_portfolio_theme preset={_safe_log_theme(preset_id or 'custom')}",
+            )
+        except Exception as se:
+            logger.warning(
+                "Web search for AI portfolio theme encountered issue theme_length=%s error_type=%s",
+                len(search_theme),
+                type(se).__name__,
+            )
+
         if not api_key or is_preview_api_key(api_key):
             logger.info(
                 "AI API key not configured or in preview mode; returning fallback or preserved portfolio for theme: %s",
@@ -1026,12 +1085,6 @@ def generate_ai_portfolio_by_theme(
             )
             _record_ai_generation_outcome(key, result=res)
             return res
-
-        # Sanitize the user-supplied theme before interpolating it into the LLM
-        # prompt: strip control/XML metacharacters and cap its length so a
-        # malformed or extremely long theme cannot corrupt the prompt or blow
-        # up token usage (mirrors MNS-002 in ai_service).
-        prompt_theme = _sanitize_prompt_text(search_theme, max_len=120)
 
         # Format Mistral LLM prompt incorporating web search context
         context_block = (
@@ -1175,8 +1228,7 @@ def generate_ai_portfolio_by_theme(
                     _safe_log_theme(search_theme),
                 )
 
-        except PortfolioStorageError as storage_exc:
-            _record_ai_generation_outcome(key, error=storage_exc)
+        except PortfolioStorageError:
             raise
         except Exception as e:
             logger.error(
@@ -1194,5 +1246,8 @@ def generate_ai_portfolio_by_theme(
         )
         _record_ai_generation_outcome(key, result=fallback_res)
         return fallback_res
+    except PortfolioStorageError as storage_exc:
+        _record_ai_generation_outcome(key, error=storage_exc)
+        raise
     finally:
         _release_ai_generation_slot(key)

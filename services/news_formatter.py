@@ -161,7 +161,7 @@ def _is_noise_news_line(line):
         return True
     if "<a " in lower or "<li" in lower or "<ol" in lower or "<ul" in lower:
         return True
-    if re.search(r"<[^>]+>", s):
+    if re.search(r"</?[a-zA-Z][a-zA-Z0-9-]*(?:\s[^>]*)?/?>", s):
         return True
     if lower.startswith(("http://", "https://")):
         return True
@@ -180,6 +180,8 @@ def _is_noise_news_line(line):
 
 
 def _parse_lines(text):
+    if isinstance(text, (list, tuple, dict)):
+        text = _coerce_news_section_text(text)
     lines = []
     for line in str(text or "").splitlines():
         s = re.sub(r"^\s*(?:[-*•▪]|\d+[.)])\s*", "", line).strip()

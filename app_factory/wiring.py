@@ -66,8 +66,18 @@ def _apply_proxy_fix(app: Flask) -> None:
 
 
 def _configure_secret_key(app: Flask) -> None:
-    """Configure Flask secret key from env or auto-generated store."""
+    """Configure Flask secret key from explicit config, env, or auto-generated store."""
     from utils.env_helpers import _is_production_env
+
+    app_config = getattr(app, "config", None)
+    existing_secret = (
+        app_config.get("SECRET_KEY")
+        if app_config is not None and hasattr(app_config, "get")
+        else None
+    )
+    if isinstance(existing_secret, (str, bytes)) and existing_secret:
+        app.secret_key = existing_secret
+        return
 
     _is_prod_env = _is_production_env()
     _flask_secret = (os.environ.get("FLASK_SECRET_KEY") or "").strip()

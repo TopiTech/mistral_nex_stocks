@@ -4,6 +4,8 @@
 import logging
 import queue
 import re
+import threading
+import weakref
 from typing import Any
 
 import trend_sources as ts
@@ -37,6 +39,17 @@ from services.search.tavily import (
 from utils.caching import _get_cached_value, _set_cached_value
 
 logger = logging.getLogger(__name__)
+
+_TRENDS_SYNC_LOCK = threading.Lock()
+_TRENDS_SYNC_INFLIGHT: dict[tuple[str, bool], threading.Event] = {}
+_TRENDS_SYNC_OUTCOMES: weakref.WeakKeyDictionary[threading.Event, list[str]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _sanitize_log_label(value: Any, max_len: int = 120) -> str:
+    """Strip control/newline characters before logging search context labels."""
+    return re.sub(r"[\r\n\x00-\x1f\x7f]+", " ", str(value or "")).strip()[:max_len]
 
 
 def _dedupe_items(items):
@@ -75,6 +88,7 @@ def _execute_search_strategy(
 
     Returns a deduplicated list of search result items.
     """
+    context_label = _sanitize_log_label(context_label)
     if strategy == "langsearch":
         ls_items: list[Any] = _collect_langsearch_items(
             queries,
@@ -300,12 +314,19 @@ def collect_symbol_research_context(
     langsearch_api_key="",
     tavily_api_key="",
     errors_out: list[Any] | None = None,
+    *,
+    context_label: str | None = None,
 ):
     """Collects deep research context for a specific stock ticker."""
     region, queries = _symbol_ddgs_queries(symbol, name, market)
     ts_items = ts.collect_symbol_research_items(symbol, name, market)
 
     strategy = _determine_search_strategy(tavily_api_key, langsearch_api_key)
+    safe_label = (
+        _sanitize_log_label(context_label)
+        if context_label is not None
+        else _sanitize_log_label(f"symbol_research market={market} symbol={symbol}")
+    )
     search_items = _execute_search_strategy(
         strategy,
         queries,
@@ -318,7 +339,7 @@ def collect_symbol_research_context(
         limit=8,
         query_limit=3,
         tavily_topic="general",
-        context_label=f"symbol_research market={market} symbol={symbol}",
+        context_label=safe_label,
         errors_out=errors_out,
     )
 
@@ -425,10 +446,10 @@ def _schedule_market_trends_refresh_async(
             )
         except Exception as exc:
             logger.warning(
-                "News trends async refresh failed: market=%s source=%s error=%s",
+                "News trends async refresh failed: market=%s source=%s error_type=%s",
                 market,
                 strategy,
-                exc,
+                type(exc).__name__,
             )
         finally:
             with app_state.ai.trends_refresh_lock:
@@ -467,7 +488,11 @@ def _schedule_market_trends_refresh_async(
         # /api/trending が 500 になる（R7）。
         with app_state.ai.trends_refresh_lock:
             app_state.ai.trends_refresh_inflight.discard(cache_key)
-        logger.info("Market trends refresh could not be scheduled for %s: %s", cache_key, exc)
+        logger.info(
+            "Market trends refresh could not be scheduled for %s error_type=%s",
+            cache_key,
+            type(exc).__name__,
+        )
         return False
 
 
@@ -488,22 +513,56 @@ def _get_market_trending_titles(
         if isinstance(cached, str) and cached.strip():
             return [t.strip() for t in re.split(r"[\n,、]+", cached) if t.strip()]
 
-    logger.info(
-        "Market trending cache miss, building synchronously: market=%s strategy=%s",
-        market,
-        strategy,
-    )
-    trend_titles = _build_market_trending_titles(market, langsearch_api_key, tavily_api_key)
-    if trend_titles:
-        _set_cached_value(cache_key, trend_titles, duration=300)
-        return trend_titles
+    inflight_key = (cache_key, bool(force_refresh))
+    is_leader = False
+    wait_event: threading.Event | None = None
+    with _TRENDS_SYNC_LOCK:
+        existing_event = _TRENDS_SYNC_INFLIGHT.get(inflight_key)
+        if existing_event is not None:
+            wait_event = existing_event
+        else:
+            leader_event = threading.Event()
+            _TRENDS_SYNC_INFLIGHT[inflight_key] = leader_event
+            is_leader = True
 
-    # M13 (2026-11-07 review): a failed/empty build was never negative-
-    # cached, so during a provider outage every request re-ran the full
-    # multi-provider cascade (~30-80s) while the rate limiter allowed 30/min
-    # — same class as the negative-cache the news/research context path
-    # already uses. The empty-list marker lives in the same duration bucket
-    # the reader consults (300s, matching the success TTL); the reader
-    # returns it as-is and the next rebuild happens after the TTL.
-    _set_cached_value(cache_key, [], duration=300)
-    return []
+    if not is_leader and wait_event is not None:
+        wait_event.wait(timeout=30.0)
+        with _TRENDS_SYNC_LOCK:
+            outcome = _TRENDS_SYNC_OUTCOMES.get(wait_event)
+        if outcome is not None:
+            return list(outcome)
+        if not force_refresh:
+            cached_after = _get_cached_value(cache_key, duration=300, default=None)
+            if isinstance(cached_after, list):
+                return cached_after
+            if isinstance(cached_after, str) and cached_after.strip():
+                return [t.strip() for t in re.split(r"[\n,、]+", cached_after) if t.strip()]
+
+    trend_titles: list[str] = []
+    try:
+        logger.info(
+            "Market trending cache miss, building synchronously: market=%s strategy=%s",
+            market,
+            strategy,
+        )
+        trend_titles = _build_market_trending_titles(market, langsearch_api_key, tavily_api_key)
+        if trend_titles:
+            _set_cached_value(cache_key, trend_titles, duration=300)
+            return trend_titles
+
+        # M13 (2026-11-07 review): a failed/empty build was never negative-
+        # cached, so during a provider outage every request re-ran the full
+        # multi-provider cascade (~30-80s) while the rate limiter allowed 30/min
+        # — same class as the negative-cache the news/research context path
+        # already uses. The empty-list marker lives in the same duration bucket
+        # the reader consults (300s, matching the success TTL); the reader
+        # returns it as-is and the next rebuild happens after the TTL.
+        _set_cached_value(cache_key, [], duration=300)
+        return []
+    finally:
+        if is_leader:
+            with _TRENDS_SYNC_LOCK:
+                finished_event = _TRENDS_SYNC_INFLIGHT.pop(inflight_key, None)
+                if finished_event is not None:
+                    _TRENDS_SYNC_OUTCOMES[finished_event] = list(trend_titles)
+                    finished_event.set()

@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import bg.common as _bg_common_mod
+import bg.leader_election as _bg_leader_mod
+import bg.sync_worker as _bg_sync_mod
 from bg.common import (
     _SSE_KEEPALIVE_FRAME,
     FULL_SNAPSHOT_INTERVAL,
@@ -11,24 +14,13 @@ from bg.common import (
     _build_sse_light_stocks_payload,
     _invalidate_sse_payload_cache,
     _raw_announce_current_market_state,
-    _sse_full_snapshot_counter,
-    _sse_payload_cache,
-    _sse_payload_cached_generation,
-    _sse_payload_generation,
-    _sse_payload_jp_open,
     _sse_payload_lock,
-    _sse_payload_us_open,
-    _sse_payload_yf_limited,
-    _sse_prev_indices,
-    _sse_prev_stocks,
     announce_current_market_state,
     announce_real_market_state,
 )
 from bg.leader_election import (
     _ATOMIC_LOCK_STALE_SEC,
-    _LEADER_LOCK_FILE,
     APP_DATA_DIR,
-    _is_sync_leader,
     _pid_is_alive,
     _release_leader_lock,
     _set_is_sync_leader,
@@ -50,7 +42,6 @@ from bg.sync_worker import (
     _handle_yfinance_error,
     _invalid_tuple_if_applicable,
     _is_batch_result_invalid,
-    _last_loaded_mtimes,
     _prepare_sync_items,
     _process_fetched_stocks,
     _recover_stale_sync_state_if_needed,
@@ -58,8 +49,6 @@ from bg.sync_worker import (
     _set_sync_generation,
     _start_background_threads,
     _sync_execution_lock,
-    _sync_generation,
-    _sync_start_time,
     _update_indices_data,
     _warm_payload_cache_from_disk,
     _watchdog_restart_dead_realtime_engine,
@@ -82,6 +71,23 @@ from utils.stock_payload import (
 )
 from utils.storage import load_user_stocks, save_user_stocks
 
+_DYNAMIC_EXPORTS: dict[str, object] = {
+    "_sse_full_snapshot_counter": _bg_common_mod,
+    "_sse_payload_cache": _bg_common_mod,
+    "_sse_payload_cached_generation": _bg_common_mod,
+    "_sse_payload_generation": _bg_common_mod,
+    "_sse_payload_jp_open": _bg_common_mod,
+    "_sse_payload_us_open": _bg_common_mod,
+    "_sse_payload_yf_limited": _bg_common_mod,
+    "_sse_prev_indices": _bg_common_mod,
+    "_sse_prev_stocks": _bg_common_mod,
+    "_LEADER_LOCK_FILE": _bg_leader_mod,
+    "_is_sync_leader": _bg_leader_mod,
+    "_last_loaded_mtimes": _bg_sync_mod,
+    "_sync_generation": _bg_sync_mod,
+    "_sync_start_time": _bg_sync_mod,
+}
+
 __all__ = [
     "APP_DATA_DIR",
     "FULL_SNAPSHOT_INTERVAL",
@@ -90,7 +96,6 @@ __all__ = [
     "SYNC_STALE_TIMEOUT_SEC",
     "_ATOMIC_LOCK_STALE_SEC",
     "_BATCH_INVALID_MARKER",
-    "_LEADER_LOCK_FILE",
     "_SSE_KEEPALIVE_FRAME",
     "_announce_frame",
     "_auto_remove_invalid_symbols",
@@ -104,8 +109,6 @@ __all__ = [
     "_invalid_tuple_if_applicable",
     "_invalidate_sse_payload_cache",
     "_is_batch_result_invalid",
-    "_is_sync_leader",
-    "_last_loaded_mtimes",
     "_pid_is_alive",
     "_prepare_sync_items",
     "_process_fetched_stocks",
@@ -115,21 +118,10 @@ __all__ = [
     "_run_scheduled_sync_job",
     "_set_is_sync_leader",
     "_set_sync_generation",
-    "_sse_full_snapshot_counter",
-    "_sse_payload_cache",
-    "_sse_payload_cached_generation",
-    "_sse_payload_generation",
-    "_sse_payload_jp_open",
     "_sse_payload_lock",
-    "_sse_payload_us_open",
-    "_sse_payload_yf_limited",
-    "_sse_prev_indices",
-    "_sse_prev_stocks",
     "_start_background_threads",
     "_strip_portfolio_fields",
     "_sync_execution_lock",
-    "_sync_generation",
-    "_sync_start_time",
     "_try_acquire_atomic_lock",
     "_try_acquire_leader_lock",
     "_update_indices_data",
@@ -153,3 +145,16 @@ __all__ = [
     "start_background_worker",
     "sync_all_stocks_now",
 ]
+
+__all__ += list(_DYNAMIC_EXPORTS)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_DYNAMIC_EXPORTS))
+
+
+def __getattr__(name: str) -> object:
+    mod = _DYNAMIC_EXPORTS.get(name)
+    if mod is not None:
+        return getattr(mod, name)
+    raise AttributeError(f"module 'bg' has no attribute {name!r}")

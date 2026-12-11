@@ -58,7 +58,7 @@ const $logger = typeof logger !== "undefined" && logger ? logger : console;
  * @param {Response} [response] - Optional fetch Response object
  * @returns {{ type: string, message: string, color: string }}
  */
-function classifyAPIError(error, response) {
+function classifyAPIError(error, response, requestUrl = "") {
   if (error?.name === "AbortError" || error?.name === "TimeoutError") {
     const isTimeout =
       error?.name === "TimeoutError" ||
@@ -67,9 +67,14 @@ function classifyAPIError(error, response) {
       (typeof error?.message === "string" &&
         error.message.toLowerCase().includes("timeout"));
     if (isTimeout) {
+      const normalizedReqPath =
+        typeof requestUrl === "string" && requestUrl.trim()
+          ? requestUrl.replace(/^.*\/\/[^/]+/, "")
+          : "";
       const path =
         (typeof error?.message === "string" &&
           error.message.match(/\/\S+/)?.[0]) ||
+        normalizedReqPath ||
         "unknown";
       return {
         type: APIErrorType.TIMEOUT,
@@ -144,7 +149,7 @@ async function apiFetch(url, options = {}, behaviors = {}) {
   try {
     response = await csrfFetch(url, csrfOptions);
   } catch (error) {
-    const classified = classifyAPIError(error);
+    const classified = classifyAPIError(error, undefined, url);
     if (classified.type === APIErrorType.ABORTED) {
       $logger.debug(`[apiFetch] aborted: request cancelled for ${url}`);
       if (error instanceof Error) {
@@ -201,7 +206,7 @@ async function apiFetch(url, options = {}, behaviors = {}) {
   try {
     data = await response.json();
   } catch (error) {
-    const classified = classifyAPIError(error);
+    const classified = classifyAPIError(error, undefined, url);
     $logger.error(
       `[apiFetch] ${classified.type}: ${classified.message}`,
       error,
@@ -959,8 +964,15 @@ function connectSSE(overrideMode) {
       // An SSE snapshot/diff is newer than any in-flight /api/stocks GET.
       // Invalidate it before mutating state so either order of completion keeps
       // the newest quote data on screen.
-      if (
+      const hasIncomingStocks = Boolean(
         data.stocks &&
+        (data.stocks.us?.length || 0) +
+          (data.stocks.jp?.length || 0) +
+          (data.stocks.idx?.length || 0) >
+          0,
+      );
+      if (
+        hasIncomingStocks &&
         typeof window.invalidatePendingInitialStocksFetch === "function"
       ) {
         window.invalidatePendingInitialStocksFetch();
@@ -1123,7 +1135,14 @@ function connectSSE(overrideMode) {
           deltaData.deltas &&
           typeof window.handleRealtimeDeltas === "function"
         ) {
-          window.invalidatePendingInitialStocksFetch?.();
+          const hasStateStocks =
+            (state?.stocks?.us?.length || 0) +
+              (state?.stocks?.jp?.length || 0) +
+              (state?.stocks?.idx?.length || 0) >
+            0;
+          if (hasStateStocks) {
+            window.invalidatePendingInitialStocksFetch?.();
+          }
           window.handleRealtimeDeltas(deltaData.deltas);
         }
       } catch (err) {
@@ -1147,7 +1166,14 @@ function connectSSE(overrideMode) {
           ptsData.deltas &&
           typeof window.handlePtsDeltas === "function"
         ) {
-          window.invalidatePendingInitialStocksFetch?.();
+          const hasStateStocks =
+            (state?.stocks?.us?.length || 0) +
+              (state?.stocks?.jp?.length || 0) +
+              (state?.stocks?.idx?.length || 0) >
+            0;
+          if (hasStateStocks) {
+            window.invalidatePendingInitialStocksFetch?.();
+          }
           window.handlePtsDeltas(ptsData.deltas);
         }
       } catch (err) {
@@ -1304,6 +1330,13 @@ function updateStocksFromSseData(data) {
       stockHashMap.delete(stockKey);
     }
     findAllWrappersByStockKey(stockKey).forEach((wrapper) => {
+      if (typeof window._teardownStockWrapper === "function") {
+        window._teardownStockWrapper(wrapper, {
+          purgeCaches: false,
+          removeNode: true,
+        });
+        return;
+      }
       // 詳細ドロワーに内容を貸し出しているカードは先にドロワーを閉じる
       // (renderStocks のクリーンアップと同一パターン。閉じないまま削除すると
       // detached ノードを参照したドロワーが開き続ける)
@@ -1313,6 +1346,31 @@ function updateStocksFromSseData(data) {
         typeof closeStockDetailDrawer === "function"
       ) {
         closeStockDetailDrawer();
+      }
+      wrapper._chartAbortController?.abort();
+      wrapper._chartAbortController = null;
+      wrapper.__detailsReqController?.abort();
+      wrapper.__detailsReqController = null;
+      wrapper.__aiTechnicalLinesController?.abort();
+      wrapper.__aiTechnicalLinesController = null;
+      wrapper.__pendingSparklineData = null;
+      const priceEl = wrapper.querySelector?.(".compact-price");
+      if (priceEl) {
+        if (priceEl.__updateTimer) {
+          clearTimeout(priceEl.__updateTimer);
+          priceEl.__updateTimer = null;
+        }
+        if (priceEl.__flashCleanupTimer) {
+          clearTimeout(priceEl.__flashCleanupTimer);
+          priceEl.__flashCleanupTimer = null;
+        }
+        if (
+          priceEl.__flashRafId &&
+          typeof cancelAnimationFrame === "function"
+        ) {
+          cancelAnimationFrame(priceEl.__flashRafId);
+          priceEl.__flashRafId = null;
+        }
       }
       wrapper
         .querySelectorAll("canvas")
@@ -2835,7 +2893,7 @@ async function sendChat(wrapper, inputEl = null) {
   log.scrollTop = log.scrollHeight;
 }
 
-function applyAnalysisResult(wrapper, stock, data) {
+function applyAnalysisResult(wrapper, stock, data, options = {}) {
   clearAnalysisError(wrapper);
   const stockKey = wrapper.dataset.stockKey;
   const drawerEl = document.getElementById("stock-detail-drawer");
@@ -2846,18 +2904,18 @@ function applyAnalysisResult(wrapper, stock, data) {
   );
   const drawerAiContent = document.getElementById("drawerTabAiContent");
 
-  // Retrieve previous state for diffing
-  let prevData = null;
-  try {
-    prevData = JSON.parse(localStorage.getItem(`ai_prev_${stockKey}`));
-  } catch (_e) {}
-
-  // Save new state
-  try {
-    localStorage.setItem(`ai_prev_${stockKey}`, JSON.stringify(data));
-  } catch (_e) {
-    // quota/permission restricted — degrade gracefully
+  // Retrieve previous state for diffing (allow caller to supply snapshot once per analysis batch)
+  const hasProvidedPrev = Boolean(
+    options && Object.prototype.hasOwnProperty.call(options, "prevData"),
+  );
+  let prevData = hasProvidedPrev ? options.prevData : null;
+  if (!hasProvidedPrev) {
+    try {
+      prevData = JSON.parse(localStorage.getItem(`ai_prev_${stockKey}`));
+    } catch (_e) {}
   }
+
+  // Save new state after updating sections unless caller already persisted for the batch
 
   // Determine diff logic
   const getDiffArrow = (prev, curr, goodVals, badVals) => {
@@ -3041,6 +3099,12 @@ function applyAnalysisResult(wrapper, stock, data) {
       );
     }
   });
+  if (options?.persist === false) return;
+  try {
+    localStorage.setItem(`ai_prev_${stockKey}`, JSON.stringify(data));
+  } catch (_e) {
+    // quota/permission restricted — degrade gracefully
+  }
 }
 
 function clearAnalysisError(wrapper) {
@@ -3152,11 +3216,20 @@ async function requestStockAnalysis(
     "Content-Type": "application/json",
   };
 
+  const safePrice =
+    typeof stock.price === "number" &&
+    Number.isFinite(stock.price) &&
+    stock.price >= 0
+      ? stock.price
+      : null;
+  const cappedChartData = Array.isArray(stock.chart_data)
+    ? stock.chart_data.slice(-5000)
+    : [];
   const payload = {
     symbol: stock.symbol,
     name: stock.name,
-    price: stock.price,
-    chart_data: stock.chart_data ?? [],
+    price: safePrice,
+    chart_data: cappedChartData,
     sector: stock.sector,
     industry: stock.industry,
     market_cap: stock.market_cap,
@@ -3266,9 +3339,17 @@ async function analyzeStock(btnEl, wrapper) {
       },
       analyzeController?.signal ?? null,
     );
-    // すべてのラッパーに反映
-    findAllWrappersByStockKey(stockKey).forEach((w) =>
-      applyAnalysisResult(w, stock, data),
+    // 同一銘柄が市場タブとポートフォリオタブの両方に存在するため、
+    // ai_prev_* は初回読み取り・単回保存を共有して全ラッパーで差分バッジを保持する
+    let prevAnalysis = null;
+    try {
+      prevAnalysis = JSON.parse(localStorage.getItem(`ai_prev_${stockKey}`));
+    } catch (_e) {}
+    findAllWrappersByStockKey(stockKey).forEach((w, idx) =>
+      applyAnalysisResult(w, stock, data, {
+        prevData: prevAnalysis,
+        persist: idx === 0,
+      }),
     );
     if (data.fallback_used) {
       showToast(
@@ -3453,8 +3534,17 @@ async function bulkAnalyzeFavorites() {
 
         try {
           const result = await requestStockAnalysis(stockKey, null, bulkSignal);
-          findAllWrappersByStockKey(stockKey).forEach((w) =>
-            applyAnalysisResult(w, result.stock, result.data),
+          let prevAnalysis = null;
+          try {
+            prevAnalysis = JSON.parse(
+              localStorage.getItem(`ai_prev_${stockKey}`),
+            );
+          } catch (_e) {}
+          findAllWrappersByStockKey(stockKey).forEach((w, idx) =>
+            applyAnalysisResult(w, result.stock, result.data, {
+              prevData: prevAnalysis,
+              persist: idx === 0,
+            }),
           );
           success.push({
             symbol: result.stock.symbol,

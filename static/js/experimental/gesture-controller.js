@@ -151,6 +151,12 @@
       // 書き換えない(背面ノードのツールチップが、パネルを閉じた瞬間に
       // 出現するのを防ぐ。ドラッグ中は上の分岐で追跡を継続する)。
       if (e.target !== this.canvas) {
+        if (this.state.state.hoveredSymbol !== null) {
+          this.state.setHoveredSymbol(null);
+        }
+        if (this.canvas?.style) {
+          this.canvas.style.cursor = "default";
+        }
         return;
       }
       const hitNode = this.renderer.hitTest(pos.x, pos.y);
@@ -243,6 +249,23 @@
       this.pointerDownTarget = null;
       this.isDragging = false;
       this.canvas.style.cursor = "default";
+    }
+
+    suspend() {
+      this.clearLongPressTimer();
+      this.activePointerId = null;
+      this.longPressTriggered = false;
+      if (this.isDragging) {
+        this.state.setDraggedSymbol(null, null, false);
+        this.isDragging = false;
+      }
+      this.pointerDownTarget = null;
+      if (this.state.state.hoveredSymbol !== null) {
+        this.state.setHoveredSymbol(null);
+      }
+      if (this.canvas?.style) {
+        this.canvas.style.cursor = "default";
+      }
     }
 
     clearLongPressTimer() {

@@ -411,7 +411,7 @@
         const isKnown = KNOWN_US_TICKERS.has(sym);
         if (!isKnown && EXCLUDED_WORDS.has(sym)) continue;
         if (!isKnown && sym.length < 3) continue; // Skip unknown 1-2 letter words
-        if (EXCLUDED_WORDS.has(sym)) {
+        if (EXCLUDED_WORDS.has(sym) || sym.length === 1) {
           // Stop-words and 1-letter tickers (e.g. A, NOW, CAT) must not fire
           // in ordinary prose; allow them only with explicit ticker context.
           const ctxStart = Math.max(0, symIndex - 20);

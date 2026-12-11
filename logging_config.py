@@ -432,8 +432,8 @@ def init_logging(app) -> None:
     # with the default (INFO) the filter still drops all DEBUG output.
     rotating_handler.addFilter(URLMaskingFilter())
     rotating_handler.addFilter(BackendLogFilter(log_level=LOG_LEVEL))
-    rotating_handler.addFilter(WarningDeduplicationFilter())
     rotating_handler.addFilter(YFinanceNoFundamentalsFilter(require_yfinance_logger=True))
+    rotating_handler.addFilter(WarningDeduplicationFilter())
     rotating_handler.setFormatter(_log_formatter)
     cast(Any, rotating_handler)._mns_logging_initialized = True
     logging.getLogger().addHandler(rotating_handler)

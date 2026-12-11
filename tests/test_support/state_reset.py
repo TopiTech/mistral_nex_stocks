@@ -272,6 +272,8 @@ def _reset_caches_and_sessions(app_state: object) -> None:
         _api_analysis.analyze_fetch_inflight.clear()
         _api_analysis.chat_result_cache.clear()
         _api_analysis.chat_result_fingerprints.clear()
+        if hasattr(_api_analysis, "chat_result_persisted"):
+            _api_analysis.chat_result_persisted.clear()
         _api_analysis.chat_fetch_inflight.clear()
         with _api_analysis.news_fetch_lock:
             _api_analysis.news_fetch_inflight.clear()

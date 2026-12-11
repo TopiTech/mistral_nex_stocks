@@ -484,10 +484,17 @@ async function fetchStockHistoryPayload(
   // why the controller was aborted so callers can still return silently for a
   // user abort while showing the timeout message for a slow server.
   let timedOut = false;
-  const timeoutId = setTimeout(() => {
+  let timeoutId = setTimeout(() => {
     timedOut = true;
     controller.abort();
   }, CONSTANTS.TIMEOUT.STOCK_HISTORY);
+  const resetActiveTimeout = () => {
+    if (timeoutId !== null) clearTimeout(timeoutId);
+    timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, CONSTANTS.TIMEOUT.STOCK_HISTORY);
+  };
 
   /**
    * Apply one history response in data-first order.
@@ -574,7 +581,10 @@ async function fetchStockHistoryPayload(
           logger.warn(
             `Fetch failed for ${symbol} (${period}/${interval}), retrying...`,
           );
-          clearTimeout(timeoutId);
+          if (timeoutId !== null) {
+            clearTimeout(timeoutId);
+            timeoutId = null;
+          }
           const retryController = new AbortController();
           const abortRetry = () => retryController.abort();
           if (controller.signal.aborted) {
@@ -600,6 +610,7 @@ async function fetchStockHistoryPayload(
             if (retried) return retried;
             attempts++;
             if (attempts < maxAttempts) {
+              resetActiveTimeout();
               await waitWithAbort(delay, controller.signal);
               continue;
             }
@@ -635,7 +646,10 @@ async function fetchStockHistoryPayload(
     }
     throw err;
   } finally {
-    clearTimeout(timeoutId);
+    if (timeoutId !== null) {
+      clearTimeout(timeoutId);
+      timeoutId = null;
+    }
     if (signal) {
       signal.removeEventListener("abort", onExternalAbort);
     }
@@ -894,7 +908,7 @@ function formatPrice(value, stock) {
   }
   const num = Number(value);
   if (Number.isFinite(num)) return `${prefix}${num.toLocaleString()}`;
-  return `${prefix}${value ?? "--"}`;
+  return `${prefix}--`;
 }
 
 // #region Chart Preferences Cache (in-memory + debounced localStorage persist)
@@ -2347,14 +2361,21 @@ function renderDetailExtras(wrapper, detailData) {
   if (sectorEl) sectorEl.textContent = detailData.sector || "--";
   if (industryEl) industryEl.textContent = detailData.industry || "--";
   if (mcapEl) mcapEl.textContent = formatMarketCap(detailData.market_cap);
-  if (peEl)
-    peEl.textContent =
-      detailData.pe_ratio != null
-        ? Number(detailData.pe_ratio).toLocaleString(undefined, {
-            minimumFractionDigits: 1,
-            maximumFractionDigits: 1,
-          })
-        : "--";
+  if (peEl) {
+    const peNum =
+      detailData.pe_ratio !== null &&
+      detailData.pe_ratio !== undefined &&
+      detailData.pe_ratio !== "" &&
+      typeof detailData.pe_ratio !== "boolean"
+        ? Number(detailData.pe_ratio)
+        : NaN;
+    peEl.textContent = Number.isFinite(peNum)
+      ? peNum.toLocaleString(undefined, {
+          minimumFractionDigits: 1,
+          maximumFractionDigits: 1,
+        })
+      : "--";
+  }
 
   setDetailItemVisibility(
     wrapper,

@@ -9,6 +9,8 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, ClassVar, Self
 
+from utils.threading import restrictive_umask_lock
+
 logger = logging.getLogger("backend")
 
 # Allow the chat history database to live under MNS_DATA_DIR (same config/storage
@@ -228,7 +230,18 @@ def init_db() -> None:
                     _os.chmod(DB_PATH.parent, 0o700)
                 except OSError:
                     pass
-            conn = sqlite3.connect(str(DB_PATH), timeout=30.0)
+            conn: sqlite3.Connection | None = None
+            if _os.name != "nt":
+                with restrictive_umask_lock():
+                    old_umask = _os.umask(0o077)
+                    try:
+                        conn = sqlite3.connect(str(DB_PATH), timeout=30.0)
+                    finally:
+                        _os.umask(old_umask)
+            else:
+                conn = sqlite3.connect(str(DB_PATH), timeout=30.0)
+            if conn is None:
+                raise RuntimeError("Failed to open SQLite connection")
             try:
                 conn.execute("PRAGMA journal_mode=WAL;")
                 conn.execute("PRAGMA wal_autocheckpoint=100;")
@@ -312,15 +325,23 @@ class SQLiteChatHistoryStore:
 
     _instances: ClassVar[weakref.WeakSet[Any]] = weakref.WeakSet()
 
-    def __init__(self, max_sessions: int = 50, max_msgs_per_session: int = 30) -> None:
+    def __init__(
+        self,
+        max_sessions: int = 50,
+        max_msgs_per_session: int = 30,
+        *,
+        lazy_init: bool = False,
+    ) -> None:
         self.max_sessions = max_sessions
         self.max_msgs_per_session = max_msgs_per_session
         self._local = threading.local()
         self._active_conns: set[sqlite3.Connection] = set()
         self._conns_lock = threading.Lock()
         self._conn_epoch: int = 0
-        # Lazy initialization: ensure DB schema exists on first use.
-        init_db()
+        # Defer DB creation/migrations until first connection when lazy_init=True
+        # (used by module-level AppState so importing app_state has no disk I/O).
+        if not lazy_init:
+            init_db()
         SQLiteChatHistoryStore._instances.add(self)
         # Ensure the thread-local connection (created lazily per thread) is
         # closed when this store is garbage-collected, so SQLite handles are
@@ -757,18 +778,23 @@ class SQLiteChatHistoryStore:
         cursor.execute("SELECT COUNT(*) FROM chat_messages WHERE session_id = ?", (session_id,))
         msg_count = cursor.fetchone()[0]
         if msg_count > self.max_msgs_per_session:
-            # Keep the system message (role='system') + the most recent ones
+            # Preserve at most the earliest system prompt row so repeated
+            # role='system' inserts cannot grow a session unboundedly.
             cursor.execute(
                 """
                 DELETE FROM chat_messages
                 WHERE id IN (
                     SELECT id FROM chat_messages
-                    WHERE session_id = ? AND role != 'system'
+                    WHERE session_id = ?
+                      AND id != COALESCE(
+                          (SELECT MIN(id) FROM chat_messages WHERE session_id = ? AND role = 'system'),
+                          -1
+                      )
                     ORDER BY id ASC
                     LIMIT ?
                 )
                 """,
-                (session_id, msg_count - self.max_msgs_per_session),
+                (session_id, session_id, msg_count - self.max_msgs_per_session),
             )
         self._enforce_session_limit(cursor)
 

@@ -296,6 +296,11 @@ def _repair_json_with_llm(
             )
             return fallback, ""
 
+        from utils.validators import normalize_chat_parse_payload
+
+        parsed_direct = normalize_chat_parse_payload(response)
+        if isinstance(parsed_direct, dict):
+            return parsed_direct, json.dumps(parsed_direct, ensure_ascii=False)
         repaired_content = extract_chat_content(response)
         repaired_json_str = extract_json_payload(repaired_content, required_fields=required_fields)
         if not repaired_json_str:
@@ -350,10 +355,12 @@ def repair_news_json_with_llm(api_key, raw_content):
         ),
     )
     if isinstance(payload, dict):
+        from services.news_formatter import NewsFormatter
+
         return {
-            "us": str(payload.get("us") or ""),
-            "jp": str(payload.get("jp") or ""),
-            "trends": str(payload.get("trends") or ""),
+            "us": NewsFormatter._coerce_news_section_text(payload.get("us")),
+            "jp": NewsFormatter._coerce_news_section_text(payload.get("jp")),
+            "trends": NewsFormatter._coerce_news_section_text(payload.get("trends")),
         }, content
     return {"us": "", "jp": "", "trends": ""}, content
 
@@ -1590,7 +1597,7 @@ def call_mistral_chat(
                         from utils.validators import extract_chat_content, extract_json_payload
 
                         extracted = extract_chat_content(data, preserve_for_history=False)
-                        if extracted and not extracted.startswith("("):
+                        if extracted and not _is_chat_content_failure(extracted):
                             json_str = extract_json_payload(extracted)
                             try:
                                 parsed_model = response_format.model_validate_json(
@@ -1805,12 +1812,15 @@ def call_mistral_chat_with_tools(
         normalized_iterations = 5
     safe_tool_iterations: int = max(1, min(normalized_iterations, MAX_TOOL_ITERATIONS))
 
+    if is_preview_api_key(api_key):
+        return build_preview_chat_response(messages, response_format)
+
     if is_openai_provider():
         from services.openai_service import call_openai_chat_with_tools
 
         eff_key = (
             api_key
-            if (api_key and not api_key.startswith("mns-preview"))
+            if (api_key and not is_preview_api_key(api_key) and not api_key.startswith("mns-preview"))
             else (get_openai_api_key() or "")
         )
         return call_openai_chat_with_tools(
@@ -1866,8 +1876,8 @@ def call_mistral_chat_with_tools(
             current_messages,
             max_tokens=max_tokens,
             use_cache=use_cache,
-            response_format=response_format if iteration == max_tool_iterations - 1 else None,
-            tools=active_tools if iteration < max_tool_iterations - 1 else None,
+            response_format=response_format if not active_tools else None,
+            tools=active_tools if active_tools else None,
             cache_key_override=f"{cache_key_override}_iter{iteration}"
             if cache_key_override
             else None,
@@ -1892,7 +1902,7 @@ def call_mistral_chat_with_tools(
         tool_calls = msg.get("tool_calls")
         if not tool_calls or not isinstance(tool_calls, list):
             # Model returned final answer without further tool requests
-            if response_format is not None and iteration < max_tool_iterations - 1:
+            if response_format is not None and active_tools:
                 # A structured schema was requested, but intermediate turns ran with response_format=None.
                 # Execute final synthesis call with response_format without tools.
                 current_messages.append(build_assistant_text_message(msg))
@@ -2389,12 +2399,30 @@ def analyze_chart_image_with_mistral(
     if image_err or not image_url:
         return {"error": image_err or "画像データが不正です。"}
 
+    if is_preview_api_key(api_key):
+        preview_resp = build_preview_chat_response(
+            [
+                {
+                    "role": "user",
+                    "content": f"{symbol or '対象銘柄'} チャート画像分析 {custom_prompt}".strip(),
+                }
+            ]
+        )
+        return {
+            "symbol": symbol,
+            "market": market,
+            "model": preview_resp.get("model", "preview-mode"),
+            "analysis": extract_chat_content(preview_resp),
+            "analyzed_at": datetime.now(UTC).isoformat(),
+            "preview": True,
+        }
+
     if is_openai_provider():
         from services.openai_service import analyze_chart_image_with_openai
 
         eff_key = (
             api_key
-            if (api_key and not api_key.startswith("mns-preview"))
+            if (api_key and not is_preview_api_key(api_key) and not api_key.startswith("mns-preview"))
             else (get_openai_api_key() or "")
         )
         return analyze_chart_image_with_openai(
@@ -2747,7 +2775,7 @@ def _close_mistral_stream(stream: Any) -> None:
 def stream_mistral_chat(
     api_key: str,
     messages: list[Any],
-    max_tokens: int = 600,
+    max_tokens: int | None = None,
     temperature: float | None = 0.7,
     reasoning_effort: str | None | bool = None,
     include_thinking: bool = False,
@@ -2775,7 +2803,7 @@ def stream_mistral_chat(
 
         eff_key = (
             api_key
-            if (api_key and not api_key.startswith("mns-preview"))
+            if (api_key and not is_preview_api_key(api_key) and not api_key.startswith("mns-preview"))
             else (get_openai_api_key() or "")
         )
         yield from stream_openai_chat(
@@ -2856,6 +2884,8 @@ def stream_mistral_chat(
     # is an accepted trade-off for a local-first app (the alternative — releasing
     # the slot mid-stream — would let burst traffic bypass global pacing).
     sem_ctx = nullcontext() if _skip_semaphore else app_state.ai.mistral_stream_semaphore
+    fallback_tier_notice: str | None = None
+    fallback_kwargs: dict[str, Any] | None = None
     with sem_ctx:
         allowed, circuit_probe_claimed, deny_reason = app_state.market.enter_circuit_call(
             "mistral"
@@ -2929,25 +2959,51 @@ def stream_mistral_chat(
 
                 text_delta_cls = getattr(mistral_agents, "TextDelta", None) if mistral_agents else None
 
+                def _is_thinking_agent_event(event: Any) -> bool:
+                    cls_name = type(event).__name__.lower()
+                    raw_type = getattr(event, "type", None)
+                    evt_type = raw_type.strip().lower() if isinstance(raw_type, str) else ""
+                    if (
+                        "thinking" in cls_name
+                        or "reasoning" in cls_name
+                        or evt_type in ("thinking", "reasoning")
+                    ):
+                        return True
+                    if isinstance(event, dict):
+                        return _is_thinking_content_part(event)
+                    for attr in ("thinking", "reasoning_content", "reasoning"):
+                        val = getattr(event, attr, None)
+                        if isinstance(val, (str, list, dict)) and val:
+                            return True
+                    return False
+
                 def on_event(event: Any) -> None:
                     if consumer_abort.is_set():
                         raise _AgentConsumerAborted()
                     if isinstance(text_delta_cls, type) and isinstance(event, text_delta_cls):
-                        t = getattr(event, "text", "")
-                        if t:
+                        t = getattr(event, "text", None)
+                        if isinstance(t, str) and t:
                             delivered = _put_with_abort(
                                 event_queue, {"type": "delta", "text": t}, consumer_abort
                             )
                             if not delivered:
                                 raise _AgentConsumerAborted()
-                    elif getattr(event, "text", None):
-                        delivered = _put_with_abort(
-                            event_queue,
-                            {"type": "delta", "text": event.text},
-                            consumer_abort,
-                        )
-                        if not delivered:
-                            raise _AgentConsumerAborted()
+                    else:
+                        t = getattr(event, "text", None)
+                        if isinstance(t, str) and t:
+                            if _is_thinking_agent_event(event):
+                                if not include_thinking:
+                                    return
+                                payload = {"type": "thinking", "text": t}
+                            else:
+                                payload = {"type": "delta", "text": t}
+                            delivered = _put_with_abort(
+                                event_queue,
+                                payload,
+                                consumer_abort,
+                            )
+                            if not delivered:
+                                raise _AgentConsumerAborted()
 
                 def _enqueue_unlocked(item: Any) -> None:
                     """Enqueue a terminal item; drop it if the consumer already left."""
@@ -3037,10 +3093,15 @@ def stream_mistral_chat(
                             break
                         if isinstance(item, dict):
                             item_type = item.get("type")
-                            if item_type == "delta":
+                            if item_type == "thinking":
+                                saw_upstream_chunk = True
+                                t_text = item.get("text", "")
+                                if include_thinking and isinstance(t_text, str) and t_text:
+                                    yield {"type": "thinking", "text": t_text}
+                            elif item_type == "delta":
                                 saw_upstream_chunk = True
                                 d_text = item.get("text", "")
-                                if d_text:
+                                if isinstance(d_text, str) and d_text:
                                     full_parts.append(d_text)
                                     yield {"type": "delta", "text": d_text}
                             elif item_type == "error":
@@ -3085,8 +3146,8 @@ def stream_mistral_chat(
                                 if extracted_usage:
                                     last_usage = extracted_usage
                                 if not full_parts and res:
-                                    res_text = getattr(res, "text", "") or ""
-                                    if res_text:
+                                    res_text = getattr(res, "text", None)
+                                    if isinstance(res_text, str) and res_text:
                                         full_parts.append(res_text)
                                         yield {"type": "delta", "text": res_text}
                                 break
@@ -3215,21 +3276,17 @@ def stream_mistral_chat(
                     model,
                     type(exc).__name__,
                 )
-                yield from stream_mistral_chat(
-                    api_key,
-                    messages,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    reasoning_effort=False,
-                    include_thinking=include_thinking,
-                    _model_override=model,
-                    _is_fallback=True,
-                    _skip_semaphore=True,
-                )
-                return
-
+                fallback_kwargs = {
+                    "max_tokens": max_tokens,
+                    "temperature": temperature,
+                    "reasoning_effort": False,
+                    "include_thinking": include_thinking,
+                    "_model_override": model,
+                    "_is_fallback": True,
+                    "_skip_semaphore": _skip_semaphore,
+                }
             # Tier制限エラー時の自動フォールバック（ストリーム開始前でチャンク未送信の場合）
-            if (
+            elif (
                 _is_mistral_tier_restriction_error(exc, err_payload, status_code)
                 and not _is_fallback
                 and not (use_sdk_agents or use_api_agents)
@@ -3245,39 +3302,35 @@ def stream_mistral_chat(
                     "Mistral stream tier restriction detected for model %s. Auto-falling back to mistral-small-2603.",
                     model,
                 )
-                yield {
-                    "type": "delta",
-                    "text": f"（※モデル {model} は無料Tier対象外のため、Mistral Small 4 で回答を生成します）\n\n",
+                fallback_tier_notice = (
+                    f"（※モデル {model} は無料Tier対象外のため、Mistral Small 4 で回答を生成します）\n\n"
+                )
+                fallback_kwargs = {
+                    "max_tokens": max_tokens,
+                    "temperature": temperature,
+                    "reasoning_effort": reasoning_effort,
+                    "include_thinking": include_thinking,
+                    "_model_override": "mistral-small-2603",
+                    "_is_fallback": True,
+                    "_skip_semaphore": _skip_semaphore,
                 }
-                yield from stream_mistral_chat(
-                    api_key,
-                    messages,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    reasoning_effort=reasoning_effort,
-                    include_thinking=include_thinking,
-                    _model_override="mistral-small-2603",
-                    _is_fallback=True,
-                    _skip_semaphore=True,
-                )
-                return
+            else:
+                is_circuit_failure = _should_trip_mistral_circuit(exc, status_code, err_payload)
+                if is_circuit_failure:
+                    app_state.market.report_circuit_result(
+                        "mistral", success=False, threshold=3, open_sec=60
+                    )
+                    circuit_probe_claimed = False
+                elif circuit_probe_claimed:
+                    app_state.market.release_circuit_probe("mistral")
+                    circuit_probe_claimed = False
 
-            is_circuit_failure = _should_trip_mistral_circuit(exc, status_code, err_payload)
-            if is_circuit_failure:
-                app_state.market.report_circuit_result(
-                    "mistral", success=False, threshold=3, open_sec=60
-                )
-                circuit_probe_claimed = False
-            elif circuit_probe_claimed:
-                app_state.market.release_circuit_probe("mistral")
-                circuit_probe_claimed = False
+                if status_code == 429 or _is_mistral_capacity_error(err_payload):
+                    app_state.ai.mark_mistral_429(retry_after_sec)
 
-            if status_code == 429 or _is_mistral_capacity_error(err_payload):
-                app_state.ai.mark_mistral_429(retry_after_sec)
+                err_msg = _public_mistral_error_message(exc, status_code)
 
-            err_msg = _public_mistral_error_message(exc, status_code)
-
-            yield {"type": "error", "message": err_msg, "status_code": status_code}
+                yield {"type": "error", "message": err_msg, "status_code": status_code}
         finally:
             if circuit_probe_claimed:
                 if client_disconnected and saw_upstream_chunk and not stream_failed:
@@ -3290,6 +3343,11 @@ def stream_mistral_chat(
             # SDK stream must be closed here as well so its HTTP response does
             # not remain open until garbage collection.
             _close_mistral_stream(sdk_stream)
+
+    if fallback_tier_notice is not None:
+        yield {"type": "delta", "text": fallback_tier_notice}
+    if fallback_kwargs is not None:
+        yield from stream_mistral_chat(api_key, messages, **fallback_kwargs)
 
 
 # Provider-agnostic aliases (delegates according to configured active provider)

@@ -48,6 +48,10 @@ def bootstrap(app: Flask) -> None:
         # LIFECYCLE-3: a done flag recorded by a *different* PID (e.g. a
         # gunicorn --preload master after fork) does not count: background
         # threads do not survive fork, so this process re-runs bootstrap.
+        # Clear readiness immediately so health probes never report ready while
+        # re-bootstrap is running or if validation/startup fails.
+        app_state.bootstrap_ready.clear()
+        app_module._app_bootstrap_done = False
 
         # H-6 / CORE-004: Fail closed when remote API access is enabled without
         # trusted proxy hops or a strong admin token. Shared helper keeps wsgi.py
@@ -103,12 +107,14 @@ def bootstrap(app: Flask) -> None:
             # mutation that is between its lock-protected change and
             # save_user_stocks()'s save-pending increment.
             load_user_stocks()
+            app_module._start_background_threads()
         except Exception as exc:
             logger.error("Bootstrap initialization failed: %s", exc)
             app_state.bootstrap_ready.clear()
             raise RuntimeError(f"Bootstrap initialization failed: {exc}") from exc
 
-        app_module._start_background_threads()
+        from app_factory.warmup import run_news_warmup
+        from app_factory.warmup import schedule_news_warmup as _default_schedule_news_warmup
 
         def _schedule_sync() -> None:
             try:
@@ -118,7 +124,11 @@ def bootstrap(app: Flask) -> None:
 
         def _schedule_news() -> None:
             try:
-                app_module.schedule_news_warmup()
+                hook = getattr(app_module, "schedule_news_warmup", _default_schedule_news_warmup)
+                if hook is _default_schedule_news_warmup:
+                    run_news_warmup()
+                else:
+                    hook()
             except Exception:
                 logger.exception("Initial news warmup scheduling failed")
 

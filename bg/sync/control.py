@@ -233,7 +233,10 @@ def sync_all_stocks_now(force_fetch: bool = False) -> None:
         except Exception as prewarm_exc:
             logger.debug("Heatmap pre-warm submission skipped: %s", prewarm_exc)
 
-        _invalidate_sse_payload_cache()
+        inval_fn = _get_app_bg_attr(
+            "_invalidate_sse_payload_cache", _invalidate_sse_payload_cache
+        )
+        inval_fn()
         announce_current_market_state()
         sync_succeeded = True
         logger.info("Sync completed.")
@@ -368,14 +371,14 @@ def schedule_sync_all_stocks_now(
     except queue.Full as exc:
         with app_state.market.sync_schedule_lock:
             app_state.market.sync_scheduled = False
-            if force:
+            if force and not getattr(app_state.market, "sync_pending", False):
                 app_state.market.sync_forced = prev_forced
         logger.warning("Failed to schedule stock sync (queue full): %s", exc)
         return False
     except (RuntimeError, AttributeError, ValueError) as exc:
         with app_state.market.sync_schedule_lock:
             app_state.market.sync_scheduled = False
-            if force:
+            if force and not getattr(app_state.market, "sync_pending", False):
                 app_state.market.sync_forced = prev_forced
         logger.warning("Failed to schedule stock sync: %s", exc)
         return False
@@ -452,6 +455,10 @@ def start_background_worker() -> None:
     ):
         return target()
 
+    if app_state.execution.shutdown_event.is_set():
+        logger.info("Skipping background worker startup because shutdown is already signaled.")
+        return
+
     def wrapped_loop(func: Any, name: str) -> None:
         consecutive_errors = 0
         max_consecutive_errors = 10
@@ -459,6 +466,9 @@ def start_background_worker() -> None:
             try:
                 func()
                 consecutive_errors = 0
+                if not app_state.execution.shutdown_event.is_set():
+                    logger.debug("%s loop function returned normally; pausing before re-entry", name)
+                    app_state.execution.shutdown_event.wait(1.0)
             except BaseException as e:
                 # KeyboardInterrupt/SystemExit are process-level signals and
                 # must propagate. Other BaseExceptions (e.g. a third-party

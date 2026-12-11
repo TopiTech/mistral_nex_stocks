@@ -415,6 +415,12 @@
         exchangePrefix: "FX",
         isFallback: false,
       };
+    if (clean === "EURJPY" || clean === "EURJPY=X")
+      return {
+        tvSymbol: "FX:EURJPY",
+        exchangePrefix: "FX",
+        isFallback: false,
+      };
     if (clean === "BTCUSD")
       return {
         tvSymbol: "BITSTAMP:BTCUSD",
@@ -433,9 +439,36 @@
         exchangePrefix: "COINBASE",
         isFallback: false,
       };
+    const cryptoMatch = /^([A-Z0-9]{2,})-([A-Z]+)$/.exec(clean);
+    if (cryptoMatch) {
+      const cryptoExchangeByQuote = {
+        USD: "COINBASE",
+        EUR: "COINBASE",
+        GBP: "COINBASE",
+        USDC: "COINBASE",
+        JPY: "BITFLYER",
+        USDT: "BINANCE",
+        BTC: "BINANCE",
+        ETH: "BINANCE",
+      };
+      const cryptoPrefix = cryptoExchangeByQuote[cryptoMatch[2]];
+      if (cryptoPrefix) {
+        return {
+          tvSymbol: `${cryptoPrefix}:${cryptoMatch[1]}${cryptoMatch[2]}`,
+          exchangePrefix: cryptoPrefix,
+          isFallback: false,
+        };
+      }
+    }
     if (clean.endsWith(".T"))
       return {
         tvSymbol: `TSE:${clean.slice(0, -2)}`,
+        exchangePrefix: "TSE",
+        isFallback: false,
+      };
+    if (/^\d{3}[0-9A-Z]$/.test(clean))
+      return {
+        tvSymbol: `TSE:${clean}`,
         exchangePrefix: "TSE",
         isFallback: false,
       };

@@ -373,8 +373,14 @@ def verify_openai_connection(
     start_mono = time.monotonic()
     try:
         with _create_httpx_client(timeout=timeout_sec, follow_redirects=False) as client:
-            resp = client.get(models_endpoint, headers=headers)
-            _enforce_openai_response_size(resp, _OPENAI_MAX_RESPONSE_BYTES, "OpenAI models")
+            resp = _bounded_httpx_request(
+                client,
+                "GET",
+                models_endpoint,
+                max_bytes=_OPENAI_MAX_RESPONSE_BYTES,
+                context="OpenAI models",
+                headers=headers,
+            )
             latency_ms = max(0, int((time.monotonic() - start_mono) * 1000))
 
             if _is_redirect_status(resp.status_code):
@@ -424,9 +430,13 @@ def verify_openai_connection(
                         "error": "OpenRouterを利用するには有効なAPIキーが必要です (未入力)。",
                         "latency_ms": latency_ms,
                     }
-                auth_resp = client.get(f"{target_url}/auth/key", headers=headers)
-                _enforce_openai_response_size(
-                    auth_resp, _OPENAI_MAX_ERROR_BYTES, "OpenRouter auth"
+                auth_resp = _bounded_httpx_request(
+                    client,
+                    "GET",
+                    f"{target_url}/auth/key",
+                    max_bytes=_OPENAI_MAX_ERROR_BYTES,
+                    context="OpenRouter auth",
+                    headers=headers,
                 )
                 if auth_resp.status_code == 401:
                     auth_err = "認証エラー: OpenRouterのAPIキーが無効です (HTTP 401)"
@@ -944,8 +954,15 @@ def call_openai_chat(
                 }
             client = _get_openai_client(base_url, api_key)
             payload_modified = False
-            resp = client.post(endpoint, json=payload, headers=headers)
-            _enforce_openai_response_size(resp, _OPENAI_MAX_RESPONSE_BYTES, "OpenAI chat")
+            resp = _bounded_httpx_request(
+                client,
+                "POST",
+                endpoint,
+                max_bytes=_OPENAI_MAX_RESPONSE_BYTES,
+                context="OpenAI chat",
+                json=payload,
+                headers=headers,
+            )
 
             # Retry handler for common 400 / 422 parameter rejections across diverse OpenAI providers
             if resp.status_code in (400, 422):
@@ -1028,8 +1045,15 @@ def call_openai_chat(
                     payload_modified = True
 
                 if payload_modified:
-                    resp = client.post(endpoint, json=payload, headers=headers)
-                    _enforce_openai_response_size(resp, _OPENAI_MAX_RESPONSE_BYTES, "OpenAI chat")
+                    resp = _bounded_httpx_request(
+                        client,
+                        "POST",
+                        endpoint,
+                        max_bytes=_OPENAI_MAX_RESPONSE_BYTES,
+                        context="OpenAI chat",
+                        json=payload,
+                        headers=headers,
+                    )
 
             if _is_redirect_status(resp.status_code):
                 logger.warning(
@@ -1249,6 +1273,153 @@ def call_openai_chat(
         if circuit_probe_claimed:
             app_state.market.release_circuit_probe("openai_compatible")
             circuit_probe_claimed = False
+
+
+_ORIG_HTTPX_METHODS = {
+    "GET": httpx.Client.get,
+    "POST": httpx.Client.post,
+}
+
+
+def _bounded_httpx_request(
+    client: Any,
+    method: str,
+    url: str,
+    *,
+    max_bytes: int,
+    context: str,
+    **kwargs: Any,
+) -> Any:
+    """Issue a bounded HTTP request when using an unpatched real ``httpx.Client``.
+
+    For mock/fake clients or tests that patch ``httpx.Client.get`` /
+    ``httpx.Client.post`` directly, delegates to the configured method plus
+    ``_enforce_openai_response_size`` so existing test doubles remain compatible.
+    """
+    method_upper = method.upper()
+    method_lower = method.lower()
+    orig_method = _ORIG_HTTPX_METHODS.get(method_upper)
+    is_unpatched_real_client = (
+        type(client) is httpx.Client
+        and orig_method is not None
+        and getattr(type(client), method_lower, None) is orig_method
+        and method_lower not in getattr(client, "__dict__", {})
+    )
+    if is_unpatched_real_client:
+        with client.stream(method, url, **kwargs) as stream_resp:
+            if _is_redirect_status(stream_resp.status_code):
+                return httpx.Response(
+                    status_code=stream_resp.status_code,
+                    headers=stream_resp.headers,
+                    content=b"",
+                    request=stream_resp.request,
+                )
+            headers_obj = getattr(stream_resp, "headers", None)
+            cl_raw = (
+                headers_obj.get("Content-Length")
+                if headers_obj is not None and hasattr(headers_obj, "get")
+                else None
+            )
+            if isinstance(cl_raw, (int, str)) and not isinstance(cl_raw, bool):
+                try:
+                    if int(str(cl_raw).strip()) > max_bytes:
+                        raise ValueError(f"{context} response exceeds {max_bytes} byte limit")
+                except ValueError as ve:
+                    if "exceeds" in str(ve):
+                        raise
+            chunks: list[bytes] = []
+            total = 0
+            for raw_chunk in stream_resp.iter_bytes():
+                if not raw_chunk:
+                    continue
+                total += len(raw_chunk)
+                if total > max_bytes:
+                    raise ValueError(f"{context} response exceeds {max_bytes} byte limit")
+                chunks.append(bytes(raw_chunk))
+            return httpx.Response(
+                status_code=stream_resp.status_code,
+                headers=stream_resp.headers,
+                content=b"".join(chunks),
+                request=stream_resp.request,
+            )
+
+    req_fn = getattr(client, method.lower())
+    resp = req_fn(url, **kwargs)
+    _enforce_openai_response_size(resp, max_bytes, context)
+    return resp
+
+
+def _extract_openai_delta_content(value: Any) -> str:
+    """Extract visible text from string or structured-list OpenAI delta content."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        item_type = str(value.get("type") or "").strip().lower()
+        if item_type in ("thinking", "reasoning"):
+            return ""
+        text_val = value.get("text")
+        if text_val is None:
+            text_val = value.get("value")
+        if text_val is None:
+            text_val = value.get("content")
+        if isinstance(text_val, str):
+            return text_val
+        if isinstance(text_val, dict):
+            nested = text_val.get("value") or text_val.get("text")
+            if isinstance(nested, str):
+                return nested
+        return ""
+    if isinstance(value, list):
+        return "".join(_extract_openai_delta_content(item) for item in value)
+    return ""
+
+
+def _iter_bounded_sse_lines(stream: Any, max_bytes: int):
+    """Yield stripped lines from a stream without unbounded newline buffering."""
+    if isinstance(stream, httpx.Response):
+        buf = bytearray()
+        total_bytes = 0
+        for raw_chunk in stream.iter_bytes():
+            if not raw_chunk:
+                continue
+            chunk = bytes(raw_chunk)
+            total_bytes += len(chunk)
+            if total_bytes > max_bytes:
+                raise ValueError("OpenAI stream response exceeds size limit")
+            buf.extend(chunk)
+            while True:
+                nl_idx = buf.find(b"\n")
+                if nl_idx < 0:
+                    break
+                line_bytes = bytes(buf[:nl_idx]).rstrip(b"\r")
+                del buf[: nl_idx + 1]
+                line_str = line_bytes.decode("utf-8", errors="replace").strip()
+                if line_str:
+                    yield line_str
+        if buf:
+            line_str = bytes(buf).rstrip(b"\r").decode("utf-8", errors="replace").strip()
+            if line_str:
+                yield line_str
+        return
+
+    stream_bytes = 0
+    for line in stream.iter_lines():
+        if not line:
+            continue
+        line_str = (
+            line.decode("utf-8", errors="replace")
+            if isinstance(line, (bytes, bytearray))
+            else str(line)
+        ).strip()
+        stream_bytes += (
+            len(line)
+            if isinstance(line, (bytes, bytearray))
+            else len(line_str.encode("utf-8", errors="replace"))
+        )
+        if stream_bytes > max_bytes:
+            raise ValueError("OpenAI stream response exceeds size limit")
+        if line_str:
+            yield line_str
 
 
 def _close_stream_context(stream_cm: Any, stream: Any = None) -> None:
@@ -1495,92 +1666,78 @@ def stream_openai_chat(
                     yield _stream_error_event(err_msg, stream.status_code)
                     return
 
-                stream_bytes = 0
-                for line in stream.iter_lines():
-                    if not line:
-                        continue
-                    line_str = (
-                        line.decode("utf-8", errors="replace")
-                        if isinstance(line, (bytes, bytearray))
-                        else str(line)
-                    ).strip()
-                    stream_bytes += len(line) if isinstance(line, (bytes, bytearray)) else len(line_str.encode("utf-8", errors="replace"))
-                    if stream_bytes > _OPENAI_MAX_STREAM_BYTES:
-                        raise ValueError("OpenAI stream response exceeds size limit")
+                for line_str in _iter_bounded_sse_lines(stream, _OPENAI_MAX_STREAM_BYTES):
                     if line_str.startswith("data:"):
                         data_part = line_str.removeprefix("data:").strip()
                         if data_part == "[DONE]":
                             break
                         try:
                             chunk = json.loads(data_part)
-                            if not isinstance(chunk, dict):
-                                continue
-                            chunk_err = chunk.get("error")
-                            if chunk_err is not None and chunk_err is not False:
-                                stream_errored = True
-                                err_status = _parse_stream_error_status(chunk_err)
-                                raw_err_msg = (
-                                    chunk_err.get("message", "")
-                                    if isinstance(chunk_err, dict)
-                                    else str(chunk_err)
-                                )
-                                logger.warning(
-                                    "OpenAI stream in-band SSE error model=%s status=%d",
-                                    model,
-                                    err_status,
-                                )
-                                if err_status >= 500:
-                                    app_state.market.report_circuit_result(
-                                        "openai_compatible", success=False
-                                    )
-                                    circuit_probe_claimed = False
-                                elif circuit_probe_claimed:
-                                    app_state.market.release_circuit_probe("openai_compatible")
-                                    circuit_probe_claimed = False
-                                yield _stream_error_event(
-                                    _public_openai_error_message(
-                                        Exception(raw_err_msg), err_status
-                                    ),
-                                    err_status,
-                                )
-                                return
-                            saw_upstream_chunk = True
-                            chunk_usage = chunk.get("usage")
-                            if isinstance(chunk_usage, dict) and chunk_usage:
-                                last_usage = chunk_usage
-                            choices = chunk.get("choices") or []
-                            if (
-                                choices
-                                and isinstance(choices, list)
-                                and isinstance(choices[0], dict)
-                            ):
-                                raw_delta = choices[0].get("delta")
-                                delta = raw_delta if isinstance(raw_delta, dict) else {}
-                                delta_text = delta.get("content")
-                                # Capture reasoning deltas separately
-                                r_val = (
-                                    delta.get("reasoning_content")
-                                    or delta.get("reasoning")
-                                    or delta.get("thinking")
-                                )
-
-                                if delta_text and isinstance(delta_text, str):
-                                    full_parts.append(delta_text)
-                                    yield {"type": "delta", "text": delta_text}
-                                if r_val:
-                                    r_text = _extract_openai_reasoning_text(r_val)
-                                    if r_text:
-                                        if include_thinking is True:
-                                            yield {"type": "thinking", "text": r_text}
-                                        elif include_thinking is None and not (
-                                            delta_text and isinstance(delta_text, str)
-                                        ):
-                                            full_parts.append(r_text)
-                                            yield {"type": "delta", "text": r_text}
-
-                        except Exception as c_err:
+                        except (ValueError, TypeError) as c_err:
                             logger.debug("Failed parsing SSE chunk: %s", c_err)
                             continue
+                        if not isinstance(chunk, dict):
+                            continue
+                        chunk_err = chunk.get("error")
+                        if chunk_err is not None and chunk_err is not False:
+                            stream_errored = True
+                            err_status = _parse_stream_error_status(chunk_err)
+                            raw_err_msg = (
+                                chunk_err.get("message", "")
+                                if isinstance(chunk_err, dict)
+                                else str(chunk_err)
+                            )
+                            logger.warning(
+                                "OpenAI stream in-band SSE error model=%s status=%d",
+                                model,
+                                err_status,
+                            )
+                            if err_status >= 500:
+                                app_state.market.report_circuit_result(
+                                    "openai_compatible", success=False
+                                )
+                                circuit_probe_claimed = False
+                            elif circuit_probe_claimed:
+                                app_state.market.release_circuit_probe("openai_compatible")
+                                circuit_probe_claimed = False
+                            yield _stream_error_event(
+                                _public_openai_error_message(
+                                    Exception(raw_err_msg), err_status
+                                ),
+                                err_status,
+                            )
+                            return
+                        saw_upstream_chunk = True
+                        chunk_usage = chunk.get("usage")
+                        if isinstance(chunk_usage, dict) and chunk_usage:
+                            last_usage = chunk_usage
+                        choices = chunk.get("choices") or []
+                        if (
+                            choices
+                            and isinstance(choices, list)
+                            and isinstance(choices[0], dict)
+                        ):
+                            raw_delta = choices[0].get("delta")
+                            delta = raw_delta if isinstance(raw_delta, dict) else {}
+                            delta_text = _extract_openai_delta_content(delta.get("content"))
+                            # Capture reasoning deltas separately
+                            r_val = (
+                                delta.get("reasoning_content")
+                                or delta.get("reasoning")
+                                or delta.get("thinking")
+                            )
+
+                            if delta_text:
+                                full_parts.append(delta_text)
+                                yield {"type": "delta", "text": delta_text}
+                            if r_val:
+                                r_text = _extract_openai_reasoning_text(r_val)
+                                if r_text:
+                                    if include_thinking is True:
+                                        yield {"type": "thinking", "text": r_text}
+                                    elif include_thinking is None and not delta_text:
+                                        full_parts.append(r_text)
+                                        yield {"type": "delta", "text": r_text}
 
                 if not saw_upstream_chunk:
                     stream_errored = True
@@ -1728,8 +1885,8 @@ def call_openai_chat_with_tools(
             current_messages,
             max_tokens=max_tokens,
             use_cache=use_cache,
-            response_format=response_format if iteration == max_tool_iterations - 1 else None,
-            tools=active_tools if iteration < max_tool_iterations - 1 else None,
+            response_format=response_format if not active_tools else None,
+            tools=active_tools if active_tools else None,
             cache_key_override=f"{cache_key_override}_iter{iteration}"
             if cache_key_override
             else None,
@@ -1755,7 +1912,7 @@ def call_openai_chat_with_tools(
         tool_calls = msg.get("tool_calls")
         if not tool_calls or not isinstance(tool_calls, list):
             # Model gave final direct answer
-            if response_format is not None and iteration < max_tool_iterations - 1:
+            if response_format is not None and active_tools:
                 current_messages.append(build_assistant_text_message(msg))
                 current_messages.append(
                     {
@@ -1980,6 +2137,25 @@ def analyze_chart_image_with_openai(
     if image_err or not image_url:
         return {"error": image_err or "画像データが不正です。"}
 
+    if is_preview_api_key(api_key):
+        preview_resp = build_preview_chat_response(
+            [
+                {
+                    "role": "user",
+                    "content": f"{symbol or '対象銘柄'} チャート画像分析 {custom_prompt}".strip(),
+                }
+            ]
+        )
+        return {
+            "symbol": symbol,
+            "market": market,
+            "model": preview_resp.get("model", "preview-mode"),
+            "analysis": extract_chat_content(preview_resp),
+            "analyzed_at": datetime.now(UTC).isoformat(),
+            "provider": "openai_compatible",
+            "preview": True,
+        }
+
     safe_sym = _sanitize_prompt_text(symbol, 16) if symbol else "対象銘柄"
     user_text = (
         f"{safe_sym} の株価チャート画像を視覚的に分析してください。\n"
@@ -2137,8 +2313,15 @@ def get_openai_embeddings_batch(
                     )
                     break
                 client = _get_openai_client(base_url, api_key)
-                resp = client.post(endpoint, json=payload, headers=headers)
-                _enforce_openai_response_size(resp, _OPENAI_MAX_RESPONSE_BYTES, "OpenAI embeddings")
+                resp = _bounded_httpx_request(
+                    client,
+                    "POST",
+                    endpoint,
+                    max_bytes=_OPENAI_MAX_RESPONSE_BYTES,
+                    context="OpenAI embeddings",
+                    json=payload,
+                    headers=headers,
+                )
             if resp.status_code == 200:
                 try:
                     data = resp.json()

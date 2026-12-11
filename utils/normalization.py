@@ -76,7 +76,8 @@ def normalize_search_limit(
 
 def normalize_market(market, default="us"):
     """Validates and normalizes market identifier."""
-    value = str(market or default).strip().lower()
+    raw = market.strip() if isinstance(market, str) else market
+    value = str(raw or default).strip().lower()
     return value if value in VALID_MARKETS else None
 
 
@@ -88,11 +89,13 @@ def history_circuit_key(symbol: str, market: str | None = None) -> str:
     used ``market:symbol``, the two failure counters were independent and a
     failing upstream kept receiving requests instead of failing fast.
     """
-    key_symbol = str(symbol or "").strip()
+    key_symbol = normalize_symbol(symbol)
     if not key_symbol:
         return ""
     normalized_market = normalize_market(market, default="")
-    if normalized_market is None:
+    if normalized_market is not None:
+        key_symbol = normalize_symbol_for_market(key_symbol, normalized_market)
+    else:
         if key_symbol.endswith(".T"):
             normalized_market = "jp"
         elif key_symbol.startswith("^"):

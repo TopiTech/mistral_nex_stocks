@@ -70,16 +70,26 @@ def _get_or_create_weak_session(
 ) -> Any:
     """Return a tracked thread-local HTTP session, safely handling non-weakref doubles."""
     session = getattr(thread_local, "session", None)
+    local_epoch = getattr(thread_local, "session_epoch", None)
     with sessions_lock:
+        current_epoch = epoch_ref[0] if epoch_ref is not None else 0
         if session is not None:
-            try:
-                still_active = session in all_sessions
-            except TypeError:
+            if epoch_ref is not None and local_epoch is not None and local_epoch != current_epoch:
                 still_active = False
+            else:
+                try:
+                    still_active = session in all_sessions
+                except TypeError:
+                    still_active = (
+                        True
+                        if epoch_ref is None or local_epoch is None
+                        else local_epoch == current_epoch
+                    )
             if not still_active:
                 session = None
                 thread_local.session = None
-        start_epoch = epoch_ref[0] if epoch_ref is not None else 0
+                thread_local.session_epoch = None
+        start_epoch = current_epoch
     if session is None:
         new_session = _create_cffi_session()
         with sessions_lock:
@@ -94,11 +104,20 @@ def _get_or_create_weak_session(
                 return new_session
             session = new_session
             thread_local.session = session
+            thread_local.session_epoch = current_epoch
             try:
                 all_sessions.add(session)
             except TypeError:
                 pass
     return session
+
+
+def _is_session_closed_error(exc: Exception) -> bool:
+    name_low = type(exc).__name__.lower()
+    if "sessionclosed" in name_low:
+        return True
+    msg_low = str(exc).lower()
+    return "sessionclosed" in msg_low or "session is closed" in msg_low
 
 
 class _BaseFallbackScraper:
@@ -111,7 +130,6 @@ class _BaseFallbackScraper:
 
     def __init__(self) -> None:
         self._thread_local = threading.local()
-        self._http_lock = threading.Lock()
         self._sessions_lock = threading.Lock()
         self._all_sessions: weakref.WeakSet[Any] = weakref.WeakSet()
         self._session_epoch_ref: list[int] = [0]
@@ -155,6 +173,7 @@ class _BaseFallbackScraper:
             except Exception as exc:
                 logger.debug("Failed closing fallback scraper session: %s", exc)
         self._thread_local.session = None
+        self._thread_local.session_epoch = None
 
     def _is_in_cooldown(self, symbol: str, kind: str = "regular") -> bool:
         """True while this symbol/kind is in the fallback cooldown window."""
@@ -187,11 +206,12 @@ class _BaseFallbackScraper:
                 logger.info(
                     "[%s Scraper] %d consecutive %s failures for %s: the page structure "
                     "may have changed or the symbol may be invalid. Fallback paused "
-                    "for this symbol until a successful fetch.",
+                    "for %.0fs.",
                     self._SCRAPER_LABEL,
                     count,
                     kind,
                     symbol,
+                    self.FALLBACK_COOLDOWN_SECONDS,
                 )
 
     def _record_fetch_success(self, symbol: str, kind: str = "regular") -> None:
@@ -219,13 +239,17 @@ class SBISecuritiesScraper(_BaseFallbackScraper):
         """Return the decoded stock detail HTML for *symbol*, or None."""
         if _is_scraper_blocked():
             return None
-        code = symbol.replace(".T", "").replace(".t", "").strip()
+        code = symbol.replace(".T", "").replace(".t", "").strip().upper()
         if not is_jp_stock_code(code):
             return None
         params = {**self.DETAIL_PARAMS, "sIssue": code, "getFlg": "on"}
+        call_epoch = self._session_epoch_ref[0]
         resp: Any = None
         try:
-            resp = self._get_session().get(self.BASE_URL, params=params, timeout=6.0)
+            sess = self._get_session()
+            if self._session_epoch_ref[0] != call_epoch:
+                return None
+            resp = sess.get(self.BASE_URL, params=params, timeout=6.0)
             _mark_scraper_blocked_from_status(
                 resp.status_code, propagate_to_yfinance=False, response=resp
             )
@@ -238,6 +262,9 @@ class SBISecuritiesScraper(_BaseFallbackScraper):
                 return None
             return html
         except Exception as exc:
+            if _is_session_closed_error(exc) or self._session_epoch_ref[0] != call_epoch:
+                logger.debug("[SBI Scraper] Fetch aborted due to session close for %s: %s", symbol, exc)
+                return None
             logger.info("[SBI Scraper] Failed fetch for %s: %s", symbol, exc)
             return None
         finally:
@@ -309,15 +336,30 @@ class SBISecuritiesScraper(_BaseFallbackScraper):
         """Fetch the PTS (after-hours) quote for *symbol* from SBI."""
         if self._is_in_cooldown(symbol, kind="pts"):
             return None
+        call_epoch = self._session_epoch_ref[0]
         html = self._fetch_page(symbol)
         if html is None:
+            if self._session_epoch_ref[0] == call_epoch:
+                self._record_fetch_failure(symbol, kind="pts")
+            return None
+        cleaned_html = re.sub(
+            r"<(?:script|style)\b[^>]*>.*?</(?:script|style)>",
+            " ",
+            html,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        anchor_base = cleaned_html.find("現在値")
+        search_slice = cleaned_html[anchor_base:] if anchor_base >= 0 else cleaned_html
+        pts_match = re.search(
+            r"(?:PTS(?:現在値|株価|価格|取引値)?\s*(?:</|[:：\s])|class=[\"'][^\"']*pts[-_]?(?:price|val|kabuka)[^\"']*[\"'])",
+            search_slice,
+            flags=re.IGNORECASE,
+        )
+        if not pts_match:
             self._record_fetch_failure(symbol, kind="pts")
             return None
-        idx = html.find("PTS")
-        if idx < 0:
-            self._record_fetch_failure(symbol, kind="pts")
-            return None
-        window = re.sub(r"<[^>]+>", " ", html[idx : idx + 600])
+        idx = pts_match.start()
+        window = re.sub(r"<[^>]+>", " ", search_slice[idx : idx + 600])
         # Strip clock times BEFORE price extraction: with a layout like
         # "PTS 17:05" the primary label match would otherwise adopt the clock
         # hour (17) as the price — the timestamp stripping used to run only in
@@ -368,6 +410,32 @@ class Nikkei225JPScraper(_BaseFallbackScraper):
         self._index_cache: dict[int, list[str]] = {}
         self._index_cache_time: float = 0.0
         self._cache_lock = threading.Lock()
+        self._adr_refresh_lock = threading.Lock()
+        self._index_refresh_lock = threading.Lock()
+
+    _MAX_STALE_ON_ERROR_SEC = 300.0
+
+    def _stale_adr_cache_on_error(self, max_age: float) -> dict[str, list[str]]:
+        if max_age <= 0:
+            return {}
+        with self._cache_lock:
+            if (
+                self._adr_cache
+                and (time.time() - self._adr_cache_time) <= self._MAX_STALE_ON_ERROR_SEC
+            ):
+                return self._adr_cache
+        return {}
+
+    def _stale_index_cache_on_error(self, max_age: float) -> dict[int, list[str]]:
+        if max_age <= 0:
+            return {}
+        with self._cache_lock:
+            if (
+                self._index_cache
+                and (time.time() - self._index_cache_time) <= self._MAX_STALE_ON_ERROR_SEC
+            ):
+                return self._index_cache
+        return {}
 
     def _refresh_adr_cache(self, max_age: float = 10.0) -> dict[str, list[str]]:
         now = time.time()
@@ -376,29 +444,42 @@ class Nikkei225JPScraper(_BaseFallbackScraper):
                 return self._adr_cache
 
         if _is_scraper_blocked():
+            return self._stale_adr_cache_on_error(max_age)
+
+        with getattr(self, "_adr_refresh_lock", self._cache_lock):
+            now = time.time()
             with self._cache_lock:
-                return self._adr_cache
+                if self._adr_cache and (now - self._adr_cache_time) < max_age:
+                    return self._adr_cache
 
-        resp: Any = None
-        try:
-            resp = self._get_session().get(self.ADR_ALL_URL, timeout=6.0)
-            _mark_scraper_blocked_from_status(
-                resp.status_code, propagate_to_yfinance=False, response=resp
-            )
-            if resp.status_code == 200:
-                text = resp.content.decode("utf-8", errors="replace")
-                cache = parse_adr_all_js(text)
-                if cache:
-                    with self._cache_lock:
-                        self._adr_cache = cache
-                        self._adr_cache_time = time.time()
-        except Exception as exc:
-            logger.debug("[Nikkei225JP Scraper] Failed to fetch _adr_all.js: %s", exc)
-        finally:
-            close_response_quietly(resp)
+            call_epoch = self._session_epoch_ref[0]
+            resp: Any = None
+            refreshed = False
+            try:
+                sess = self._get_session()
+                if self._session_epoch_ref[0] != call_epoch:
+                    return self._stale_adr_cache_on_error(max_age)
+                resp = sess.get(self.ADR_ALL_URL, timeout=6.0)
+                _mark_scraper_blocked_from_status(
+                    resp.status_code, propagate_to_yfinance=False, response=resp
+                )
+                if resp.status_code == 200:
+                    text = resp.content.decode("utf-8", errors="replace")
+                    cache = parse_adr_all_js(text)
+                    if cache:
+                        with self._cache_lock:
+                            self._adr_cache = cache
+                            self._adr_cache_time = time.time()
+                        refreshed = True
+            except Exception as exc:
+                logger.debug("[Nikkei225JP Scraper] Failed to fetch _adr_all.js: %s", exc)
+            finally:
+                close_response_quietly(resp)
 
-        with self._cache_lock:
-            return self._adr_cache
+            if refreshed:
+                with self._cache_lock:
+                    return self._adr_cache
+            return self._stale_adr_cache_on_error(max_age)
 
     def _refresh_index_cache(self, max_age: float = 10.0) -> dict[int, list[str]]:
         now = time.time()
@@ -407,52 +488,62 @@ class Nikkei225JPScraper(_BaseFallbackScraper):
                 return self._index_cache
 
         if _is_scraper_blocked():
+            return self._stale_index_cache_on_error(max_age)
+
+        with getattr(self, "_index_refresh_lock", self._cache_lock):
+            now = time.time()
             with self._cache_lock:
-                return self._index_cache
+                if self._index_cache and (now - self._index_cache_time) < max_age:
+                    return self._index_cache
 
-        cache: dict[int, list[str]] = {}
-        session = self._get_session()
-        blocked_during_refresh = False
-        for url in (self.INDEX_MID_URL, self.INDEX_BTM_URL):
-            resp: Any = None
-            try:
-                resp = session.get(url, timeout=6.0)
-                _mark_scraper_blocked_from_status(
-                    resp.status_code, propagate_to_yfinance=False, response=resp
-                )
-                if resp.status_code in SCRAPER_BLOCK_STATUS_CODES:
-                    blocked_during_refresh = True
-                    break
-                if resp.status_code == 200:
-                    text = resp.content.decode("utf-8", errors="replace")
-                    parse_ajax_index_js(text, cache)
-            except Exception as exc:
-                logger.debug("[Nikkei225JP Scraper] Failed to fetch index url %s: %s", url, exc)
-            finally:
-                close_response_quietly(resp)
+            cache: dict[int, list[str]] = {}
+            call_epoch = self._session_epoch_ref[0]
+            session = self._get_session()
+            if self._session_epoch_ref[0] != call_epoch:
+                return self._stale_index_cache_on_error(max_age)
+            blocked_during_refresh = False
+            for url in (self.INDEX_MID_URL, self.INDEX_BTM_URL):
+                resp: Any = None
+                try:
+                    resp = session.get(url, timeout=6.0)
+                    _mark_scraper_blocked_from_status(
+                        resp.status_code, propagate_to_yfinance=False, response=resp
+                    )
+                    if resp.status_code in SCRAPER_BLOCK_STATUS_CODES:
+                        blocked_during_refresh = True
+                        break
+                    if resp.status_code == 200:
+                        text = resp.content.decode("utf-8", errors="replace")
+                        parse_ajax_index_js(text, cache)
+                except Exception as exc:
+                    logger.debug(
+                        "[Nikkei225JP Scraper] Failed to fetch index url %s: %s", url, exc
+                    )
+                finally:
+                    close_response_quietly(resp)
 
-        if not blocked_during_refresh and not _is_scraper_blocked():
-            resp_ndy: Any = None
-            try:
-                resp_ndy = session.get(self.INDEX_NDY_URL, timeout=6.0)
-                _mark_scraper_blocked_from_status(
-                    resp_ndy.status_code, propagate_to_yfinance=False, response=resp_ndy
-                )
-                if resp_ndy.status_code == 200:
-                    text = resp_ndy.content.decode("utf-8", errors="replace")
-                    parse_ndy_min_js(text, cache)
-            except Exception as exc:
-                logger.debug("[Nikkei225JP Scraper] Failed to fetch NDY min: %s", exc)
-            finally:
-                close_response_quietly(resp_ndy)
+            if not blocked_during_refresh and not _is_scraper_blocked():
+                resp_ndy: Any = None
+                try:
+                    resp_ndy = session.get(self.INDEX_NDY_URL, timeout=6.0)
+                    _mark_scraper_blocked_from_status(
+                        resp_ndy.status_code, propagate_to_yfinance=False, response=resp_ndy
+                    )
+                    if resp_ndy.status_code == 200:
+                        text = resp_ndy.content.decode("utf-8", errors="replace")
+                        parse_ndy_min_js(text, cache)
+                except Exception as exc:
+                    logger.debug("[Nikkei225JP Scraper] Failed to fetch NDY min: %s", exc)
+                finally:
+                    close_response_quietly(resp_ndy)
 
-        if cache:
-            with self._cache_lock:
-                self._index_cache = cache
-                self._index_cache_time = time.time()
+            if cache:
+                with self._cache_lock:
+                    self._index_cache = cache
+                    self._index_cache_time = time.time()
+                    return self._index_cache
 
-        with self._cache_lock:
-            return self._index_cache
+            return self._stale_index_cache_on_error(max_age)
 
     def fetch_quote(self, symbol: str) -> TickerPayload | None:
         """Fetch regular session stock quote or index quote for *symbol* from nikkei225jp."""
@@ -461,30 +552,38 @@ class Nikkei225JPScraper(_BaseFallbackScraper):
         if _is_scraper_blocked():
             return None
 
-        if symbol.startswith("^") or "=" in symbol or symbol in self.INDEX_MAP:
+        sym_upper = symbol.upper()
+        if sym_upper.startswith("^") or "=" in sym_upper or sym_upper in self.INDEX_MAP:
             return self.fetch_index_quote(symbol)
 
-        clean_code = symbol.replace(".T", "").replace(".t", "").strip()
+        clean_code = symbol.replace(".T", "").replace(".t", "").strip().upper()
         if not is_jp_stock_code(clean_code):
             return None
         adr_cache = self._refresh_adr_cache()
         parts = adr_cache.get(clean_code)
 
         if not parts:
+            call_epoch = self._session_epoch_ref[0]
             resp: Any = None
             try:
-                resp = self._get_session().get(
-                    self.ADR_URL, params={"a": clean_code}, timeout=6.0
-                )
+                sess = self._get_session()
+                if self._session_epoch_ref[0] != call_epoch:
+                    return None
+                resp = sess.get(self.ADR_URL, params={"a": clean_code}, timeout=6.0)
                 _mark_scraper_blocked_from_status(
                     resp.status_code, propagate_to_yfinance=False, response=resp
                 )
                 body_html = decode_http_response_text(resp)
-                if resp.status_code == 200 and f'var Sno="{clean_code}"' in body_html:
+                if (
+                    resp.status_code == 200
+                    and f'var sno="{clean_code.lower()}"' in body_html.lower()
+                ):
                     parts = extract_direct_adr_parts(body_html)
                     if not parts:
                         parts = self._refresh_adr_cache(max_age=0.0).get(clean_code)
             except Exception as exc:
+                if _is_session_closed_error(exc) or self._session_epoch_ref[0] != call_epoch:
+                    return None
                 logger.debug(
                     "[Nikkei225JP Scraper] Direct adr.php fetch failed for %s: %s", symbol, exc
                 )
@@ -526,7 +625,7 @@ class Nikkei225JPScraper(_BaseFallbackScraper):
         if _is_scraper_blocked():
             return None
 
-        clean_code = symbol.replace(".T", "").replace(".t", "").strip()
+        clean_code = symbol.replace(".T", "").replace(".t", "").strip().upper()
         if not is_jp_stock_code(clean_code):
             return None
         adr_cache = self._refresh_adr_cache()
@@ -575,7 +674,7 @@ class Nikkei225JPScraper(_BaseFallbackScraper):
 
     def fetch_index_quote(self, symbol: str) -> TickerPayload | None:
         """Fetch index or FX quote for *symbol* from nikkei225jp."""
-        code = self.INDEX_MAP.get(symbol)
+        code = self.INDEX_MAP.get(symbol.upper())
         if not code:
             return None
 
@@ -616,19 +715,22 @@ class MinkabuScraper(_BaseFallbackScraper):
     BASE_URL = "https://minkabu.jp/stock/"
     _SCRAPER_LABEL = "Minkabu"
 
-    def fetch_quote(self, symbol: str) -> TickerPayload | None:
-        """Fetch the regular session quote for *symbol* from Minkabu."""
-        if self._is_in_cooldown(symbol):
+    def _scrape_minkabu_quote(self, symbol: str, kind: str = "regular") -> TickerPayload | None:
+        if self._is_in_cooldown(symbol, kind=kind):
             return None
         if _is_scraper_blocked():
             return None
-        code = symbol.replace(".T", "").replace(".t", "").strip()
+        code = symbol.replace(".T", "").replace(".t", "").strip().upper()
         if not is_jp_stock_code(code):
             return None
         url = f"{self.BASE_URL}{code}"
+        call_epoch = self._session_epoch_ref[0]
         resp: Any = None
         try:
-            resp = self._get_session().get(url, timeout=5.0)
+            sess = self._get_session()
+            if self._session_epoch_ref[0] != call_epoch:
+                return None
+            resp = sess.get(url, timeout=5.0)
             _mark_scraper_blocked_from_status(
                 resp.status_code, propagate_to_yfinance=False, response=resp
             )
@@ -653,15 +755,21 @@ class MinkabuScraper(_BaseFallbackScraper):
                             "updated_at": time.time(),
                         }
                         logger.debug("[Minkabu Scraper] Quote for %s: price=%.2f", symbol, price)
-                        self._record_fetch_success(symbol)
+                        self._record_fetch_success(symbol, kind=kind)
                         return payload
-            self._record_fetch_failure(symbol)
+            self._record_fetch_failure(symbol, kind=kind)
         except Exception as exc:
+            if _is_session_closed_error(exc) or self._session_epoch_ref[0] != call_epoch:
+                return None
             logger.warning("[Minkabu Scraper] Failed fetch for %s: %s", symbol, exc)
-            self._record_fetch_failure(symbol)
+            self._record_fetch_failure(symbol, kind=kind)
         finally:
             close_response_quietly(resp)
         return None
+
+    def fetch_quote(self, symbol: str) -> TickerPayload | None:
+        """Fetch the regular session quote for *symbol* from Minkabu."""
+        return self._scrape_minkabu_quote(symbol, kind="regular")
 
     def fetch_pts_quote(self, symbol: str) -> TickerPayload | None:
         """Fetch the PTS quote for *symbol* from Minkabu.
@@ -675,6 +783,16 @@ class MinkabuScraper(_BaseFallbackScraper):
         """
         if self._is_in_cooldown(symbol, kind="pts"):
             return None
+        if getattr(self.fetch_quote, "__func__", None) is _ORIG_MINKABU_FETCH_QUOTE:
+            payload = self._scrape_minkabu_quote(symbol, kind="pts")
+            if payload:
+                payload["source"] = "minkabu_pts"
+                payload["pts"] = True
+                payload["pts_trading"] = False
+                payload["pts_time"] = ""
+                payload["pts_price_source"] = "regular_session"
+                return payload
+            return None
         payload = self.fetch_quote(symbol)
         if payload:
             payload["source"] = "minkabu_pts"
@@ -686,6 +804,9 @@ class MinkabuScraper(_BaseFallbackScraper):
             return payload
         self._record_fetch_failure(symbol, kind="pts")
         return None
+
+
+_ORIG_MINKABU_FETCH_QUOTE = MinkabuScraper.fetch_quote
 
 
 class YahooJPRealtimeScraper:
@@ -723,7 +844,6 @@ class YahooJPRealtimeScraper:
         self.thread: threading.Thread | None = None
         self._epoch = 0
         self._thread_local = threading.local()
-        self._http_lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
         self._sessions_lock = threading.Lock()
         self._all_sessions: weakref.WeakSet[Any] = weakref.WeakSet()
@@ -737,6 +857,7 @@ class YahooJPRealtimeScraper:
         self._last_dispatch_price: dict[str, float] = {}
         self._executor: ThreadPoolExecutor | None = None
         self._symbol_tokens: dict[str, object] = {}
+        self._subscriptions_managed = bool(self.symbols)
 
     def _all_fallback_providers(self) -> list[Any]:
         """Return list of active fallback providers in priority order."""
@@ -756,6 +877,7 @@ class YahooJPRealtimeScraper:
         """Register *symbol* and return its current subscription token."""
         token = object()
         with self.lock:
+            self._subscriptions_managed = True
             self.symbols.add(symbol)
             self._symbol_tokens[symbol] = token
         return token
@@ -765,6 +887,7 @@ class YahooJPRealtimeScraper:
         alias = symbol[:-2] if symbol.endswith((".T", ".t")) else f"{symbol}.T"
         target_symbols = {symbol, alias}
         with self.lock:
+            self._subscriptions_managed = True
             for s in target_symbols:
                 self.symbols.discard(s)
                 self._symbol_tokens.pop(s, None)
@@ -827,6 +950,7 @@ class YahooJPRealtimeScraper:
             except Exception as exc:
                 logger.debug("Failed closing Yahoo JP scraper session: %s", exc)
         self._thread_local.session = None
+        self._thread_local.session_epoch = None
         for fb in self._all_fallback_providers():
             if hasattr(fb, "close"):
                 fb.close()
@@ -936,11 +1060,11 @@ class YahooJPRealtimeScraper:
 
     @staticmethod
     def _parse_positive_kabuka(raw_text: str) -> float:
-        price_clean = re.sub(r"[^\d.]", "", raw_text or "")
-        if not price_clean:
+        m = re.search(r"(\d[\d,]*(?:\.\d+)*)", raw_text or "")
+        if not m:
             return 0.0
         try:
-            val = float(price_clean)
+            val = float(m.group(1).replace(",", ""))
         except ValueError:
             return 0.0
         return val if math.isfinite(val) and val > 0 else 0.0
@@ -971,29 +1095,35 @@ class YahooJPRealtimeScraper:
                             if dl_el:
                                 dds = dl_el.find_all("dd")
                                 if len(dds) >= 1:
-                                    c_clean = re.sub(
-                                        r"[^\d.\-+]",
-                                        "",
+                                    c_norm = (
                                         dds[0]
                                         .text.replace("▲", "-")
                                         .replace("▼", "-")
-                                        .replace("+", ""),
+                                        .replace("\u2212", "-")
+                                        .replace("\uff0d", "-")
+                                        .replace("+", "")
                                     )
+                                    c_clean = re.sub(r"[^\d.\-]", "", c_norm)
                                     try:
-                                        change = float(c_clean)
+                                        parsed_change = float(c_clean)
+                                        if math.isfinite(parsed_change):
+                                            change = parsed_change
                                     except ValueError:
                                         pass
                                 if len(dds) >= 2:
-                                    p_clean = re.sub(
-                                        r"[^\d.\-+]",
-                                        "",
+                                    p_norm = (
                                         dds[1]
                                         .text.replace("▲", "-")
                                         .replace("▼", "-")
-                                        .replace("+", ""),
+                                        .replace("\u2212", "-")
+                                        .replace("\uff0d", "-")
+                                        .replace("+", "")
                                     )
+                                    p_clean = re.sub(r"[^\d.\-]", "", p_norm)
                                     try:
-                                        pct = float(p_clean)
+                                        parsed_pct = float(p_clean)
+                                        if math.isfinite(parsed_pct):
+                                            pct = parsed_pct
                                     except ValueError:
                                         pass
                             res_payload: TickerPayload = {
@@ -1339,7 +1469,7 @@ class YahooJPRealtimeScraper:
                     from constants import SCRAPER_MAX_WORKERS, SCRAPER_REQUEST_STAGGER_SEC
 
                     workers = min(SCRAPER_MAX_WORKERS, len(target_symbols))
-                    if workers > 1:
+                    if workers >= 1:
                         with self._lifecycle_lock:
                             if not self._is_worker_current_locked(my_epoch):
                                 break
@@ -1366,10 +1496,11 @@ class YahooJPRealtimeScraper:
                                     exc,
                                 )
                                 break
-                            _interruptible_sleep(
-                                lambda: self._is_worker_current(my_epoch),
-                                SCRAPER_REQUEST_STAGGER_SEC,
-                            )
+                            if workers > 1:
+                                _interruptible_sleep(
+                                    lambda: self._is_worker_current(my_epoch),
+                                    SCRAPER_REQUEST_STAGGER_SEC,
+                                )
                         pending = set(future_to_sym.keys())
                         while pending and self._is_worker_current(my_epoch):
                             done, pending = wait_futures(
@@ -1394,22 +1525,6 @@ class YahooJPRealtimeScraper:
                                     logger.debug(
                                         "[Yahoo JP Scraper] Async worker error for %s: %s", sym, exc
                                     )
-                    else:
-                        for sym in target_symbols:
-                            if not self._is_worker_current(my_epoch):
-                                break
-                            payload = self._fetch_regular_with_fallback(
-                                sym, use_primary=sym in primary_active
-                            )
-                            if (
-                                payload
-                                and self._is_worker_current(my_epoch)
-                                and self._is_symbol_current(sym, target_tokens.get(sym))
-                            ):
-                                if self._dispatch_price_changed(payload):
-                                    cycle_updates += 1
-                                if self.on_update_callback:
-                                    self.on_update_callback(payload)
 
                 self._last_cycle_updates = cycle_updates
                 _interruptible_sleep(lambda: self._is_worker_current(my_epoch), interval)

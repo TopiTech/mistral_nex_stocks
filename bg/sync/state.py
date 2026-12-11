@@ -53,6 +53,7 @@ _sync_generation_lock = threading.Lock()
 # for removed symbols are pruned in _warm_payload_cache_from_disk).
 _LAST_LOADED_MTIMES_MAX = 2000
 _last_loaded_mtimes: dict[str, float] = {}
+_last_loaded_mtimes_lock = threading.Lock()
 
 
 _sync_execution_lock = threading.Lock()

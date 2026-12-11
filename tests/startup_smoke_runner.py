@@ -55,34 +55,41 @@ def main() -> None:
             thread_started.set()
             app_state.execution.shutdown_event.wait(5)
 
-        with (
-            patch.object(app_bg, "bg_yahoo_fetch_loop", controlled_background_loop),
-            patch.object(app_bg, "bg_leader_election_loop", controlled_background_loop),
-            patch.object(app_bg, "bg_interpolate_loop", controlled_background_loop),
-            patch.object(session_manager, "bg_session_reap_loop", controlled_background_loop),
-            patch.object(realtime_market_engine, "register_symbols"),
-            patch.object(realtime_market_engine, "start"),
-            patch.object(app_module, "schedule_sync_all_stocks_now", scheduled_sync.set),
-            patch.object(app_module, "schedule_news_warmup", scheduled_news.set),
-        ):
-            app_module.bootstrap(app_module.app)
+        try:
+            with (
+                patch.object(app_bg, "bg_yahoo_fetch_loop", controlled_background_loop),
+                patch.object(app_bg, "bg_leader_election_loop", controlled_background_loop),
+                patch.object(app_bg, "bg_interpolate_loop", controlled_background_loop),
+                patch.object(session_manager, "bg_session_reap_loop", controlled_background_loop),
+                patch.object(realtime_market_engine, "register_symbols"),
+                patch.object(realtime_market_engine, "start"),
+                patch.object(app_module, "schedule_sync_all_stocks_now", scheduled_sync.set),
+                patch.object(app_module, "schedule_news_warmup", scheduled_news.set),
+            ):
+                app_module.bootstrap(app_module.app)
 
-        assert app_state.bootstrap_ready.is_set(), "bootstrap did not mark the app ready"
-        assert app_state.shutdown_manager.token_file.exists(), "shutdown token was not initialized"
-        assert thread_started.wait(5), "background thread was not started"
-        assert len(app_state.execution.background_threads) >= 5, "background loops were not started"
-        assert scheduled_sync.wait(5), "initial sync job was not submitted"
-        assert scheduled_news.wait(5), "initial news warmup job was not submitted"
+                assert app_state.bootstrap_ready.is_set(), "bootstrap did not mark the app ready"
+                assert app_state.shutdown_manager.token_file.exists(), (
+                    "shutdown token was not initialized"
+                )
+                assert thread_started.wait(5), "background thread was not started"
+                assert len(app_state.execution.background_threads) >= 5, (
+                    "background loops were not started"
+                )
+                assert scheduled_sync.wait(5), "initial sync job was not submitted"
+                assert scheduled_news.wait(5), "initial news warmup job was not submitted"
 
-        with app_module.app.test_client() as client:
-            response = client.get("/api/health")
-        assert response.status_code == 200 and response.is_json, "health endpoint is unavailable"
-
-        app_state.shutdown_executors()
+                with app_module.app.test_client() as client:
+                    response = client.get("/api/health")
+                assert response.status_code == 200 and response.is_json, (
+                    "health endpoint is unavailable"
+                )
+        finally:
+            app_state.shutdown_executors()
+            # The application logger owns files under the temporary data directory
+            # on Windows; close handlers before TemporaryDirectory removes it.
+            logging.shutdown()
         assert not any(thread.is_alive() for thread in app_state.execution.background_threads)
-        # The application logger owns files under the temporary data directory
-        # on Windows; close handlers before TemporaryDirectory removes it.
-        logging.shutdown()
 
 
 if __name__ == "__main__":

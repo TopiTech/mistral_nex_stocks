@@ -16,7 +16,6 @@
 """
 
 import logging
-import os
 import sys
 import threading
 
@@ -59,7 +58,7 @@ from credential_manager import (  # noqa: F401 -- 再エクスポート互換 + 
     get_langsearch_api_key,
     get_tavily_api_key,
 )
-from utils.env_helpers import _env_bool, _env_int
+from utils.env_helpers import _env_bool
 
 logger = logging.getLogger(__name__)
 
@@ -94,11 +93,6 @@ app = create_app()
 # #endregion
 
 # #region Startup Configuration
-
-LANGSEARCH_BASE_URL = os.environ.get("LANGSEARCH_BASE_URL", "https://api.langsearch.com")
-LANGSEARCH_WEB_SEARCH_ENDPOINT = f"{LANGSEARCH_BASE_URL}/v1/web-search"
-
-NEWS_PARSE_LOG_SNIPPET_CHARS = _env_int("MNS_NEWS_PARSE_LOG_SNIPPET_CHARS", 1200, 0, 10000)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -67,7 +68,12 @@ def _sanitize_csp_report_for_log(report: dict[str, Any]) -> dict[str, Any]:
                 sanitized[key] = token
             elif token:
                 sanitized[key] = "invalid"
-        elif key in _CSP_LOG_NUMERIC_FIELDS and isinstance(value, (int, float)) and not isinstance(value, bool):
+        elif (
+            key in _CSP_LOG_NUMERIC_FIELDS
+            and isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+        ):
             sanitized[key] = value
     return sanitized
 
@@ -92,7 +98,7 @@ def api_csp_report():
         elif isinstance(payload, list):
             reports = [
                 item.get("body", item) if isinstance(item, dict) else {}
-                for item in payload
+                for item in payload[:20]
                 if isinstance(item, dict)
             ]
             payload = reports
@@ -112,10 +118,10 @@ def api_csp_report():
         payloads = payload if isinstance(payload, list) else [payload]
         payloads = [
             {modern_key_map.get(key, key): value for key, value in item.items()}
-            for item in payloads
+            for item in payloads[:20]
             if isinstance(item, dict)
         ]
-        sanitized_reports = [_sanitize_csp_report_for_log(report) for report in payloads[:20]]
+        sanitized_reports = [_sanitize_csp_report_for_log(report) for report in payloads]
         current_app.logger.info(
             "CSP report received: %s",
             json.dumps(sanitized_reports, ensure_ascii=False)[:2000],

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import time
@@ -17,7 +18,6 @@ import httpx
 from flask import current_app, g, request
 
 import routes.api_system
-from app_state import app_state
 from constants import AGENT_ID_RE
 from error_codes import ErrorCode
 from mistral_compat import HAS_AGENTS_SDK, load_sdk_agent, mistral_agents
@@ -577,6 +577,7 @@ def api_credentials_verify():
     from credential_manager import (
         get_agent_id,
         get_api_mode,
+        get_mistral_api_key,
         is_preview_api_key,
     )
 
@@ -589,34 +590,63 @@ def api_credentials_verify():
             }
         )
 
+    requested_mode = data.get("mistral_api_mode")
+    if requested_mode is not None and requested_mode not in ("chat", "agents"):
+        return error_response(
+            ErrorCode.INVALID_INPUT,
+            details={
+                "reason": "mistral_api_mode は chat または agents を指定してください",
+                "fields": ["mistral_api_mode"],
+            },
+            status_code=400,
+        )
+    verify_mode = requested_mode if isinstance(requested_mode, str) else get_api_mode()
+    raw_agent_id = data.get("mistral_agent_id")
+    agent_id = ""
+    if verify_mode == "agents":
+        if raw_agent_id is not None and not isinstance(raw_agent_id, str):
+            return error_response(
+                ErrorCode.INVALID_INPUT,
+                details={"reason": "mistral_agent_id は文字列で指定してください"},
+            )
+        agent_id = raw_agent_id.strip() if isinstance(raw_agent_id, str) else ""
+        if agent_id and not AGENT_ID_RE.fullmatch(agent_id):
+            return error_response(
+                ErrorCode.INVALID_INPUT,
+                details={"reason": "mistral_agent_id の形式が不正です"},
+            )
+        if not agent_id:
+            agent_id = get_agent_id()
+
     start_mono = time.monotonic()
 
     def _latency_ms() -> int:
         return max(0, int((time.monotonic() - start_mono) * 1000))
 
+    stored_mistral_key = str(get_mistral_api_key() or "").strip()
+    cache_key = hashlib.sha256(api_key.encode("utf-8", errors="ignore")).hexdigest()[:16]
+    ai_obj = getattr(routes.api_system.app_state, "ai", None)
+    mistral_pool = getattr(ai_obj, "mistral_clients", None)
+    mistral_lock = getattr(ai_obj, "mistral_clients_lock", None)
+    was_cached = False
+    if mistral_pool is not None and hasattr(mistral_pool, "__contains__"):
+        try:
+            if mistral_lock is not None:
+                with mistral_lock:
+                    was_cached = cache_key in mistral_pool
+            else:
+                was_cached = cache_key in mistral_pool
+        except Exception:
+            was_cached = False
+
+    client: Any = None
+    verified_ok = False
     try:
-        client = app_state.ai.get_or_create_mistral_client(api_key)
+        client = routes.api_system.app_state.ai.get_or_create_mistral_client(api_key)
         if client is None:
             raise RuntimeError("Mistral client could not be initialized")
 
-        requested_mode = data.get("mistral_api_mode")
-        verify_mode = requested_mode if requested_mode in ("chat", "agents") else get_api_mode()
         if verify_mode == "agents":
-            raw_agent_id = data.get("mistral_agent_id")
-            if raw_agent_id is not None and not isinstance(raw_agent_id, str):
-                return error_response(
-                    ErrorCode.INVALID_INPUT,
-                    details={"reason": "mistral_agent_id は文字列で指定してください"},
-                )
-            agent_id = raw_agent_id.strip() if isinstance(raw_agent_id, str) else ""
-            if agent_id and not AGENT_ID_RE.fullmatch(agent_id):
-                return error_response(
-                    ErrorCode.INVALID_INPUT,
-                    details={"reason": "mistral_agent_id の形式が不正です"},
-                )
-            if not agent_id:
-                agent_id = get_agent_id()
-
             if not agent_id:
                 # Agents SDK (mistralai-agents) verification (no deployed agent_id required)
                 if not HAS_AGENTS_SDK or mistral_agents is None:
@@ -631,6 +661,7 @@ def api_credentials_verify():
                 models_response = client.models.list()
                 latency_ms = _latency_ms()
                 raw_list = getattr(models_response, "data", []) or []
+                verified_ok = True
                 return ok_response(
                     {
                         "valid": True,
@@ -703,6 +734,7 @@ def api_credentials_verify():
             latency_ms = _latency_ms()
             agent_model = getattr(agent, "model", None) if agent else ""
             agent_name = getattr(agent, "name", None) if agent else ""
+            verified_ok = True
             return ok_response(
                 {
                     "valid": True,
@@ -735,6 +767,7 @@ def api_credentials_verify():
         recommended_model = "mistral-medium-2604" if has_large else "mistral-small-2603"
         recommended_label = "Mistral Medium 3.5" if has_large else "Mistral Small 4"
 
+        verified_ok = True
         return ok_response(
             {
                 "valid": True,
@@ -801,3 +834,26 @@ def api_credentials_verify():
             details={"reason": fail_msg, "latency_ms": latency_ms},
             extra_fields={"code": "INVALID_API_KEY", "valid": False, "latency_ms": latency_ms},
         )
+    finally:
+        if (
+            client is not None
+            and not was_cached
+            and (not verified_ok or api_key != stored_mistral_key)
+        ):
+            evicted = None
+            if mistral_pool is not None and hasattr(mistral_pool, "pop"):
+                try:
+                    if mistral_lock is not None:
+                        with mistral_lock:
+                            evicted = mistral_pool.pop(cache_key, None)
+                    else:
+                        evicted = mistral_pool.pop(cache_key, None)
+                except Exception:
+                    evicted = None
+            target_close = evicted if evicted is not None else client
+            close_fn = getattr(target_close, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass

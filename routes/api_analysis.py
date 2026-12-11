@@ -53,6 +53,8 @@ from route_helpers import (
     _parse_news_request,
     _parse_technical_lines_request,
     _submit_in_app_context,
+    apply_upstream_retry_after_header,
+    clamp_upstream_http_status,
     extract_api_key,
     extract_langsearch_api_key,
     extract_tavily_api_key,
@@ -237,6 +239,7 @@ class FetchJob(TypedDict, total=False):
     message: str
     fingerprint: str
     result_cache_keys: set[str]
+    history_persisted: bool
 
 
 def _fetch_job_elapsed_sec(job: FetchJob) -> float:
@@ -322,6 +325,9 @@ chat_result_cache: TTLCache[str, tuple[float, Any, BaseException | None]] = TTLC
 chat_result_fingerprints: TTLCache[str, str] = TTLCache(
     maxsize=256, ttl=CHAT_RESULT_CACHE_TTL
 )
+chat_result_persisted: TTLCache[str, bool] = TTLCache(
+    maxsize=256, ttl=CHAT_RESULT_CACHE_TTL
+)
 
 # C-2 (R3): Cap on concurrently streaming chat responses. Each SSE stream holds
 # a request thread and one of the three Mistral concurrency slots for its whole
@@ -329,6 +335,8 @@ chat_result_fingerprints: TTLCache[str, str] = TTLCache(
 # block the other AI endpoints (analyze/news/portfolio) via the shared Mistral
 # semaphore. Reaching the cap returns 503 like the executor queue-Full path.
 stream_chat_slots = threading.BoundedSemaphore(STREAM_CHAT_MAX_CONCURRENT)
+tech_lines_slots = threading.BoundedSemaphore(max(2, STREAM_CHAT_MAX_CONCURRENT))
+chart_image_slots = threading.BoundedSemaphore(max(2, STREAM_CHAT_MAX_CONCURRENT))
 
 api_analysis_bp = Blueprint("api_analysis", __name__)
 
@@ -467,6 +475,7 @@ def api_chat():
     result_holder: FetchJob | None = None
     already_fetching = False
     token_conflict = False
+    cached_history_persisted = False
     with chat_fetch_lock:
         cached = chat_result_cache.get(inflight_key)
         stored_fingerprint = chat_result_fingerprints.get(inflight_key)
@@ -479,6 +488,7 @@ def api_chat():
             # cached answer is not a valid idempotent result for this request.
             chat_result_cache.pop(inflight_key, None)
             chat_result_fingerprints.pop(inflight_key, None)
+            chat_result_persisted.pop(inflight_key, None)
             cached = None
         if (
             cached is not None
@@ -491,7 +501,10 @@ def api_chat():
             # _finish_stream's cached abort entry intact for SSE observers.
             chat_result_cache.pop(inflight_key, None)
             chat_result_fingerprints.pop(inflight_key, None)
+            chat_result_persisted.pop(inflight_key, None)
             cached = None
+        if cached is not None:
+            cached_history_persisted = bool(chat_result_persisted.get(inflight_key, False))
         if cached is None:
             existing_holder = chat_fetch_inflight.get(inflight_key)
             if _inflight_fingerprint_conflict(existing_holder, chat_fingerprint):
@@ -512,6 +525,7 @@ def api_chat():
                     "start_mono": time.monotonic(),
                     "message": "AIチャット処理を開始しました",
                     "fingerprint": chat_fingerprint,
+                    "history_persisted": False,
                 }
                 chat_fetch_inflight[inflight_key] = new_result_holder
                 result_holder = new_result_holder
@@ -531,27 +545,30 @@ def api_chat():
             return _chat_error_response(cached_err, g, operation_token)
         if cached_result is not None:
             ai_content = cached_result or _EMPTY_CHAT_REPLY
-            normalized_cached_result = _normalize_for_history(ai_content)
-            try:
-                with app_state.ai.chat_history_lock:
-                    app_state.ai.chat_history.append_message_if_not_duplicate(
-                        chat_key,
-                        {"role": "assistant", "content": normalized_cached_result},
-                        normalize=_normalize_for_history,
-                    )
-            except Exception as hist_exc:
-                current_app.logger.warning(
-                    "Failed to persist cached chat reply id=%s: %s",
-                    getattr(g, "request_id", "-"),
-                    hist_exc,
-                )
-            finally:
+            if not cached_history_persisted:
+                normalized_cached_result = _normalize_for_history(ai_content)
                 try:
-                    app_state.ai.chat_history.close()
-                except Exception as close_exc:
-                    current_app.logger.debug(
-                        "Failed to close chat_history on cache hit: %s", close_exc
+                    with app_state.ai.chat_history_lock:
+                        app_state.ai.chat_history.append_message_if_not_duplicate(
+                            chat_key,
+                            {"role": "assistant", "content": normalized_cached_result},
+                            normalize=_normalize_for_history,
+                        )
+                    with chat_fetch_lock:
+                        chat_result_persisted[inflight_key] = True
+                except Exception as hist_exc:
+                    current_app.logger.warning(
+                        "Failed to persist cached chat reply id=%s: %s",
+                        getattr(g, "request_id", "-"),
+                        hist_exc,
                     )
+                finally:
+                    try:
+                        app_state.ai.chat_history.close()
+                    except Exception as close_exc:
+                        current_app.logger.debug(
+                            "Failed to close chat_history on cache hit: %s", close_exc
+                        )
             return ok_response(
                 {
                     "reply": ai_content,
@@ -614,87 +631,87 @@ def api_chat():
     # it.  Treat setup as part of the same lifecycle as submission: release the
     # claim, fail waiters, roll back a partially appended user turn, close the
     # thread-local DB handle, then let the global error handler render the 500.
-    try:
-        with app_state.ai.chat_history_lock:
-            # symbol はユーザー入力。_safe_symbol の単一許可文字リスト（M-1）で無害化
-            # してからプロンプトのプレースホルダへ埋め込む。サニタイズは多層防御の一部で
-            # あり、可能なら「プロンプトへ埋め込まず構造化データとして渡す」方針を優先する。
-            safe_symbol = _safe_symbol(symbol)
-            init_history = [
-                {
-                    "role": "system",
-                    "content": "あなたは株式銘柄の専門家です。簡潔かつ投資家に有益な回答をしてください。",
-                },
-                {
-                    "role": "user",
-                    "content": f"[対象銘柄: {safe_symbol}] この銘柄について質問します。",
-                },
-                {
-                    "role": "assistant",
-                    "content": f"{safe_symbol}銘柄についてお答えします。",
-                },
-            ]
-            history = app_state.ai.chat_history.record_turn(
-                chat_key,
-                init_messages=init_history,
-                append=({"role": "user", "content": user_msg})
-                if not already_fetching
-                else None,
-                max_msgs=CHAT_HISTORY_MAX_MSGS,
-            )
+    messages_snapshot: list[dict[str, Any]] = []
+    if not already_fetching:
+        try:
+            with app_state.ai.chat_history_lock:
+                # symbol はユーザー入力。_safe_symbol の単一許可文字リスト（M-1）で無害化
+                # してからプロンプトのプレースホルダへ埋め込む。サニタイズは多層防御の一部で
+                # あり、可能なら「プロンプトへ埋め込まず構造化データとして渡す」方針を優先する。
+                safe_symbol = _safe_symbol(symbol)
+                init_history = [
+                    {
+                        "role": "system",
+                        "content": "あなたは株式銘柄の専門家です。簡潔かつ投資家に有益な回答をしてください。",
+                    },
+                    {
+                        "role": "user",
+                        "content": f"[対象銘柄: {safe_symbol}] この銘柄について質問します。",
+                    },
+                    {
+                        "role": "assistant",
+                        "content": f"{safe_symbol}銘柄についてお答えします。",
+                    },
+                ]
+                history = app_state.ai.chat_history.record_turn(
+                    chat_key,
+                    init_messages=init_history,
+                    append={"role": "user", "content": user_msg},
+                    max_msgs=CHAT_HISTORY_MAX_MSGS,
+                )
 
-            # B-3: keep the LLM request within a character budget so long
-            # conversations cannot blow the model context window or inflate cost.
-            messages_snapshot = _trim_history_to_budget(
-                list(history), CHAT_CONTEXT_MAX_CHARS
-            )
-    except Exception as setup_exc:
-        _abort_chat_setup(setup_exc)
-        raise
+                # B-3: keep the LLM request within a character budget so long
+                # conversations cannot blow the model context window or inflate cost.
+                messages_snapshot = _trim_history_to_budget(
+                    list(history), CHAT_CONTEXT_MAX_CHARS
+                )
+        except Exception as setup_exc:
+            _abort_chat_setup(setup_exc)
+            raise
 
-    # Append current stock data context to the user message for freshness.
-    # The context is wrapped in an XML block with a clear non-instruction
-    # header so the LLM does not interpret it as a directive (H-2 prompt
-    # injection defence). This is injected per-request and not persisted
-    # to history to avoid token bloat.
-    try:
-        fresh_info = get_stock_info_cached(symbol, cache_only=True) or {}
-        raw_price: Any = "N/A"
-        for price_key in (
-            "price",
-            "current_price",
-            "regularMarketPrice",
-            "currentPrice",
-            "regularMarketPreviousClose",
-            "previousClose",
-        ):
-            candidate_price = fresh_info.get(price_key)
-            if (
-                candidate_price is not None
-                and candidate_price != ""
-                and not isinstance(candidate_price, bool)
+        # Append current stock data context to the user message for freshness.
+        # The context is wrapped in an XML block with a clear non-instruction
+        # header so the LLM does not interpret it as a directive (H-2 prompt
+        # injection defence). This is injected per-request and not persisted
+        # to history to avoid token bloat.
+        try:
+            fresh_info = get_stock_info_cached(symbol, cache_only=True) or {}
+            raw_price: Any = "N/A"
+            for price_key in (
+                "price",
+                "current_price",
+                "regularMarketPrice",
+                "currentPrice",
+                "regularMarketPreviousClose",
+                "previousClose",
             ):
-                raw_price = candidate_price
-                break
-        safe_price = _safe_prompt_field(raw_price, max_len=30) or "N/A"
-        fresh_context = (
-            '\n<context type="market_data">'
-            f"[Current context: {safe_symbol} latest known price={safe_price}]"
-            "</context>"
-        )
-        if messages_snapshot and messages_snapshot[-1].get("role") == "user":
-            last_msg = dict(messages_snapshot[-1])
-            last_msg["content"] = str(last_msg.get("content", "")) + fresh_context
-            messages_snapshot[-1] = last_msg
-        else:
-            messages_snapshot.append({"role": "user", "content": fresh_context})
-    except (ValueError, TypeError, KeyError, RuntimeError):
-        pass  # Non-critical: proceed without fresh context
-    except Exception as setup_exc:
-        # The cache-only lookup is auxiliary, but an unexpected exception must
-        # not strand the inflight claim before the job is submitted.
-        _abort_chat_setup(setup_exc)
-        raise
+                candidate_price = fresh_info.get(price_key)
+                if (
+                    candidate_price is not None
+                    and candidate_price != ""
+                    and not isinstance(candidate_price, bool)
+                ):
+                    raw_price = candidate_price
+                    break
+            safe_price = _safe_prompt_field(raw_price, max_len=30) or "N/A"
+            fresh_context = (
+                '\n<context type="market_data">'
+                f"[Current context: {safe_symbol} latest known price={safe_price}]"
+                "</context>"
+            )
+            if messages_snapshot and messages_snapshot[-1].get("role") == "user":
+                last_msg = dict(messages_snapshot[-1])
+                last_msg["content"] = str(last_msg.get("content", "")) + fresh_context
+                messages_snapshot[-1] = last_msg
+            else:
+                messages_snapshot.append({"role": "user", "content": fresh_context})
+        except (ValueError, TypeError, KeyError, RuntimeError):
+            pass  # Non-critical: proceed without fresh context
+        except Exception as setup_exc:
+            # The cache-only lookup is auxiliary, but an unexpected exception must
+            # not strand the inflight claim before the job is submitted.
+            _abort_chat_setup(setup_exc)
+            raise
 
     # C-2: ストリーミング要求の場合は、executorへオフロードせずにこの
     # リクエストスレッドからSSEで段階的に配信する。同一トークンの重複
@@ -758,6 +775,7 @@ def api_chat():
                 chat_fetch_inflight.pop(inflight_key, None)
                 chat_result_cache.pop(inflight_key, None)
                 chat_result_fingerprints.pop(inflight_key, None)
+                chat_result_persisted.pop(inflight_key, None)
             if result_holder is not None:
                 result_holder["error"] = exc
                 result_holder["done"].set()
@@ -797,6 +815,7 @@ def api_chat():
                                 {"role": "assistant", "content": normalized_reply},
                                 normalize=_normalize_for_history,
                             )
+                        result_holder["history_persisted"] = True
                     except Exception as hist_exc:
                         current_app.logger.warning(
                             "Failed to persist async chat reply id=%s: %s",
@@ -834,6 +853,9 @@ def api_chat():
                         )
                         chat_result_fingerprints[inflight_key] = result_holder.get(
                             "fingerprint", ""
+                        )
+                        chat_result_persisted[inflight_key] = bool(
+                            result_holder.get("history_persisted", False)
                         )
                     result_holder["done"].set()
 
@@ -888,22 +910,26 @@ def api_chat():
         if not ai_content:
             ai_content = "(応答を生成できませんでした)"
 
-        # R12 fix: compare normalized content so structured (list) and
-        # string forms of the same response are recognized as duplicates.
-        normalized_ai = _normalize_for_history(ai_content)
-        try:
-            with app_state.ai.chat_history_lock:
-                app_state.ai.chat_history.append_message_if_not_duplicate(
-                    chat_key,
-                    {"role": "assistant", "content": normalized_ai},
-                    normalize=_normalize_for_history,
+        if not result_holder.get("history_persisted"):
+            # R12 fix: compare normalized content so structured (list) and
+            # string forms of the same response are recognized as duplicates.
+            normalized_ai = _normalize_for_history(ai_content)
+            try:
+                with app_state.ai.chat_history_lock:
+                    app_state.ai.chat_history.append_message_if_not_duplicate(
+                        chat_key,
+                        {"role": "assistant", "content": normalized_ai},
+                        normalize=_normalize_for_history,
+                    )
+                result_holder["history_persisted"] = True
+                with chat_fetch_lock:
+                    chat_result_persisted[inflight_key] = True
+            except Exception as hist_exc:
+                current_app.logger.warning(
+                    "Failed to persist completed chat reply id=%s: %s",
+                    getattr(g, "request_id", "-"),
+                    hist_exc,
                 )
-        except Exception as hist_exc:
-            current_app.logger.warning(
-                "Failed to persist completed chat reply id=%s: %s",
-                getattr(g, "request_id", "-"),
-                hist_exc,
-            )
 
         current_app.logger.info(
             "api_chat success id=%s content_len=%d",
@@ -1072,6 +1098,7 @@ def _stream_chat_response(
         success = completed and final_error is None
         final_result = final_text or None if success else None
 
+        persisted_history = False
         if success and final_result:
             # Successful streams alone are durable conversation turns. A
             # disconnect can occur after a delta, so partial output must never
@@ -1084,6 +1111,7 @@ def _stream_chat_response(
                         {"role": "assistant", "content": normalized},
                         normalize=_normalize_for_history,
                     )
+                persisted_history = True
             except Exception as hist_exc:
                 app_logger.warning("Failed to persist streamed chat history: %s", hist_exc)
         elif on_abort is not None:
@@ -1112,6 +1140,7 @@ def _stream_chat_response(
                 cached_final_result,
                 final_error,
             )
+            chat_result_persisted[inflight_key] = persisted_history
             if result_holder is not None:
                 chat_result_fingerprints[inflight_key] = result_holder.get(
                     "fingerprint", ""
@@ -1126,6 +1155,7 @@ def _stream_chat_response(
                 else (final_result or _EMPTY_CHAT_REPLY)
             )
             result_holder["error"] = final_error
+            result_holder["history_persisted"] = persisted_history
             result_holder["done"].set()
 
     def generate():
@@ -1797,22 +1827,20 @@ def _analyze_v2_result_error_response(
             else str(prov_err)
         )
         sc = prov_err.get("status_code", 502) if isinstance(prov_err, dict) else 502
-        try:
-            sc_int = int(sc)
-            if sc_int < 400 or sc_int > 599:
-                sc_int = 502
-        except Exception:
-            sc_int = 502
-        return error_response(
+        sc_int = clamp_upstream_http_status(sc)
+        details_out = {
+            "reason": sanitize_client_upstream_text(
+                err_msg, "AIサービスエラーが発生しました"
+            ),
+            **_safe_provider_error_details({"provider_error": prov_err}),
+        }
+        resp, status_out = error_response(
             ErrorCode.API_SERVICE_ERROR,
-            details={
-                "reason": sanitize_client_upstream_text(
-                    err_msg, "AIサービスエラーが発生しました"
-                ),
-                **_safe_provider_error_details({"provider_error": prov_err}),
-            },
+            details=details_out,
             status_code=sc_int,
         )
+        apply_upstream_retry_after_header(resp, status_out, details=details_out)
+        return resp, status_out
 
     holder_step = holder.get("step") if isinstance(holder, dict) else None
     if result_data.get("step") == "error" or holder_step == "error":
@@ -2391,23 +2419,27 @@ def _analyze_v2_error_response(job_err: BaseException, g) -> "tuple[Any, int]":
     err_msg = sanitize_upstream_log_message(job_err)
 
     if isinstance(job_err, ProviderAPIError):
+        status_out = clamp_upstream_http_status(job_err.status_code)
         current_app.logger.error(
             "Analyze-v2 provider API error id=%s status=%d: %s",
             req_id,
-            job_err.status_code,
+            status_out,
             err_msg,
         )
-        return error_response(
+        safe_details = _safe_provider_error_details(job_err.details)
+        resp, code_out = error_response(
             ErrorCode.API_SERVICE_ERROR,
             details={
                 "reason": sanitize_client_upstream_text(
                     job_err, "AIサービスエラーが発生しました"
                 ),
                 "error_type": err_type,
-                **_safe_provider_error_details(job_err.details),
+                **safe_details,
             },
-            status_code=job_err.status_code,
+            status_code=status_out,
         )
+        apply_upstream_retry_after_header(resp, code_out, details=safe_details, exc=job_err)
+        return resp, code_out
 
     if isinstance(job_err, (httpx.TimeoutException, requests.Timeout)):
         current_app.logger.error(
@@ -2557,23 +2589,35 @@ def api_ai_technical_lines():
     period = parsed_tl.period
     history_data = parsed_tl.history_data
 
-    if not history_data:
-        try:
-            stock = fetch_stock(symbol, None, market)
-            if isinstance(stock, dict):
-                history_data = stock.get("ohlc_data") or stock.get("chart_data") or []
-            else:
+    if not tech_lines_slots.acquire(blocking=False):
+        return error_response(
+            ErrorCode.TOO_MANY_REQUESTS,
+            details={"reason": "AIテクニカル線生成が混雑しています。しばらくしてから再試行してください。"},
+            status_code=503,
+        )
+    try:
+        if not history_data:
+            try:
+                stock = fetch_stock(symbol, None, market)
+                if isinstance(stock, dict):
+                    history_data = stock.get("ohlc_data") or stock.get("chart_data") or []
+                else:
+                    history_data = []
+            except Exception as exc:
+                current_app.logger.warning("Failed to fetch history for tech lines: %s", exc)
                 history_data = []
-        except Exception as exc:
-            current_app.logger.warning("Failed to fetch history for tech lines: %s", exc)
-            history_data = []
 
-    res = generate_ai_technical_lines(api_key, symbol, market, period, history_data)
+        res = generate_ai_technical_lines(api_key, symbol, market, period, history_data)
+    finally:
+        tech_lines_slots.release()
+
     if isinstance(res, dict) and "error" in res:
         # R3 (ROUTE-1): never expose the service/SDK internal error string to
         # the client. The detailed message is logged server-side; the client
         # receives a fixed message, matching the normalization used by
         # _chat_error_response / _analyze_v2_error_response / SSE stream.
+        # Note: tests/test_review_2026_11_28_unit5_routes.py pins 500
+        # INTERNAL_SERVER_ERROR here even when res["error"] carries a status_code.
         raw_error = res["error"]
         if isinstance(raw_error, dict):
             raw_error = raw_error.get("message", "") or ""
@@ -2644,13 +2688,22 @@ def api_analyze_chart_image():
     symbol = parsed_ci.symbol or ""
     custom_prompt = parsed_ci.prompt
 
-    res = analyze_chart_image_with_mistral(
-        api_key,
-        image_data,
-        symbol=symbol,
-        market=market,
-        custom_prompt=custom_prompt,
-    )
+    if not chart_image_slots.acquire(blocking=False):
+        return error_response(
+            ErrorCode.TOO_MANY_REQUESTS,
+            details={"reason": "画像分析が混雑しています。しばらくしてから再試行してください。"},
+            status_code=503,
+        )
+    try:
+        res = analyze_chart_image_with_mistral(
+            api_key,
+            image_data,
+            symbol=symbol,
+            market=market,
+            custom_prompt=custom_prompt,
+        )
+    finally:
+        chart_image_slots.release()
     if isinstance(res, dict) and "error" in res:
         raw_err = res["error"]
         err_code, http_status = _map_ai_dict_error_status(raw_err)
@@ -2662,10 +2715,16 @@ def api_analyze_chart_image():
             http_status,
             sanitize_upstream_log_message(err_msg),
         )
-        return error_response(
+        resp, status_out = error_response(
             err_code,
             details={"reason": "画像分析に失敗しました"},
             status_code=http_status,
         )
+        apply_upstream_retry_after_header(
+            resp,
+            status_out,
+            details=raw_err if isinstance(raw_err, dict) else None,
+        )
+        return resp, status_out
 
     return ok_response(res)

@@ -42,6 +42,7 @@ from constants import (
 from utils.http_utils import parse_retry_after
 
 logger = logging.getLogger("backend")
+_AUTH_RESET_LOCK = threading.Lock()
 
 # ---------------------------------------------------------------------------
 # User-Agent pool (expanded from 10 → 20 for longer rotation cycle)
@@ -242,65 +243,66 @@ def reset_yfinance_auth() -> None:
     """
     found = []
 
-    # 1) Null the crumb/cookie on the YfData singleton so a fresh getcrumb
-    #    fetch is forced before the next data request.
-    try:
-        import yfinance.data as yfd
+    with _AUTH_RESET_LOCK:
+        # 1) Null the crumb/cookie on the YfData singleton so a fresh getcrumb
+        #    fetch is forced before the next data request.
+        try:
+            import yfinance.data as yfd
 
-        inst = yfd.YfData()
-        if hasattr(inst, "_crumb"):
-            inst._crumb = None
-            found.append("YfData._crumb")
-        if hasattr(inst, "_cookie"):
-            inst._cookie = None
-            found.append("YfData._cookie")
-    except Exception as exc:
-        logger.debug("crumb reset (YfData) failed (non-fatal): %s", exc)
+            inst = yfd.YfData()
+            if hasattr(inst, "_crumb"):
+                inst._crumb = None
+                found.append("YfData._crumb")
+            if hasattr(inst, "_cookie"):
+                inst._cookie = None
+                found.append("YfData._cookie")
+        except Exception as exc:
+            logger.debug("crumb reset (YfData) failed (non-fatal): %s", exc)
 
-    # 2) Evict the persisted cookie cache (SQLite-backed) so the stale A3
-    #    cookie used by curl_cffi is dropped and re-fetched.
-    #    yfinance 1.x _CookieCache has no ``clear()`` method: its only
-    #    eviction path is ``store(strategy, None)``, which deletes that
-    #    strategy row. Probing ``getattr(cc, "clear", None)`` therefore
-    #    always misses on the real class (and its ``clear`` attribute is
-    #    typed ``None``), which pylint flags as a non-callable call. Drop
-    #    the dead probe and call the real eviction API directly.
-    try:
-        import yfinance.cache as yfc
+        # 2) Evict the persisted cookie cache (SQLite-backed) so the stale A3
+        #    cookie used by curl_cffi is dropped and re-fetched.
+        #    yfinance 1.x _CookieCache has no ``clear()`` method: its only
+        #    eviction path is ``store(strategy, None)``, which deletes that
+        #    strategy row. Probing ``getattr(cc, "clear", None)`` therefore
+        #    always misses on the real class (and its ``clear`` attribute is
+        #    typed ``None``), which pylint flags as a non-callable call. Drop
+        #    the dead probe and call the real eviction API directly.
+        try:
+            import yfinance.cache as yfc
 
-        if hasattr(yfc, "get_cookie_cache"):
-            cc = yfc.get_cookie_cache()
-            if isinstance(cc, _CookieCacheWithStore):
-                # In yfinance 1.5.1, storing None deletes the strategy row from the SQLite database
-                cc.store("curlCffi", None)
-                cc.store("basic", None)
-                cc.store("csrf", None)
-                found.append("cookie_cache.store(None)")
-            elif isinstance(cc, _CookieCacheWithInitialise):
-                # _CookieCache reinitialises its DB via initialise()
-                if hasattr(cc, "db") and cc.db is not None and hasattr(cc.db, "close"):
-                    try:
-                        cc.db.close()
-                    except Exception:
-                        pass
-                cc.initialise()
-                found.append("cookie_cache.initialise()")
-    except Exception as exc:
-        logger.debug("crumb reset (cookie cache) failed (non-fatal): %s", exc)
+            if hasattr(yfc, "get_cookie_cache"):
+                cc = yfc.get_cookie_cache()
+                if isinstance(cc, _CookieCacheWithStore):
+                    # In yfinance 1.5.1, storing None deletes the strategy row from the SQLite database
+                    cc.store("curlCffi", None)
+                    cc.store("basic", None)
+                    cc.store("csrf", None)
+                    found.append("cookie_cache.store(None)")
+                elif isinstance(cc, _CookieCacheWithInitialise):
+                    # _CookieCache reinitialises its DB via initialise()
+                    if hasattr(cc, "db") and cc.db is not None and hasattr(cc.db, "close"):
+                        try:
+                            cc.db.close()
+                        except Exception:
+                            pass
+                    cc.initialise()
+                    found.append("cookie_cache.initialise()")
+        except Exception as exc:
+            logger.debug("crumb reset (cookie cache) failed (non-fatal): %s", exc)
 
-    # 3) Notify registered observers (e.g. StockProvider to clear Ticker caches)
-    _notify_auth_reset_listeners()
+        # 3) Notify registered observers (e.g. StockProvider to clear Ticker caches)
+        _notify_auth_reset_listeners()
 
-    if not _CRUMB_RESET_DIAGNOSED["done"]:
-        _CRUMB_RESET_DIAGNOSED["done"] = True
-        _CRUMB_RESET_DIAGNOSED["path"] = ",".join(found) or "none"
-        logger.info(
-            "yfinance crumb/cookie reset path available on this version: %s",
-            _CRUMB_RESET_DIAGNOSED["path"],
-        )
-    elif found:
-        # occasional confirmation is harmless but keep logs quiet
-        pass
+        if not _CRUMB_RESET_DIAGNOSED["done"]:
+            _CRUMB_RESET_DIAGNOSED["done"] = True
+            _CRUMB_RESET_DIAGNOSED["path"] = ",".join(found) or "none"
+            logger.info(
+                "yfinance crumb/cookie reset path available on this version: %s",
+                _CRUMB_RESET_DIAGNOSED["path"],
+            )
+        elif found:
+            # occasional confirmation is harmless but keep logs quiet
+            pass
 
 
 class YFinanceSessionManager:
@@ -335,11 +337,13 @@ class YFinanceSessionManager:
             with self._lock:
                 if not hasattr(self, "_initialized"):
                     self._excluded_until: dict[str, float] = {}
+                    self._excluded_until_mono: dict[str, tuple[float, float]] = {}
                     # Each entry is a tuple (session, created_epoch, created_ts).
                     # Tracking created_epoch lets us sweep all sessions from a
                     # previous UA-rotation epoch (they carry the burnt crumb/
                     # cookie identity), and created_ts drives idle reclamation.
                     self._all_sessions: list[tuple[Any, int, float]] = []
+                    self._session_mono_ts: dict[int, tuple[float, float]] = {}
                     self._local = threading.local()
                     self._ua_index = 0
                     self._session_epoch = 0
@@ -353,6 +357,7 @@ class YFinanceSessionManager:
                     self._active_sessions: set[int] = set()
                     self._active_session_counts: dict[int, int] = {}
                     self._closing_sessions: set[int] = set()
+                    self._deferred_close_sessions: dict[int, Any] = {}
                     self._active_sessions_lock = threading.Lock()
                     # H-3: Removed separate _request_lock (threading.Lock) to avoid
                     # potential deadlock with _lock (RLock). All shared state is
@@ -503,7 +508,23 @@ class YFinanceSessionManager:
             try:
                 wait_time = self._compute_wait()
                 if wait_time > 0.0:
-                    time.sleep(wait_time)
+                    shutdown_ev = None
+                    try:
+                        from app_state import app_state as _app_state
+
+                        shutdown_ev = getattr(
+                            getattr(_app_state, "execution", None), "shutdown_event", None
+                        )
+                    except Exception:
+                        shutdown_ev = None
+                    if shutdown_ev is not None:
+                        shutdown_ev.wait(wait_time)
+                    else:
+                        time.sleep(wait_time)
+                    if self._is_shutting_down():
+                        raise RuntimeError(
+                            "Application is shutting down; session request aborted"
+                        )
 
                 # Enforce a hard timeout ceiling of 15.0s to prevent sockets from hanging indefinitely
                 def _cap_timeout_component(val: Any) -> float:
@@ -528,6 +549,9 @@ class YFinanceSessionManager:
                 else:
                     kwargs["timeout"] = _cap_timeout_component(requested_timeout)
 
+                retry_on_closed_session = False
+                close_immediately = False
+                resp: Any = None
                 # Thundering-herd guard: cap concurrent in-flight yfinance HTTP requests.
                 with self._acquire_concurrency():
                     try:
@@ -543,7 +567,16 @@ class YFinanceSessionManager:
                         is_closed_retry = bool(
                             getattr(self._local, "in_closed_session_retry", False)
                         )
-                        if "closed" in str(req_exc).lower() and not is_closed_retry:
+                        exc_name_low = type(req_exc).__name__.lower()
+                        exc_msg_low = str(req_exc).lower()
+                        is_local_closed = (
+                            "sessionclosed" in exc_name_low
+                            or "session closed" in exc_msg_low
+                            or "session is closed" in exc_msg_low
+                            or "session already closed" in exc_msg_low
+                            or "closed session" in exc_msg_low
+                        )
+                        if is_local_closed and not is_closed_retry:
                             logger.warning(
                                 "Detected request on closed session; refreshing session and retrying: %s",
                                 req_exc,
@@ -560,16 +593,15 @@ class YFinanceSessionManager:
                                 self._all_sessions = [
                                     entry for entry in self._all_sessions if entry[0] is not session
                                 ]
-                            try:
-                                session.close()
-                            except Exception:
-                                pass
-                            self._local.in_closed_session_retry = True
-                            try:
-                                fresh_sess = self.get_session()
-                                return fresh_sess.request(*args, **kwargs)
-                            finally:
-                                self._local.in_closed_session_retry = False
+                                self._session_mono_ts.pop(sid, None)
+                            with self._active_sessions_lock:
+                                if self._active_session_counts.get(sid, 0) <= 1:
+                                    self._closing_sessions.add(sid)
+                                    close_immediately = True
+                                else:
+                                    self._closing_sessions.add(sid)
+                                    self._deferred_close_sessions[sid] = session
+                            retry_on_closed_session = True
                         elif (
                             CURL_CFFI_AVAILABLE
                             and (
@@ -589,6 +621,19 @@ class YFinanceSessionManager:
                         else:
                             raise
 
+                if retry_on_closed_session:
+                    if close_immediately:
+                        try:
+                            session.close()
+                        except Exception:
+                            pass
+                    self._local.in_closed_session_retry = True
+                    try:
+                        fresh_sess = self.get_session()
+                        return fresh_sess.request(*args, **kwargs)
+                    finally:
+                        self._local.in_closed_session_retry = False
+
                 # Update the last-used timestamp so the idle reaper doesn't close it.
                 self._update_session_timestamp(session)
 
@@ -606,6 +651,7 @@ class YFinanceSessionManager:
                     logger.debug("Error in session wrapper: %s", e)
                 return resp
             finally:
+                deferred_close: Any = None
                 with self._active_sessions_lock:
                     remaining = self._active_session_counts.get(sid, 0) - 1
                     if remaining > 0:
@@ -613,10 +659,20 @@ class YFinanceSessionManager:
                     else:
                         self._active_session_counts.pop(sid, None)
                         self._active_sessions.discard(sid)
+                        if sid in self._closing_sessions:
+                            deferred_close = self._deferred_close_sessions.pop(sid, None)
+                if deferred_close is not None:
+                    try:
+                        deferred_close.close()
+                    except Exception:
+                        pass
 
         session.request = custom_request  # type: ignore[assignment]
+        wall_now = time.time()
+        mono_now = time.monotonic()
         with self._lock:
-            self._all_sessions.append((session, self._session_epoch, time.time()))
+            self._all_sessions.append((session, self._session_epoch, wall_now))
+            self._session_mono_ts[id(session)] = (wall_now, mono_now)
         if not getattr(self._local, "defer_pool_cap", False):
             self._enforce_pool_cap()
         return session
@@ -708,6 +764,7 @@ class YFinanceSessionManager:
                     sid = id(sess)
                     if epoch < new_epoch and sid not in active:
                         self._closing_sessions.add(sid)
+                        self._session_mono_ts.pop(sid, None)
                         to_close.append(entry)
                     else:
                         kept.append(entry)
@@ -720,7 +777,8 @@ class YFinanceSessionManager:
         Invoked periodically by the background reaper thread. Skips any session
         currently inside a request.
         """
-        now = time.time()
+        wall_now = time.time()
+        mono_now = time.monotonic()
         idle_ttl = YFINANCE_SESSION_IDLE_TTL_SEC
         to_close: list[tuple[Any, int, float]] = []
         with self._lock:
@@ -737,8 +795,14 @@ class YFinanceSessionManager:
                     if sid in active:
                         kept.append(entry)
                         continue
-                    if now - ts > idle_ttl:
+                    mono_rec = self._session_mono_ts.get(sid)
+                    if mono_rec is not None and mono_rec[0] == ts:
+                        is_idle = (mono_now - mono_rec[1]) > idle_ttl
+                    else:
+                        is_idle = (wall_now - ts) > idle_ttl
+                    if is_idle:
                         self._closing_sessions.add(sid)
+                        self._session_mono_ts.pop(sid, None)
                         to_close.append(entry)
                     else:
                         kept.append(entry)
@@ -925,10 +989,12 @@ class YFinanceSessionManager:
                         _is_closing = True
                     if _session_still_valid and not _is_closing:
                         # Update timestamp so idle reaper does not close it before request starts
-                        now = time.time()
+                        wall_now = time.time()
+                        mono_now = time.monotonic()
                         for i, entry in enumerate(self._all_sessions):
                             if entry[0] is sess:
-                                self._all_sessions[i] = (entry[0], entry[1], now)
+                                self._all_sessions[i] = (entry[0], entry[1], wall_now)
+                                self._session_mono_ts[id(sess)] = (wall_now, mono_now)
                                 break
                         sess_to_return = sess
                     else:
@@ -961,11 +1027,13 @@ class YFinanceSessionManager:
         This converts pool capacity enforcement from FIFO to LRU and keeps
         actively-used sessions from being closed by the idle reaper.
         """
+        wall_now = time.time()
+        mono_now = time.monotonic()
         with self._lock:
-            now = time.time()
             for i, entry in enumerate(self._all_sessions):
                 if entry[0] is session:
-                    self._all_sessions[i] = (entry[0], entry[1], now)
+                    self._all_sessions[i] = (entry[0], entry[1], wall_now)
+                    self._session_mono_ts[id(session)] = (wall_now, mono_now)
                     break
 
     def mark_rate_limited(self, key="default", duration=300):
@@ -981,12 +1049,14 @@ class YFinanceSessionManager:
         duration = min(max(1, duration), YFINANCE_BACKOFF_MAX)
         with self._lock:
             now = time.time()
+            mono_now = time.monotonic()
             existing = self._excluded_until.get(key, 0.0)
             new_until = now + duration
             if new_until <= existing:
                 # Already excluded for at least this long: nothing to do.
                 return
             self._excluded_until[key] = new_until
+            self._excluded_until_mono[key] = (new_until, mono_now + duration)
             self._ua_index = (self._ua_index + 1) % len(YFINANCE_USER_AGENTS)
             self._session_epoch += 1
             target_epoch = self._session_epoch
@@ -1036,7 +1106,11 @@ class YFinanceSessionManager:
         """Check if a service is currently rate-limited."""
         with self._lock:
             if key in self._excluded_until:
-                return time.time() < self._excluded_until[key]
+                wall_until = self._excluded_until[key]
+                mono_rec = self._excluded_until_mono.get(key)
+                if mono_rec is not None and mono_rec[0] == wall_until:
+                    return time.monotonic() < mono_rec[1]
+                return time.time() < wall_until
             return False
 
     def get_rate_limit_until(self, key="default") -> float:
@@ -1064,6 +1138,7 @@ class YFinanceSessionManager:
             if expected_until is not None and self._excluded_until[key] != expected_until:
                 return False
             self._excluded_until[key] = 0
+            self._excluded_until_mono.pop(key, None)
             return True
 
     def reset_consecutive_401_count(self):
@@ -1072,27 +1147,40 @@ class YFinanceSessionManager:
             self._consecutive_401_count = 0
 
     def close_all(self):
-        """Clean up all sessions."""
+        """Clean up all sessions without blocking under _lock or tearing down active handles."""
+        sessions_to_close: list[Any] = []
         with self._lock:
             self._closed = True
-            for entry in self._all_sessions:
-                try:
-                    entry[0].close()
-                except Exception as exc:
-                    logger.debug("Failed to close yfinance session: %s", exc)
+            entries = list(self._all_sessions)
             self._all_sessions.clear()
+            self._session_mono_ts.clear()
             if hasattr(self._local, "sessions"):
                 self._local.sessions.clear()
             self._excluded_until.clear()
+            self._excluded_until_mono.clear()
             with self._active_sessions_lock:
-                self._active_sessions.clear()
-                self._active_session_counts.clear()
+                active = set(self._active_sessions) | {
+                    sid for sid, cnt in self._active_session_counts.items() if cnt > 0
+                }
+                for entry in entries:
+                    sess = entry[0]
+                    sid = id(sess)
+                    if sid in active:
+                        self._closing_sessions.add(sid)
+                        self._deferred_close_sessions[sid] = sess
+                    else:
+                        sessions_to_close.append(sess)
             from utils.env_helpers import _is_testing
 
             is_testing = _is_testing()
             self._adaptive_interval_sec = 0.0 if is_testing else YFINANCE_REQ_MIN_INTERVAL_BASE
             self._last_block_ts = 0.0
             self._consecutive_401_count = 0
+        for sess in sessions_to_close:
+            try:
+                sess.close()
+            except Exception as exc:
+                logger.debug("Failed to close yfinance session: %s", exc)
             self._last_401_ts = 0.0
             self._session_epoch += 1
 

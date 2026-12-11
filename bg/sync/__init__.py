@@ -9,6 +9,7 @@ are resolved at call time through the facade so
 
 from __future__ import annotations
 
+import importlib
 import sys
 from typing import Any
 
@@ -19,7 +20,9 @@ def _shim() -> Any:
     A top-level `import bg.sync_worker` from a submodule would be circular
     (the facade imports the submodules), so the facade is resolved from
     `sys.modules` at call time. This keeps `patch("bg.sync_worker.X")`
-    working in tests. Submodules are only ever reached through the facade,
-    so no fallback is needed.
+    working in tests while safely importing if a submodule was imported first.
     """
-    return sys.modules["bg.sync_worker"]
+    mod = sys.modules.get("bg.sync_worker")
+    if mod is None:
+        mod = importlib.import_module("bg.sync_worker")
+    return mod

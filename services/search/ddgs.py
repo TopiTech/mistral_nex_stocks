@@ -1,10 +1,12 @@
 import logging
+import math
 import os
 import queue
 import random
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, wait
+from contextvars import ContextVar
 from typing import Any
 
 from ddgs import DDGS
@@ -35,6 +37,9 @@ from utils.normalization import normalize_search_limit
 from utils.threading import DaemonThreadPoolExecutor
 
 logger = logging.getLogger(__name__)
+_DDGS_EXEC_CONTROL: ContextVar[tuple[float, threading.Event] | None] = ContextVar(
+    "ddgs_exec_control", default=None
+)
 _DDGS_SEARCH_POOL_LOCK = threading.Lock()
 _DDGS_SEARCH_MAX_WORKERS = 3
 _DDGS_SEARCH_MAX_QUEUE_SIZE = 30
@@ -208,6 +213,9 @@ def ddgs_news_search(
     max_results=8,
     ddgs_session=None,
     backend=None,
+    *,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
 ):
     """DuckDuckGoでニュース検索を実行する。
 
@@ -225,6 +233,17 @@ def ddgs_news_search(
 
     selected_backend = backend or _get_ddgs_backends("news")
     short_query = " ".join(normalized_query.split()[:3]).strip()
+    ctx = _DDGS_EXEC_CONTROL.get()
+    eff_deadline = deadline if deadline is not None else (ctx[0] if ctx is not None else None)
+    eff_cancel = cancel_event if cancel_event is not None else (ctx[1] if ctx is not None else None)
+
+    def _aborted() -> bool:
+        if eff_cancel is not None and eff_cancel.is_set():
+            return True
+        return eff_deadline is not None and time.monotonic() >= eff_deadline
+
+    if _aborted():
+        return []
 
     def do_search(session, q, t, r, b):
         kwargs = {
@@ -264,6 +283,8 @@ def ddgs_news_search(
             active_plans.append(key)
 
         for idx, (q, t, b) in enumerate(active_plans):
+            if _aborted():
+                return []
             try:
                 results = do_search(session, q, t, region, b)
                 if results:
@@ -290,7 +311,15 @@ def ddgs_news_search(
                         type(exc).__name__,
                     )
                 if idx < len(active_plans) - 1:
-                    time.sleep(random.uniform(0.1, 0.25))
+                    delay = random.uniform(0.1, 0.25)
+                    if eff_deadline is not None:
+                        delay = min(delay, max(0.0, eff_deadline - time.monotonic()))
+                    if delay > 0:
+                        if eff_cancel is not None:
+                            if eff_cancel.wait(delay):
+                                return []
+                        else:
+                            time.sleep(delay)
 
         if last_exc:
             _availability_tracker.record_failure("news search", last_exc)
@@ -299,7 +328,13 @@ def ddgs_news_search(
     try:
         if ddgs_session is not None:
             return _execute_search(ddgs_session)
-        with DDGS(timeout=_get_ddgs_timeout()) as ddgs:
+        ddgs_timeout = float(_get_ddgs_timeout())
+        if eff_deadline is not None:
+            remaining = eff_deadline - time.monotonic()
+            if remaining <= 0:
+                return []
+            ddgs_timeout = max(0.5, min(ddgs_timeout, remaining))
+        with DDGS(timeout=max(1, math.ceil(ddgs_timeout))) as ddgs:
             return _execute_search(ddgs)
     except Exception as exc:
         _availability_tracker.record_failure("news session", exc)
@@ -313,6 +348,9 @@ def ddgs_text_search(
     max_results=8,
     ddgs_session=None,
     backend=None,
+    *,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
 ):
     """DuckDuckGoでテキスト検索を実行する。
 
@@ -347,6 +385,15 @@ def ddgs_text_search(
         return session.text(**kwargs) or []
 
     def _execute(session):
+        ctx = _DDGS_EXEC_CONTROL.get()
+        eff_deadline = deadline if deadline is not None else (ctx[0] if ctx is not None else None)
+        eff_cancel = cancel_event if cancel_event is not None else (ctx[1] if ctx is not None else None)
+
+        def _aborted() -> bool:
+            if eff_cancel is not None and eff_cancel.is_set():
+                return True
+            return eff_deadline is not None and time.monotonic() >= eff_deadline
+
         plans = [(normalized_query, timelimit, selected_backend)]
         if timelimit:
             plans.append((normalized_query, None, selected_backend))
@@ -366,6 +413,8 @@ def ddgs_text_search(
             active_plans.append(key)
 
         for idx, (q, t, b) in enumerate(active_plans):
+            if _aborted():
+                return []
             try:
                 results = do_search(session, q, t, b)
                 if results:
@@ -398,16 +447,38 @@ def ddgs_text_search(
                         type(exc).__name__,
                     )
                 if idx < len(active_plans) - 1:
-                    time.sleep(random.uniform(0.1, 0.25))
+                    delay = random.uniform(0.1, 0.25)
+                    if eff_deadline is not None:
+                        delay = min(delay, max(0.0, eff_deadline - time.monotonic()))
+                    if delay > 0:
+                        if eff_cancel is not None:
+                            if eff_cancel.wait(delay):
+                                return []
+                        else:
+                            time.sleep(delay)
 
         if last_exc:
             _availability_tracker.record_failure("text search", last_exc)
         return []
 
+    ctx_top = _DDGS_EXEC_CONTROL.get()
+    top_deadline = deadline if deadline is not None else (ctx_top[0] if ctx_top is not None else None)
+    top_cancel = cancel_event if cancel_event is not None else (ctx_top[1] if ctx_top is not None else None)
+    if (top_cancel is not None and top_cancel.is_set()) or (
+        top_deadline is not None and time.monotonic() >= top_deadline
+    ):
+        return []
+
     try:
-        if ddgs_session:
+        if ddgs_session is not None:
             return _execute(ddgs_session)
-        with DDGS(timeout=_get_ddgs_timeout()) as ddgs:
+        ddgs_timeout = float(_get_ddgs_timeout())
+        if top_deadline is not None:
+            remaining = top_deadline - time.monotonic()
+            if remaining <= 0:
+                return []
+            ddgs_timeout = max(0.5, min(ddgs_timeout, remaining))
+        with DDGS(timeout=max(1, math.ceil(ddgs_timeout))) as ddgs:
             return _execute(ddgs)
     except Exception as exc:
         _availability_tracker.record_failure("text session", exc)
@@ -479,35 +550,51 @@ def _collect_ddgs_items(queries, region, timelimit, news_n, text_n, limit=10, qu
         if not target_queries:
             return []
 
+        overall_timeout = max(2.0, float(_get_ddgs_timeout()) * 1.5 + 2.0)
+        deadline = time.monotonic() + overall_timeout
+        cancel_event = threading.Event()
+
         def _collect_one(idx: int, q: str) -> list[dict[str, Any]]:
+            if cancel_event.is_set() or time.monotonic() >= deadline:
+                return []
             if idx > 0:
-                time.sleep(idx * random.uniform(0.05, 0.15))
+                delay = min(idx * random.uniform(0.05, 0.15), max(0.0, deadline - time.monotonic()))
+                if delay > 0 and cancel_event.wait(delay):
+                    return []
+            if cancel_event.is_set() or time.monotonic() >= deadline:
+                return []
             out: list[dict[str, Any]] = []
-            if eff_news_n > 0:
-                out.extend(
-                    _format_ddgs_news_items(
-                        ddgs_news_search(
-                            q,
-                            region=region,
-                            timelimit=timelimit,
-                            max_results=eff_news_n,
-                            ddgs_session=None,
+            tok = _DDGS_EXEC_CONTROL.set((deadline, cancel_event))
+            try:
+                if eff_news_n > 0:
+                    out.extend(
+                        _format_ddgs_news_items(
+                            ddgs_news_search(
+                                q,
+                                region=region,
+                                timelimit=timelimit,
+                                max_results=eff_news_n,
+                                ddgs_session=None,
+                            )
                         )
                     )
-                )
-            if eff_text_n > 0:
-                out.extend(
-                    _format_ddgs_text_items(
-                        ddgs_text_search(
-                            q,
-                            region=region,
-                            timelimit=timelimit,
-                            max_results=eff_text_n,
-                            ddgs_session=None,
+                if cancel_event.is_set() or time.monotonic() >= deadline:
+                    return out
+                if eff_text_n > 0:
+                    out.extend(
+                        _format_ddgs_text_items(
+                            ddgs_text_search(
+                                q,
+                                region=region,
+                                timelimit=timelimit,
+                                max_results=eff_text_n,
+                                ddgs_session=None,
+                            )
                         )
                     )
-                )
-            return out
+                return out
+            finally:
+                _DDGS_EXEC_CONTROL.reset(tok)
 
         pool = _get_ddgs_search_pool()
         futures: list[tuple[int, Future[list[dict[str, Any]]]]] = []
@@ -529,8 +616,6 @@ def _collect_ddgs_items(queries, region, timelimit, news_n, text_n, limit=10, qu
         results_by_index: dict[int, list[dict[str, Any]]] = {}
         early_exit = False
         pending_futs: set[Any] = set(future_to_idx)
-        overall_timeout = max(2.0, float(_get_ddgs_timeout()) * 1.5 + 2.0)
-        deadline = time.monotonic() + overall_timeout
 
         if pending_futs and all(isinstance(fut, Future) for fut in pending_futs):
             while pending_futs:
@@ -584,6 +669,7 @@ def _collect_ddgs_items(queries, region, timelimit, news_n, text_n, limit=10, qu
                     break
 
         if early_exit or pending_futs:
+            cancel_event.set()
             for _, pending in futures:
                 pending.cancel()
         for idx in range(len(target_queries)):

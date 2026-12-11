@@ -269,24 +269,24 @@ async function moveStock(market, symbol, direction) {
       `${symbol} を${direction < 0 ? "上" : "下"}に移動しました`,
       false,
     );
+  } catch (err) {
+    logger.error("Move stock failed:", err);
+    showSettingsMessage(
+      err?.message || "銘柄の並び替えに必要なデータの取得に失敗しました",
+      true,
+    );
   } finally {
     stocksMoveInFlight.delete(moveKey);
   }
 }
 
 async function fetchStocksForMarket(market) {
-  try {
-    const { data } = await apiFetch(
-      "/api/stocks",
-      {},
-      { showToast: false },
-    ).catch(() => ({ data: {} }));
-    const stocksObj = data.stocks || data;
-    return stocksObj[market] || [];
-  } catch (e) {
-    logger.error("Failed to load stocks:", e);
-    return [];
+  const { data } = await apiFetch("/api/stocks", {}, { showToast: false });
+  if (data?.fetching === true) {
+    throw new Error("銘柄データを同期中です。完了後に再試行してください");
   }
+  const stocksObj = data?.stocks || data || {};
+  return stocksObj[market] || [];
 }
 
 function addDragEvents(container, item, market) {
@@ -934,6 +934,7 @@ document.addEventListener("DOMContentLoaded", () => {
           modelStatus.textContent = "✓ モデル設定を保存しました";
           _scheduleStatusClear(modelStatus);
         }
+        _currentCredentialsData = data;
         const headerBadge = document.querySelector(".model-badge");
         if (headerBadge && data.model_badge) {
           headerBadge.textContent = data.model_badge;
@@ -1595,6 +1596,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
         _currentCredentialsData = data;
         updateConnectionModeDisplay(data);
+        const headerBadge = document.querySelector(".model-badge");
+        if (headerBadge && data.model_badge) {
+          headerBadge.textContent = data.model_badge;
+        }
         if (modelGrid) {
           renderModelOptions(
             modelGrid,

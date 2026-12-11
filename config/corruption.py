@@ -21,20 +21,25 @@ logger = logging.getLogger("config_store")
 
 def is_config_corrupted() -> bool:
     """Return True if the configuration file was found to be corrupted."""
-    if config_store._CONFIG_CORRUPTED:
-        if not config_store.CONFIG_FILE.exists():
-            config_store._CONFIG_CORRUPTED = False
-            return False
-        try:
-            with open(config_store.CONFIG_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
+    with config_store._CONFIG_LOCK:
+        if config_store._CONFIG_CORRUPTED:
+            if not config_store.CONFIG_FILE.exists():
                 config_store._CONFIG_CORRUPTED = False
+                config_store._CONFIG_CACHE["data"] = None
+                config_store._CONFIG_CACHE["key"] = None
                 return False
-            return True
-        except Exception:
-            return True
-    return False
+            try:
+                with open(config_store.CONFIG_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    config_store._CONFIG_CORRUPTED = False
+                    config_store._CONFIG_CACHE["data"] = None
+                    config_store._CONFIG_CACHE["key"] = None
+                    return False
+                return True
+            except Exception:
+                return True
+        return False
 
 
 def clear_config_corruption_flag() -> None:
@@ -157,11 +162,11 @@ def _sanitize_and_backup_corrupt_config(source: Path, dest: Path) -> None:
             with restrictive_umask_lock():
                 old_umask = os.umask(0o077)
                 try:
-                    fd = os.open(str(tmp_dest), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                    with safe_fdopen(fd, "w", encoding="utf-8") as f:
-                        json.dump(sanitized, f, ensure_ascii=False, indent=2)
+                    fd = os.open(str(tmp_dest), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 finally:
                     os.umask(old_umask)
+            with safe_fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(sanitized, f, ensure_ascii=False, indent=2)
         os.replace(tmp_dest, dest)
         if not config_store._is_windows() and dest.exists():
             try:

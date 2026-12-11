@@ -170,10 +170,16 @@ button {
   box-shadow: 0 4px 16px rgba(59, 130, 246, 0.3);
   transition: all 0.2s ease;
 }
-button:hover {
+button:hover:not(:disabled) {
   transform: translateY(-2px);
   box-shadow: 0 6px 20px rgba(59, 130, 246, 0.45);
   filter: brightness(1.08);
+}
+button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
 }
 .help-text {
   margin-top: 20px;

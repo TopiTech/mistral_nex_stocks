@@ -511,6 +511,14 @@
   }
 
   function renderTableRows(stocks, requestGeneration) {
+    const parseRangeFallback = (val) => {
+      if (val == null || typeof val === "boolean" || Array.isArray(val))
+        return null;
+      const raw = typeof val === "string" ? val.trim() : val;
+      if (raw === "") return null;
+      const num = Number(raw);
+      return Number.isFinite(num) ? num : null;
+    };
     const tbody = document.getElementById("screenerTableBody");
     if (!tbody || requestGeneration !== screenerRequestGeneration) return;
 
@@ -639,7 +647,7 @@
       // Price Cell
       const priceTd = document.createElement("td");
       priceTd.className = "text-right price-cell";
-      priceTd.textContent = formatCurrency(stock.price, stock.market);
+      priceTd.textContent = formatCurrency(stock.price, normalizedMarket);
       tr.appendChild(priceTd);
 
       // Change Cell
@@ -651,17 +659,23 @@
       // High / Low Range Cell
       const rangeTd = document.createElement("td");
       rangeTd.className = "text-right range-cell";
-      const isJp = stock.market === "jp";
-      const highNum = Number(stock.high);
-      const lowNum = Number(stock.low);
+      const isJp = normalizedMarket === "jp";
+      const highNum =
+        typeof parseFiniteScreenerNumber === "function"
+          ? parseFiniteScreenerNumber(stock.high)
+          : parseRangeFallback(stock.high);
+      const lowNum =
+        typeof parseFiniteScreenerNumber === "function"
+          ? parseFiniteScreenerNumber(stock.low)
+          : parseRangeFallback(stock.low);
       const highStr =
-        Number.isFinite(highNum) && highNum > 0
+        highNum !== null && highNum > 0
           ? isJp
             ? Math.round(highNum).toLocaleString()
             : highNum.toFixed(2)
           : "--";
       const lowStr =
-        Number.isFinite(lowNum) && lowNum > 0
+        lowNum !== null && lowNum > 0
           ? isJp
             ? Math.round(lowNum).toLocaleString()
             : lowNum.toFixed(2)
@@ -672,7 +686,7 @@
       // Market Cap Cell
       const capTd = document.createElement("td");
       capTd.className = "text-right cap-cell";
-      capTd.textContent = formatMarketCap(stock.market_cap, stock.market);
+      capTd.textContent = formatMarketCap(stock.market_cap, normalizedMarket);
       tr.appendChild(capTd);
 
       // Action Cell
@@ -722,7 +736,7 @@
             },
             body: JSON.stringify({
               symbol: stock.symbol,
-              market: stock.market,
+              market: normalizedMarket,
               name: stock.name || stock.symbol,
             }),
           });

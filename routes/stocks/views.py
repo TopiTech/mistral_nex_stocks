@@ -444,12 +444,19 @@ def api_delete_stock() -> Any:
                 details={"reason": "銘柄設定の保存に失敗しました。再試行してください。"},
                 status_code=503,
             )
+        defaults = _common._default_stock_names(market)
+        default_aliases = {
+            normalize_symbol_for_market(sym, market) for sym in defaults
+        } | set(defaults)
+        is_default_symbol = any(alias in default_aliases for alias in storage_aliases)
         for stored_symbol in storage_aliases:
             invalidate_stock_caches(stored_symbol)
-            remove_stock_from_caches(stored_symbol, market)
+            if not is_default_symbol:
+                remove_stock_from_caches(stored_symbol, market)
 
-        for stored_symbol in storage_aliases:
-            _common._sync_realtime_symbol(stored_symbol, market, register=False)
+        if not is_default_symbol:
+            for stored_symbol in storage_aliases:
+                _common._sync_realtime_symbol(stored_symbol, market, register=False)
 
         _common._announce_watchlist_state()
     schedule_sync_all_stocks_now()

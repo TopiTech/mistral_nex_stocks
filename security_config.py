@@ -61,20 +61,24 @@ def init_security(app: Flask) -> CSRFProtect:
     _is_prod_env = _is_production_env()
     _cookie_secure = _is_prod_env or _security_env_bool("MNS_COOKIE_SECURE")
 
-    app.config.update(
-        SESSION_COOKIE_HTTPONLY=True,  # JavaScriptからアクセス不可
-        SESSION_COOKIE_SAMESITE="Strict",  # CSRF対策（同一オリジン運用のためStrictで問題なし）
-        SESSION_COOKIE_SECURE=_cookie_secure,  # MNS_COOKIE_SECURE=1 or MNS_PROD=1 で有効化
-        SESSION_COOKIE_PARTITIONED=_cookie_secure,  # Flask 3.1+: Partitioned cookies (CHIPS) 対応
-        PERMANENT_SESSION_LIFETIME=timedelta(seconds=3600),  # 1時間で期限切れ
-        WTF_CSRF_TIME_LIMIT=1800,  # CSRFトークンの有効期限（30分）
-        MAX_CONTENT_LENGTH=2 * 1024 * 1024,  # 2MB: DoS対策のコンテンツ長制限
-        # (個人利用のみで、最大ボディはカスタムプロンプト5000文字/
-        # チャット2000文字程度のため余裕を持たせつつ抑制)
-        # Flask 3.1+ security defaults for form parsing
-        MAX_FORM_MEMORY_SIZE=512 * 1024,  # 512KB: フォームデータのメモリ制限
-        MAX_FORM_PARTS=1000,  # 最大フォームパーツ数制限
-    )
+    app.config["SESSION_COOKIE_HTTPONLY"] = True
+    app.config["SESSION_COOKIE_SAMESITE"] = "Strict"
+    app.config["SESSION_COOKIE_SECURE"] = _cookie_secure
+    app.config["SESSION_COOKIE_PARTITIONED"] = _cookie_secure
+    app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(seconds=3600)
+    app.config["WTF_CSRF_TIME_LIMIT"] = 1800
+    app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
+    app.config["MAX_FORM_MEMORY_SIZE"] = 512 * 1024
+    app.config["MAX_FORM_PARTS"] = 1000
+
+    extensions = getattr(app, "extensions", None)
+    override_map = extensions.pop("_mns_config_override", None) if isinstance(extensions, dict) else None
+    if isinstance(override_map, dict) and override_map:
+        app.config.update(override_map)
+
+    _effective_cookie_secure = bool(app.config.get("SESSION_COOKIE_SECURE", _cookie_secure))
+    _effective_cookie_httponly = bool(app.config.get("SESSION_COOKIE_HTTPONLY", True))
+    _effective_cookie_samesite = app.config.get("SESSION_COOKIE_SAMESITE", "Strict")
 
     # This must precede CSRFProtect's own before-request hook.  All other
     # routes retain the application-wide 2 MiB DoS guard above.
@@ -140,9 +144,9 @@ def init_security(app: Flask) -> CSRFProtect:
         force_https=_is_prod_env,  # 本番環境ではHTTPSを強制
         frame_options="DENY",
         strict_transport_security=_is_prod_env,
-        session_cookie_secure=_cookie_secure,  # MNS_COOKIE_SECURE=1 or MNS_PROD=1 で有効化
-        session_cookie_http_only=True,
-        session_cookie_samesite="Strict",
+        session_cookie_secure=_effective_cookie_secure,  # MNS_COOKIE_SECURE=1 or MNS_PROD=1 で有効化
+        session_cookie_http_only=_effective_cookie_httponly,
+        session_cookie_samesite=_effective_cookie_samesite,
         referrer_policy="strict-origin-when-cross-origin",
         # M-7: Permissions-Policy ? 本アプリが使用しないブラウザ機能を明示的に無効化
         # ファイルアップロード/カメラ/マイク等は不要。クリップボード読取りは

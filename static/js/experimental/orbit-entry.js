@@ -403,12 +403,29 @@ document.addEventListener("DOMContentLoaded", () => {
       })
       .slice(0, 15);
 
+    const emptyNotice =
+      elements.searchEmpty ||
+      (typeof document !== "undefined"
+        ? document.getElementById("orbit-search-empty")
+        : null);
     if (!matched.length) {
-      const empty = document.createElement("div");
-      empty.className = "constellation-hint";
-      empty.textContent = "一致する銘柄が見つかりませんでした";
-      container.appendChild(empty);
+      container.classList.add("hidden");
+      if (elements.searchInput) {
+        elements.searchInput.setAttribute("aria-expanded", "false");
+      }
+      if (emptyNotice) {
+        emptyNotice.textContent = "一致する銘柄が見つかりませんでした";
+        emptyNotice.classList.remove("hidden");
+      }
       return;
+    }
+    container.classList.remove("hidden");
+    if (emptyNotice) {
+      emptyNotice.textContent = "";
+      emptyNotice.classList.add("hidden");
+    }
+    if (elements.searchInput) {
+      elements.searchInput.setAttribute("aria-expanded", "true");
     }
 
     let optionSeq = 0;
@@ -867,6 +884,10 @@ document.addEventListener("DOMContentLoaded", () => {
   window.addEventListener("pagehide", (event) => {
     if (event?.persisted) {
       cleanupObservatoryResources();
+      gestureController.suspend?.();
+      temporalController.suspend?.();
+      constellationController.suspend?.();
+      aiDiveController.suspend?.();
       return;
     }
     if (observatoryRefreshTimer !== null) {

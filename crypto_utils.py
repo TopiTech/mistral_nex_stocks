@@ -423,16 +423,16 @@ def _decode_secret(entry, key_name: str = "default") -> str:
     if scheme == "ephemeral":
         with _EPHEMERAL_LOCK:
             encrypted_value = _EPHEMERAL_CREDENTIALS.get(key_name, "")
+            ephemeral_key = _EPHEMERAL_KEY
         if not encrypted_value:
             logger.warning(
                 "Ephemeral credential '%s' missing after restart (in-memory only, restart lost it). Re-enter the credential.",
                 key_name,
             )
             return ""
-        if Fernet is None:
+        if not ephemeral_key or Fernet is None:
             return ""
         try:
-            ephemeral_key = _get_ephemeral_key()
             f = Fernet(ephemeral_key.encode("ascii"))
             ephemeral_decrypted = f.decrypt(encrypted_value.encode("ascii"))
             return ephemeral_decrypted.decode("utf-8").strip()
@@ -562,11 +562,14 @@ def enforce_secure_permissions(file_path):
     from pathlib import Path
 
     p = Path(file_path)
-    if p.exists():
-        try:
+    try:
+        if p.is_symlink():
+            logger.warning("Refusing to chmod symlink %s", file_path)
+            return
+        if p.exists():
             p.chmod(0o600)
-        except Exception as exc:
-            logger.warning("Failed to enforce 0o600 on %s: %s", file_path, exc)
+    except Exception as exc:
+        logger.warning("Failed to enforce 0o600 on %s: %s", file_path, exc)
 
 
 def _resolve_implicit_master_key(caller_name: str) -> str:
@@ -607,6 +610,9 @@ def protect_data(text: str, key_name: str = "general_data", master_key: str | No
         # and require the caller to resolve the key outside the lock.
         master_key = _resolve_implicit_master_key("protect_data")
 
+    if not isinstance(master_key, str) or not master_key:
+        raise RuntimeError(f"Failed to protect data for {key_name}: invalid master_key")
+
     if Fernet is None:
         raise RuntimeError("Cryptography is not available")
 
@@ -615,6 +621,15 @@ def protect_data(text: str, key_name: str = "general_data", master_key: str | No
         encrypted = f.encrypt(val.encode("utf-8"))
         return {"scheme": "fernet", "value": encrypted.decode("ascii")}
     except (InvalidToken, ValueError, TypeError) as exc:
+        from utils.env_helpers import _is_production_env
+
+        # Fail closed for bulk/shared stores, oversized payloads (Windows keyring
+        # 2,560-byte cap), or production mode; only allow legacy _encode_secret
+        # fallback for small, specifically named dev secrets.
+        is_bulk_or_shared = key_name in ("user_stocks", "ai_portfolios", "general_data")
+        if is_bulk_or_shared or len(val.encode("utf-8")) > 1024 or _is_production_env():
+            logger.error("Failed to protect data using Fernet for %s: %s", key_name, exc)
+            raise RuntimeError(f"Failed to protect data for {key_name}: {exc}") from exc
         logger.error(
             "Failed to protect data using Fernet for %s: %s. Falling back to platform crypto.",
             key_name,
@@ -662,6 +677,8 @@ def unprotect_data(
             return ""
         if master_key is None:
             master_key = _resolve_implicit_master_key("unprotect_data")
+        if not isinstance(master_key, str) or not master_key:
+            return ""
         if Fernet is None:
             return ""
 
@@ -688,6 +705,8 @@ def clear_ephemeral_credentials(exclude: set[str] | None = None) -> None:
             for k in list(_EPHEMERAL_CREDENTIALS.keys()):
                 if k not in exclude:
                     _EPHEMERAL_CREDENTIALS.pop(k, None)
+            if not _EPHEMERAL_CREDENTIALS:
+                _EPHEMERAL_KEY = None
         else:
             _EPHEMERAL_CREDENTIALS.clear()
             _EPHEMERAL_KEY = None

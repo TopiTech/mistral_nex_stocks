@@ -145,7 +145,7 @@ def api_update_portfolio() -> Any:
                     )
 
             if market == "jp":
-                is_jp_like = symbol.endswith(".T")
+                is_jp_like = symbol.upper().endswith(".T")
                 if not is_jp_like:
                     existing_fx = None
                     if isinstance(previous_value, dict):
@@ -178,7 +178,7 @@ def api_update_portfolio() -> Any:
                     warnings.append("日本株ポートフォリオでは為替レート(avg_fx_rate)は無視されます")
                 val.pop("avg_fx_rate", None)
             elif market == "us":
-                if symbol.endswith(".T"):
+                if symbol.upper().endswith(".T"):
                     if matching_symbol is not None and previous_value is not None:
                         container[matching_symbol] = previous_value
                     return error_response(

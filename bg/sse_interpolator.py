@@ -216,26 +216,34 @@ def _fluctuate_indices(
             or (key in ("USDJPY", "EURJPY") and (us_open or jp_open))
         )
 
+        is_fx = key in ("USDJPY", "EURJPY")
+        diff_step = (target_price - price) * 0.25
         if should_fluctuate and _get_simulate_fluctuation() and random.random() < 0.3:  # nosec B311
             vol = 0.0001
             change_factor = 1.0 + random.uniform(-vol, vol)  # nosec B311
-            diff_step = (target_price - price) * 0.25
             new_price = price * change_factor + diff_step
             new_price = max(target_price * 0.99, min(target_price * 1.01, new_price))
+        elif abs(target_price - price) > (0.0005 if is_fx else 0.005):
+            new_price = (
+                target_price
+                if abs(target_price - price) <= (0.002 if is_fx else 0.02)
+                else price + diff_step
+            )
+        else:
+            continue
 
-            is_fx = key in ("USDJPY", "EURJPY")
-            published_price = round(new_price, 3 if is_fx else 2)
-            if prev_close > 0 and math.isfinite(prev_close):
-                # Change must be consistent with the rounded price that is
-                # actually published (same rule as the stock interpolator).
-                new_change = published_price - prev_close
-                new_percent = (new_change / prev_close) * 100
+        published_price = round(new_price, 3 if is_fx else 2)
+        if prev_close > 0 and math.isfinite(prev_close):
+            # Change must be consistent with the rounded price that is
+            # actually published (same rule as the stock interpolator).
+            new_change = published_price - prev_close
+            new_percent = (new_change / prev_close) * 100
 
-                info["price"] = published_price
-                info["change"] = round(new_change, 3 if is_fx else 2)
-                info["percent"] = round(new_percent, 2)
-            else:
-                info["price"] = published_price
+            info["price"] = published_price
+            info["change"] = round(new_change, 3 if is_fx else 2)
+            info["percent"] = round(new_percent, 2)
+        else:
+            info["price"] = published_price
 
 
 def bg_interpolate_loop() -> None:
@@ -299,20 +307,20 @@ def bg_interpolate_loop() -> None:
                     ),
                 }
 
-                fluctuated_indices = indices_copy
-                if any_open:
-                    # Fluctuate a private copy so indices_copy stays a pristine
-                    # snapshot of what was read — the write-back compares it
-                    # against the live cache to detect concurrent in-place
-                    # publishers (_update_indices_data) as well as whole-dict
-                    # replacements (sync publish / reset).
-                    fluctuated_indices = copy.deepcopy(indices_copy)
-                    _fluctuate_indices(
-                        fluctuated_indices,
-                        us_open,
-                        jp_open,
-                        target_indices=target_indices_snapshot,
-                    )
+                # Fluctuate a private copy so indices_copy stays a pristine
+                # snapshot of what was read — the write-back compares it
+                # against the live cache to detect concurrent in-place
+                # publishers (_update_indices_data) as well as whole-dict
+                # replacements (sync publish / reset). Even when all markets are
+                # closed, _fluctuate_indices runs deterministic convergence so
+                # previously drifted prices converge cleanly back to target_price.
+                fluctuated_indices = copy.deepcopy(indices_copy)
+                _fluctuate_indices(
+                    fluctuated_indices,
+                    us_open,
+                    jp_open,
+                    target_indices=target_indices_snapshot,
+                )
 
                 with app_state.cache.sse_data_lock:
                     still_ours = (

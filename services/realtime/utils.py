@@ -157,6 +157,8 @@ def is_pts_session(now: datetime | None = None) -> bool:
 
     if now is None:
         now = datetime.now(JST)
+    elif now.tzinfo is not None:
+        now = now.astimezone(JST)
     if now.weekday() >= 5:  # Saturday or Sunday
         return False
     try:
@@ -167,20 +169,35 @@ def is_pts_session(now: datetime | None = None) -> bool:
     except Exception:  # nosec B110
         pass
     t = now.time()
+    night_end = (
+        dt_time(23, 59, 59, 999999)
+        if PTS_SESSION_END_NIGHT == dt_time(23, 59)
+        else PTS_SESSION_END_NIGHT
+    )
     return (PTS_SESSION_START_DAY <= t <= PTS_SESSION_END_DAY) or (
-        PTS_SESSION_START_NIGHT <= t <= PTS_SESSION_END_NIGHT
+        PTS_SESSION_START_NIGHT <= t <= night_end
     )
 
 
 def _parse_quote_number(value: Any, default: float = 0.0) -> float:
     """Parse a scraped number string (may contain commas, +, %, quotes)."""
-    if value is None:
+    if value is None or isinstance(value, bool):
         return default
     try:
-        cleaned = str(value).replace(",", "").replace("+", "").replace("%", "").strip()
+        cleaned = (
+            str(value)
+            .replace("\u2212", "-")
+            .replace("\uff0d", "-")
+            .replace(",", "")
+            .replace("+", "")
+            .replace("%", "")
+            .replace('"', "")
+            .replace("'", "")
+            .strip()
+        )
         num = float(cleaned)
         return num if math.isfinite(num) else default
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return default
 
 
@@ -673,6 +690,8 @@ def is_jp_market_open(now: datetime | None = None) -> bool:
     """Check if Tokyo Stock Exchange (TSE) is open (weekday + session hours)."""
     if now is None:
         now = datetime.now(JST)
+    elif now.tzinfo is not None:
+        now = now.astimezone(JST)
     if now.weekday() >= 5:
         return False
     try:

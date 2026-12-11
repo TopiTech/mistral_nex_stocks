@@ -6,6 +6,7 @@ These are extracted from app.py to break the circular import.
 import hashlib
 import ipaddress
 import logging
+import math
 import os
 import re
 import secrets
@@ -17,6 +18,7 @@ from typing import Any, Literal, cast, overload
 
 from flask import Flask, Response, current_app, g, has_app_context, request, session
 from pydantic import ValidationError
+from werkzeug.exceptions import RequestEntityTooLarge
 
 from app_state import app_state
 from constants import (
@@ -224,7 +226,7 @@ def _cleanup_rate_limit_store() -> None:
     if len(_rate_limit_store) > _RATE_LIMIT_MAX_ENTRIES:
         sorted_keys = sorted(
             _rate_limit_store.keys(),
-            key=lambda k: _rate_limit_store[k][0] if _rate_limit_store[k] else 0,
+            key=lambda k: _rate_limit_store[k][-1] if _rate_limit_store[k] else 0,
         )
         excess = len(_rate_limit_store) - _RATE_LIMIT_MAX_ENTRIES
         for old_key in sorted_keys[:excess]:
@@ -516,6 +518,8 @@ def rate_limit(
                     # decoded under Flask's broader application-wide limit
                     # merely to inspect its polling token.
                     raw_token = (_parse_json_request() or {}).get("request_token")
+                except RequestEntityTooLarge:
+                    raise
                 except Exception:
                     raw_token = None
                 if isinstance(raw_token, str) and raw_token:
@@ -609,7 +613,7 @@ def rate_limit(
                             sorted_keys = sorted(
                                 _rate_limit_store.keys(),
                                 key=lambda k: (
-                                    _rate_limit_store[k][0] if _rate_limit_store[k] else 0.0
+                                    _rate_limit_store[k][-1] if _rate_limit_store[k] else 0.0
                                 ),
                             )
                             excess = len(_rate_limit_store) - _RATE_LIMIT_MAX_ENTRIES + 1
@@ -2579,3 +2583,49 @@ def _submit_in_app_context(executor, job_fn, app=None):
                     logger.warning("Failed to close chat DB in background thread: %s", close_exc)
 
     executor.submit(_runner)
+
+
+def clamp_upstream_http_status(raw_status: Any, *, default: int = 502) -> int:
+    """Return an HTTP 4xx/5xx status code or *default* when out of bounds."""
+    if isinstance(raw_status, bool):
+        return default
+    try:
+        status_int = int(raw_status)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if 400 <= status_int <= 599:
+        return status_int
+    return default
+
+
+def apply_upstream_retry_after_header(
+    resp: Any,
+    status_code: int,
+    *,
+    details: Mapping[str, Any] | None = None,
+    exc: BaseException | None = None,
+) -> None:
+    """Attach HTTP Retry-After on 429 responses when a valid delay is known."""
+    if status_code != 429 or resp is None or not hasattr(resp, "headers"):
+        return
+    raw_retry: Any = None
+    if isinstance(details, Mapping):
+        raw_retry = details.get("retry_after")
+        if raw_retry is None and isinstance(details.get("provider_error"), Mapping):
+            raw_retry = details["provider_error"].get("retry_after")
+    retry_sec: float | None = None
+    if raw_retry is not None and not isinstance(raw_retry, bool):
+        try:
+            parsed = float(raw_retry)
+            if math.isfinite(parsed) and parsed > 0:
+                retry_sec = parsed
+        except (TypeError, ValueError, OverflowError):
+            retry_sec = None
+    if retry_sec is None and exc is not None:
+        from utils.http_utils import parse_retry_after
+
+        parsed_exc = parse_retry_after(exc)
+        if parsed_exc is not None and math.isfinite(parsed_exc) and parsed_exc > 0:
+            retry_sec = parsed_exc
+    if retry_sec is not None:
+        resp.headers["Retry-After"] = str(max(1, math.ceil(retry_sec)))

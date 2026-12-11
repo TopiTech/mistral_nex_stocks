@@ -1092,6 +1092,12 @@ function stopCsrfAutoRefresh() {
 if (typeof window !== "undefined") {
   window.startCsrfAutoRefresh = startCsrfAutoRefresh;
   window.stopCsrfAutoRefresh = stopCsrfAutoRefresh;
+  if (typeof window.addEventListener === "function") {
+    window.addEventListener("pagehide", stopCsrfAutoRefresh);
+    window.addEventListener("pageshow", (event) => {
+      if (event?.persisted) startCsrfAutoRefresh();
+    });
+  }
 }
 
 /**

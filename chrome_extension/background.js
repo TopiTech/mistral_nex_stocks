@@ -783,9 +783,18 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (!health.ok) {
     console.info("Backend not running. Attempting auto-start...");
     try {
-      await sendNativeMessage({ action: "start_backend" });
-      await new Promise((r) => setTimeout(r, 2000));
-      health = await checkHealth();
+      const startRes = await sendNativeMessage({ action: "start_backend" });
+      if (startRes && startRes.port) {
+        setBackendPort(startRes.port);
+      }
+      if (!startRes || startRes.ok !== false) {
+        // ポーリング間隔を一定に保ちつつ、起動完了次第すぐ続行する（最大15秒）
+        const deadline = Date.now() + 15000;
+        do {
+          await new Promise((r) => setTimeout(r, 1000));
+          health = await checkHealth(0);
+        } while (!health.ok && Date.now() < deadline);
+      }
     } catch (e) {
       console.warn("Auto-start failed:", e);
     }

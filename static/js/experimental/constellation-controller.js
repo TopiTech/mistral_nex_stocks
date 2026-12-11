@@ -91,6 +91,13 @@
       });
     }
 
+    suspend() {
+      if (this._abortController) {
+        this._abortController.abort();
+        this._abortController = null;
+      }
+    }
+
     destroy() {
       if (typeof this._unsubState === "function") {
         this._unsubState();

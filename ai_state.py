@@ -55,8 +55,11 @@ class AIState:
         "mistral-small-2603": {"prompt": 0.10, "completion": 0.30},
         "mistral-small-latest": {"prompt": 0.10, "completion": 0.30},
         "mistral-medium-2604": {"prompt": 0.40, "completion": 1.20},
+        "mistral-medium-3.5": {"prompt": 0.40, "completion": 1.20},
+        "mistral-medium-3-5": {"prompt": 0.40, "completion": 1.20},
         "mistral-medium-latest": {"prompt": 0.40, "completion": 1.20},
         "mistral-large-2512": {"prompt": 2.00, "completion": 6.00},
+        "mistral-large-4-0": {"prompt": 2.00, "completion": 6.00},
         "mistral-large-latest": {"prompt": 2.00, "completion": 6.00},
         "ministral-8b-latest": {"prompt": 0.10, "completion": 0.10},
         "ministral-3b-latest": {"prompt": 0.04, "completion": 0.04},
@@ -108,11 +111,16 @@ class AIState:
         self.trends_refresh_inflight: set[str] = set()
         self.trends_refresh_lock = threading.Lock()
 
+        from constants import CHAT_HISTORY_MAX_KEYS, CHAT_HISTORY_MAX_MSGS
         from utils.chat_history import SQLiteChatHistoryStore
 
-        self.chat_history: SQLiteChatHistoryStore = SQLiteChatHistoryStore(max_sessions=50)
+        self.chat_history: SQLiteChatHistoryStore = SQLiteChatHistoryStore(
+            max_sessions=CHAT_HISTORY_MAX_KEYS,
+            max_msgs_per_session=CHAT_HISTORY_MAX_MSGS,
+            lazy_init=True,
+        )
         self.chat_history_lock = threading.Lock()
-        self.max_history = 50
+        self.max_history = CHAT_HISTORY_MAX_KEYS
 
     def record_ai_usage(self, usage: Any, model: str = "", provider: str = "mistral") -> None:
         """Accumulate token usage for the specified AI provider ('mistral' or 'openai_compatible')."""

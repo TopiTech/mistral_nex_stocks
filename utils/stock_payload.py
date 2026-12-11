@@ -345,8 +345,8 @@ def get_stock_info_cached(symbol: str, *, cache_only: bool = False) -> dict:
             merged = {
                 **disk_base,
                 **(prior if isinstance(prior, dict) else {}),
-                **fast,
-                **full,
+                **{k: v for k, v in full.items() if v is not None},
+                **{k: v for k, v in fast.items() if v is not None},
             }
             if not merged:
                 from constants import NEGATIVE_CACHE_TTL
@@ -1503,7 +1503,7 @@ def get_stock_volume(symbol: str) -> int | float | None:
         cached = app_state.market.get_volume_cached(symbol)
         if cached is not None:
             return cached
-        if symbol.endswith(".T"):
+        if symbol.upper().endswith(".T"):
             cached = app_state.market.get_volume_cached(symbol[:-2])
         else:
             cached = app_state.market.get_volume_cached(f"{symbol}.T")
@@ -1580,7 +1580,7 @@ def get_stock_previous_close(symbol: str) -> float | None:
         cached = app_state.market.get_previous_close_cached(symbol)
         if cached is not None:
             return cached
-        if symbol.endswith(".T"):
+        if symbol.upper().endswith(".T"):
             cached = app_state.market.get_previous_close_cached(symbol[:-2])
         else:
             cached = app_state.market.get_previous_close_cached(f"{symbol}.T")

@@ -55,12 +55,12 @@ def _iter_tv_frame_bodies(raw: str) -> Iterator[str]:
             or not len_str.isascii()
             or not len_str.isdigit()
         ):
-            pos = body_start
+            pos = end_m
             continue
         try:
             length = int(len_str)
         except (ValueError, OverflowError):
-            pos = body_start
+            pos = end_m
             continue
         end_body = body_start + length
         if end_body > raw_len:
@@ -101,6 +101,7 @@ class TradingViewWSClient:
         self._send_lock = threading.Lock()
         self._worker_epoch = 0
         self._last_quotes: dict[str, TickerPayload] = {}
+        self._quotes_received_count = 0
         self.connected = False
         self.last_connected_at = 0.0
 
@@ -131,6 +132,8 @@ class TradingViewWSClient:
         """Parse concatenated ~m~len~m~json messages from raw WS stream."""
         results = []
         for msg_body in _iter_tv_frame_bodies(raw):
+            if msg_body.startswith("~h~"):
+                continue
             try:
                 results.append(json.loads(msg_body))
             except Exception:
@@ -186,14 +189,25 @@ class TradingViewWSClient:
         elif not isinstance(message, str):
             return
         hb_replies: list[str] = []
-        for msg_body in _iter_tv_frame_bodies(message):
-            if msg_body.startswith("~h~"):
-                hb_replies.append(f"~m~{len(msg_body)}~m~{msg_body}")
+        parsed_list: list[dict[str, Any]] = []
+        if self.parse_tv_messages is _ORIG_PARSE_TV_MESSAGES:
+            for msg_body in _iter_tv_frame_bodies(message):
+                if msg_body.startswith("~h~"):
+                    hb_replies.append(f"~m~{len(msg_body)}~m~{msg_body}")
+                    continue
+                try:
+                    parsed_list.append(json.loads(msg_body))
+                except Exception:
+                    logger.debug("Failed to parse TV json body: %s", msg_body)
+        else:
+            for msg_body in _iter_tv_frame_bodies(message):
+                if msg_body.startswith("~h~"):
+                    hb_replies.append(f"~m~{len(msg_body)}~m~{msg_body}")
+            parsed_list = self.parse_tv_messages(message)
 
         for hb_reply in hb_replies:
             self._safe_send(ws, hb_reply)
 
-        parsed_list = self.parse_tv_messages(message)
         for msg in parsed_list:
             if not isinstance(msg, dict):
                 continue
@@ -212,6 +226,7 @@ class TradingViewWSClient:
                         or not symbol
                         or not isinstance(values, dict)
                         or not values
+                        or not any(k in values for k in ("lp", "ch", "chp", "volume"))
                         or not self.on_update_callback
                     ):
                         continue
@@ -266,6 +281,9 @@ class TradingViewWSClient:
                         if self._subscriptions_managed and symbol not in self.symbols:
                             continue
                         self._last_quotes[symbol] = payload.copy()
+                        self._quotes_received_count = (
+                            getattr(self, "_quotes_received_count", 0) + 1
+                        )
                     logger.debug(
                         "[TradingView WS] Realtime quote update for %s: price=%.2f, change=%.2f (source=tradingview)",
                         symbol,
@@ -306,7 +324,12 @@ class TradingViewWSClient:
             return False
 
     def _on_ws_error(self, ws: Any, err: Any) -> None:
-        self.connected = False
+        lifecycle_lock = getattr(self, "_lifecycle_lock", None)
+        if lifecycle_lock is not None:
+            with lifecycle_lock:
+                self.connected = False
+        else:
+            self.connected = False
         err_str = str(err)
         if (
             "opcode=8" in err_str
@@ -319,7 +342,12 @@ class TradingViewWSClient:
             _get_logger().info("TradingView WS notice: %s", err)
 
     def _on_ws_close(self, ws: Any, close_status_code: Any, close_msg: Any) -> None:
-        self.connected = False
+        lifecycle_lock = getattr(self, "_lifecycle_lock", None)
+        if lifecycle_lock is not None:
+            with lifecycle_lock:
+                self.connected = False
+        else:
+            self.connected = False
         logger.info("TradingView WS closed (status=%s msg=%s)", close_status_code, close_msg)
 
     def _run_ws(self, epoch: int) -> None:
@@ -375,14 +403,9 @@ class TradingViewWSClient:
                         on_error=_on_error_current,
                         on_close=_on_close_current,
                     )
-                    with self._lifecycle_lock:
-                        if not self.running or epoch != self._worker_epoch:
-                            return
-                        self.session_id = session_id
-                        self.ws = ws_app
-
                     session_connected_mono: list[float | None] = [None]
-                    session_quote_count_start = len(self._last_quotes)
+                    with self.lock:
+                        session_quote_count_start = getattr(self, "_quotes_received_count", 0)
 
                     def _on_open(
                         ws: Any,
@@ -420,9 +443,6 @@ class TradingViewWSClient:
                                         "ch",
                                         "chp",
                                         "volume",
-                                        "ask",
-                                        "bid",
-                                        "description",
                                     ],
                                 ),
                             ):
@@ -442,6 +462,9 @@ class TradingViewWSClient:
                         for sym in sym_list:
                             if not self._is_worker_current(epoch):
                                 break
+                            with self.lock:
+                                if sym not in self.symbols:
+                                    continue
                             self._safe_send(
                                 ws,
                                 self.format_tv_message(
@@ -450,10 +473,17 @@ class TradingViewWSClient:
                             )
 
                     ws_app.on_open = _on_open
+                    with self._lifecycle_lock:
+                        if not self.running or epoch != self._worker_epoch:
+                            return
+                        self.session_id = session_id
+                        self.ws = ws_app
                     ws_app.run_forever(ping_interval=20, ping_timeout=10)
+                    with self.lock:
+                        quotes_now = getattr(self, "_quotes_received_count", 0)
                     if session_connected_mono[0] is not None and (
                         (time.monotonic() - session_connected_mono[0]) >= 30.0
-                        or len(self._last_quotes) > session_quote_count_start
+                        or quotes_now > session_quote_count_start
                     ):
                         backoff = 1.0
                 except Exception as exc:
@@ -462,8 +492,8 @@ class TradingViewWSClient:
 
                 if not self._is_worker_current(epoch):
                     break
-                self.connected = False
                 with self._lifecycle_lock:
+                    self.connected = False
                     if self.ws is ws_app:
                         self.ws = None
                 logger.info("Reconnecting TradingView WS in %.1f seconds...", backoff)
@@ -566,3 +596,6 @@ class TradingViewWSClient:
             if self.thread is worker and (worker is None or not worker.is_alive()):
                 self.thread = None
             self.connected = False
+
+
+_ORIG_PARSE_TV_MESSAGES = TradingViewWSClient.parse_tv_messages

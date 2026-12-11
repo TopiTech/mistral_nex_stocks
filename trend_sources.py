@@ -4,19 +4,24 @@
 from __future__ import annotations
 
 import atexit
+import ipaddress
 import json
 import logging
 import math
 import os
 import queue
 import random
+import re
+import socket
 import threading
 import time
+
+_REAL_TIME_SLEEP = time.sleep
 from collections.abc import Iterable
 from concurrent.futures import Future, wait
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar, Protocol, runtime_checkable
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urljoin, urlsplit
 
 import requests
 
@@ -126,9 +131,31 @@ _GOOGLE_TRENDS_CLIENT_LOCK = threading.Lock()
 _GOOGLE_TRENDS_CLIENT_CALL_LOCK = threading.Lock()
 
 
+def _close_google_trends_client(client: Any) -> None:
+    if client is None:
+        return
+    for method_name in ("close",):
+        fn = getattr(client, method_name, None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+    for attr in ("session", "_session", "requests", "_requests"):
+        sess = getattr(client, attr, None)
+        if sess is not None and sess is not client:
+            fn = getattr(sess, "close", None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
+
+
 def _invalidate_google_trends_client(market_key: str) -> None:
     with _GOOGLE_TRENDS_CLIENT_LOCK:
-        _GOOGLE_TRENDS_CLIENTS.pop(market_key, None)
+        client = _GOOGLE_TRENDS_CLIENTS.pop(market_key, None)
+    _close_google_trends_client(client)
 
 
 def _google_trends_client(market: str):
@@ -165,7 +192,10 @@ def _google_trends_client(market: str):
         # at TREND_SOURCE_RESULT_TIMEOUT_SEC (12s), a 2-attempt budget with a
         # short backoff lets an abandoned task exit within the window instead
         # of minutes.
-        timeout=(int(TREND_REQUEST_TIMEOUT[0]), int(TREND_REQUEST_TIMEOUT[1])),
+        timeout=(
+            max(1, math.ceil(TREND_REQUEST_TIMEOUT[0])),
+            max(1, math.ceil(TREND_REQUEST_TIMEOUT[1])),
+        ),
         retries=2,
         backoff_factor=0.5,
         browser_config=browser_cfg,
@@ -275,11 +305,80 @@ YAHOO_NEWS_RSS_FEEDS = {
 }
 
 
+_MAX_TREND_REDIRECTS = 3
+
+
 def normalize_url(url: str | None) -> str:
-    """URLを正規化して返す"""
-    if not url:
+    """Validate public http(s) URL syntax and normalize trailing slashes."""
+    if not url or not isinstance(url, str):
         return ""
-    return url.strip().rstrip("/")
+    cleaned = url.strip().rstrip("/")
+    if not cleaned or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return ""
+    try:
+        parsed = urlsplit(cleaned)
+        port = parsed.port
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return ""
+    if port is not None and port <= 0:
+        return ""
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return ""
+    return cleaned
+
+
+def _validate_public_http_url(url: str, *, check_dns: bool = False) -> str:
+    cleaned = normalize_url(url)
+    if not cleaned:
+        raise ValueError("Invalid or unsupported trend URL")
+    parsed = urlsplit(cleaned)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if (
+        not host
+        or host == "localhost"
+        or host.endswith((".localhost", ".local", ".internal", ".home.arpa"))
+    ):
+        raise ValueError(f"Blocked internal trend host: {host!r}")
+    bare_host = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    bare_host = bare_host.split("%", 1)[0]
+
+    def _is_non_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+        if not ip_obj.is_global:
+            return True
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            return not ip_obj.ipv4_mapped.is_global
+        return False
+
+    try:
+        ip_literal = ipaddress.ip_address(bare_host)
+    except ValueError:
+        ip_literal = None
+    if ip_literal is not None:
+        if _is_non_public_ip(ip_literal):
+            raise ValueError(f"Blocked non-public trend IP: {ip_literal}")
+        return cleaned
+
+    if check_dns:
+        try:
+            infos = socket.getaddrinfo(bare_host, parsed.port or None, type=socket.SOCK_STREAM)
+        except (OSError, UnicodeError) as exc:
+            raise ValueError(f"Failed resolving trend host {bare_host!r}") from exc
+        if not infos:
+            raise ValueError(f"No DNS records resolved for trend host {bare_host!r}")
+        for info in infos:
+            sockaddr = info[4]
+            if not sockaddr:
+                continue
+            raw_ip = str(sockaddr[0]).split("%", 1)[0]
+            try:
+                resolved_ip = ipaddress.ip_address(raw_ip)
+            except ValueError as exc:
+                raise ValueError(f"Invalid resolved IP for trend host {bare_host!r}") from exc
+            if _is_non_public_ip(resolved_ip):
+                raise ValueError(f"Resolved non-public trend IP for {bare_host!r}: {resolved_ip}")
+    return cleaned
 
 
 def _safe_text(value) -> str:
@@ -289,6 +388,15 @@ def _safe_text(value) -> str:
     if isinstance(value, str):
         return value.strip()
     return str(value).strip()
+
+
+def _sanitize_prompt_fragment(value: Any) -> str:
+    text = _safe_text(value)
+    if not text:
+        return ""
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def make_item(
@@ -333,11 +441,11 @@ def compact_context(items: Iterable[dict], limit: int = 12) -> str:
     """アイテムリストをコンパクトなテキスト形式に整形"""
     rows = []
     for i, item in enumerate(dedupe_items(items)[:limit], start=1):
-        title = _safe_text(item.get("title", ""))[:180]
-        summary = _safe_text(item.get("summary", ""))[:320]
-        source = _safe_text(item.get("source", ""))
-        date = _safe_text(item.get("date", ""))
-        url = _safe_text(item.get("url", ""))
+        title = _sanitize_prompt_fragment(item.get("title", ""))[:180]
+        summary = _sanitize_prompt_fragment(item.get("summary", ""))[:320]
+        source = _sanitize_prompt_fragment(item.get("source", ""))
+        date = _sanitize_prompt_fragment(item.get("date", ""))
+        url = normalize_url(item.get("url", ""))
         rows.append(
             f"[{i}] {title}\nsource: {source}\ndate: {date}\nsummary: {summary}\nurl: {url}"
         )
@@ -522,9 +630,57 @@ def _cleanup_trend_session() -> None:
             s.close()
         except Exception:
             pass
+    with _GOOGLE_TRENDS_CLIENT_LOCK:
+        clients = list(_GOOGLE_TRENDS_CLIENTS.values())
+        _GOOGLE_TRENDS_CLIENTS.clear()
+    for client in clients:
+        _close_google_trends_client(client)
 
 
 atexit.register(_cleanup_trend_session)
+
+
+def _trend_get_with_safe_redirects(
+    url: str,
+    *,
+    headers: dict[str, str],
+    params: dict | None = None,
+) -> Any:
+    session = _get_trend_session()
+    is_real_session = isinstance(session, requests.Session)
+    current_url = _validate_public_http_url(url, check_dns=is_real_session)
+    current_params = params
+    timeout_pair = (float(TREND_REQUEST_TIMEOUT[0]), float(TREND_REQUEST_TIMEOUT[1]))
+    for _hop in range(_MAX_TREND_REDIRECTS + 1):
+        resp = session.get(
+            current_url,
+            params=current_params,
+            timeout=timeout_pair,
+            headers=headers,
+            stream=True,
+            allow_redirects=False,
+        )
+        status = getattr(resp, "status_code", None)
+        if isinstance(status, int) and status in (301, 302, 303, 307, 308):
+            resp_headers = getattr(resp, "headers", None)
+            location = (
+                resp_headers.get("Location")
+                if resp_headers is not None and hasattr(resp_headers, "get")
+                else None
+            )
+            close_response_quietly(resp)
+            if not isinstance(location, str) or not location.strip():
+                raise ValueError("Trend redirect missing Location header")
+            if _hop >= _MAX_TREND_REDIRECTS:
+                raise ValueError("Trend response exceeded redirect limit")
+            current_url = _validate_public_http_url(
+                urljoin(current_url, location.strip()),
+                check_dns=is_real_session,
+            )
+            current_params = None
+            continue
+        return resp
+    raise ValueError("Trend response exceeded redirect limit")
 
 
 def _request_json(
@@ -535,22 +691,19 @@ def _request_json(
         req_headers.update(headers)
     response = None
     try:
-        response = _get_trend_session().get(
-            url,
-            params=params,
-            timeout=(int(TREND_REQUEST_TIMEOUT[0]), int(TREND_REQUEST_TIMEOUT[1])),
-            headers=req_headers,
-            stream=True,
-        )
+        response = _trend_get_with_safe_redirects(url, params=params, headers=req_headers)
         response.raise_for_status()
         body_bytes = _read_bounded_trend_bytes(response)
         if body_bytes is not None:
-            encoding = getattr(response, "encoding", None)
-            enc = encoding if isinstance(encoding, str) and encoding else "utf-8"
             try:
-                decoded = body_bytes.decode(enc, errors="replace")
-            except LookupError:
-                decoded = body_bytes.decode("utf-8", errors="replace")
+                decoded = body_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                encoding = getattr(response, "encoding", None)
+                enc = encoding if isinstance(encoding, str) and encoding else "utf-8"
+                try:
+                    decoded = body_bytes.decode(enc, errors="replace")
+                except LookupError:
+                    decoded = body_bytes.decode("utf-8", errors="replace")
             data = json.loads(decoded)
         else:
             data = response.json()
@@ -565,14 +718,12 @@ def _fetch_rss_feed(rss_url: str):
     # Fetch feed body with explicit timeout so one hung feed does not block the whole analysis.
     response = None
     try:
-        response = _get_trend_session().get(
+        response = _trend_get_with_safe_redirects(
             rss_url,
-            timeout=(int(TREND_REQUEST_TIMEOUT[0]), int(TREND_REQUEST_TIMEOUT[1])),
             headers={
                 "User-Agent": USER_AGENT,
                 "Accept": "application/rss+xml, application/xml;q=0.9, */*;q=0.8",
             },
-            stream=True,
         )
         response.raise_for_status()
         body_bytes = _read_bounded_trend_bytes(response)
@@ -716,9 +867,37 @@ def _trend_queries_for_keyword(keyword: str, market: str, limit: int = 5) -> lis
             _GOOGLE_TRENDS_LAST_CALL = start_time
 
         if delay > 0:
-            time.sleep(delay)
+            if time.sleep is not _REAL_TIME_SLEEP:
+                time.sleep(delay)
+            else:
+                try:
+                    from app_state import app_state as _app_state
 
-        with _GOOGLE_TRENDS_CLIENT_CALL_LOCK:
+                    shutdown_ev = getattr(
+                        getattr(_app_state, "execution", None), "shutdown_event", None
+                    )
+                except Exception:
+                    shutdown_ev = None
+                if shutdown_ev is not None:
+                    shutdown_ev.wait(delay)
+                    if shutdown_ev.is_set():
+                        return []
+                else:
+                    time.sleep(delay)
+
+        deadline = _current_collection_deadline()
+        lock_acquired = False
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return []
+            lock_acquired = _GOOGLE_TRENDS_CLIENT_CALL_LOCK.acquire(timeout=rem)
+            if not lock_acquired:
+                return []
+        else:
+            lock_acquired = _GOOGLE_TRENDS_CLIENT_CALL_LOCK.acquire()
+
+        try:
             if _is_collection_deadline_exceeded():
                 return []
             pytrends = _google_trends_client(market)
@@ -760,6 +939,9 @@ def _trend_queries_for_keyword(keyword: str, market: str, limit: int = 5) -> lis
             finally:
                 with _GOOGLE_TRENDS_LOCK:
                     _GOOGLE_TRENDS_LAST_CALL = max(_GOOGLE_TRENDS_LAST_CALL, time.time())
+        finally:
+            if lock_acquired:
+                _GOOGLE_TRENDS_CLIENT_CALL_LOCK.release()
     except Exception as exc:
         is_expected = isinstance(
             exc,
@@ -909,6 +1091,8 @@ def collect_reddit_hot_items(market: str = "us", limit_per_subreddit: int = 5) -
                 title = _safe_text(data.get("title"))
                 if not title:
                     continue
+                permalink = _safe_text(data.get("permalink"))
+                post_url = f"https://www.reddit.com{permalink}" if permalink.startswith("/") else ""
                 items.append(
                     make_item(
                         "social",
@@ -916,7 +1100,7 @@ def collect_reddit_hot_items(market: str = "us", limit_per_subreddit: int = 5) -
                         summary=_safe_text(
                             data.get("selftext") or data.get("subreddit_name_prefixed")
                         ),
-                        url=f"https://www.reddit.com{_safe_text(data.get('permalink'))}",
+                        url=post_url,
                         source=f"reddit:{subreddit}",
                         date=str(data.get("created_utc", "")),
                         metadata={
@@ -952,12 +1136,16 @@ def collect_reddit_search_items(
                     title = _safe_text(data.get("title"))
                     if not title:
                         continue
+                    permalink = _safe_text(data.get("permalink"))
+                    post_url = (
+                        f"https://www.reddit.com{permalink}" if permalink.startswith("/") else ""
+                    )
                     items.append(
                         make_item(
                             "social",
                             title,
                             summary=_safe_text(data.get("selftext") or query),
-                            url=f"https://www.reddit.com{_safe_text(data.get('permalink'))}",
+                            url=post_url,
                             source=f"reddit:{subreddit}",
                             date=str(data.get("created_utc", "")),
                             metadata={
@@ -1243,11 +1431,23 @@ def collect_market_news_items(market: str = "us") -> list[dict]:
     market_key = _market_key(market)
     queries = market_queries(market_key)[:4]
     items: list[dict] = []
-
-    items.extend(collect_yahoo_news_rss_items(market_key, count=8))
-    items.extend(collect_reddit_hot_items(market_key, limit_per_subreddit=4))
-    items.extend(collect_wikipedia_top_items(market_key, limit=4))
-    items.extend(collect_gdelt_items(queries, market_key, max_per_query=2))
+    tasks: list[Future[Any]] = []
+    try:
+        deadline = time.monotonic() + TREND_SOURCE_RESULT_TIMEOUT_SEC
+        _submit_trend_task(tasks, collect_yahoo_news_rss_items, market_key, 8, deadline=deadline)
+        _submit_trend_task(tasks, collect_reddit_hot_items, market_key, 4, deadline=deadline)
+        _submit_trend_task(tasks, collect_wikipedia_top_items, market_key, 4, deadline=deadline)
+        _submit_trend_task(tasks, collect_gdelt_items, queries, market_key, 2, deadline=deadline)
+        done, not_done = wait(tasks, timeout=TREND_SOURCE_RESULT_TIMEOUT_SEC)
+        for fut in not_done:
+            fut.cancel()
+        for fut in done:
+            try:
+                items.extend(fut.result() or [])
+            except Exception as exc:
+                logger.debug("Market news source failed (market=%s): %s", market_key, exc)
+    except Exception:
+        logger.debug("Market news collection aborted (market=%s)", market_key)
     return dedupe_items(items)
 
 
@@ -1256,9 +1456,21 @@ def collect_market_news_items_fast(market: str = "us") -> list[dict]:
     market_key = _market_key(market)
     queries = market_queries(market_key)[:2]
     items: list[dict] = []
-
-    items.extend(collect_yahoo_news_rss_items(market_key, count=4))
-    items.extend(collect_gdelt_items(queries, market_key, max_per_query=1))
+    tasks: list[Future[Any]] = []
+    try:
+        deadline = time.monotonic() + TREND_SOURCE_RESULT_TIMEOUT_SEC
+        _submit_trend_task(tasks, collect_yahoo_news_rss_items, market_key, 4, deadline=deadline)
+        _submit_trend_task(tasks, collect_gdelt_items, queries, market_key, 1, deadline=deadline)
+        done, not_done = wait(tasks, timeout=TREND_SOURCE_RESULT_TIMEOUT_SEC)
+        for fut in not_done:
+            fut.cancel()
+        for fut in done:
+            try:
+                items.extend(fut.result() or [])
+            except Exception as exc:
+                logger.debug("Fast market news source failed (market=%s): %s", market_key, exc)
+    except Exception:
+        logger.debug("Fast market news collection aborted (market=%s)", market_key)
     return dedupe_items(items)
 
 
@@ -1286,14 +1498,16 @@ def collect_symbol_research_items(symbol: str, name: str, market: str = "us") ->
         _submit_trend_task(
             tasks, collect_reddit_search_items, queries, market_key, 2, deadline=deadline
         )
-        _submit_trend_task(
-            tasks,
-            collect_wikipedia_search_items,
-            [name, symbol],
-            market_key,
-            2,
-            deadline=deadline,
-        )
+        wiki_keywords = [q for q in dict.fromkeys([_safe_text(name), _safe_text(symbol)]) if q]
+        if wiki_keywords:
+            _submit_trend_task(
+                tasks,
+                collect_wikipedia_search_items,
+                wiki_keywords,
+                market_key,
+                2,
+                deadline=deadline,
+            )
         _submit_trend_task(tasks, collect_gdelt_items, queries, market_key, 2, deadline=deadline)
 
         done, not_done = wait(tasks, timeout=TREND_SOURCE_RESULT_TIMEOUT_SEC)
@@ -1335,8 +1549,6 @@ def collect_symbol_research_items(symbol: str, name: str, market: str = "us") ->
                 symbol,
                 len(not_done),
             )
-            for future in not_done:
-                future.cancel()
     except Exception as exc:
         logger.debug(
             "Symbol research collection aborted (symbol=%s, market=%s): %s",

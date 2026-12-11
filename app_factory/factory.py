@@ -99,8 +99,10 @@ def add_request_hooks(app: Flask) -> None:
     Args:
         app: Flask application instance to register hooks on.
     """
+    existing_before = app.before_request_funcs.get(None, ())
     app.before_request(_ensure_bootstrap_called)
-    app.before_request(_log_request_start)
+    if _log_request_start not in existing_before:
+        app.before_request(_log_request_start)
     app.before_request(_enforce_sec_fetch_site_check)
     app.after_request(add_extension_cors_headers)
     app.teardown_appcontext(_close_current_thread_chat_db)
@@ -131,6 +133,7 @@ def create_app(config_override: dict | None = None, skip_bootstrap: bool = False
     # -- Apply config overrides before subsystem wiring/security init --
     if config_override:
         app.config.update(config_override)
+        app.extensions["_mns_config_override"] = dict(config_override)
     app.config.setdefault("MNS_SKIP_BOOTSTRAP", skip_bootstrap)
 
     # -- ProxyFix --
@@ -138,6 +141,9 @@ def create_app(config_override: dict | None = None, skip_bootstrap: bool = False
 
     # -- Secret Key --
     _configure_secret_key(app)
+
+    # -- Request-start logging (before CSRFProtect / Talisman so rejected requests still get a request ID) --
+    app.before_request(_log_request_start)
 
     # -- Security --
     csrf = init_security(app)

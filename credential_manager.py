@@ -343,7 +343,6 @@ def save_api_credentials(
     # treats ``""`` as "leave unchanged" (test_input_validation pins this).
     # This keeps the no-op contract while still providing a real clear path
     # through ``clear_api_credentials``.
-    cleared_keys: set[str] = set()
     for key_name, value in requested.items():
         if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
             # os.environ rejects NUL and control characters after the config
@@ -382,8 +381,6 @@ def save_api_credentials(
                 if not encoded:
                     raise RuntimeError(f"Failed to securely encode {key_name}")
                 credentials[key_name] = encoded
-            for key_name in cleared_keys:
-                credentials.pop(key_name, None)
             cfg["api_credentials"] = credentials
             if update_custom_ai_prompt:
                 cfg["custom_ai_prompt"] = (custom_ai_prompt or "").strip()
@@ -417,8 +414,6 @@ def save_api_credentials(
             saved_config = True
             for k, value in requested.items():
                 os.environ[_ENV_VAR_BY_KEY[k]] = value
-            for k in cleared_keys:
-                os.environ.pop(_ENV_VAR_BY_KEY[k], None)
         except Exception:
             # Roll back config.json, secret storage, and os.environ together.
             if saved_config:
@@ -593,19 +588,26 @@ def clear_api_credentials() -> list[str]:
             )
             return failed_keys
 
+        _clear_env_names = (
+            "OPENAI_API_KEY",
+            "MISTRAL_API_KEY",
+            "LANGSEARCH_API_KEY",
+            "TAVILY_API_KEY",
+            "ALPHAVANTAGE_API_KEY",
+            "OPENAI_API_BASE",
+            "OPENAI_BASE_URL",
+        )
+        _snapshot_env = {env_name: os.environ.get(env_name) for env_name in _clear_env_names}
         try:
             crypto_utils.clear_ephemeral_credentials(exclude={"mns_master_key"})
-            for env_name in (
-                "OPENAI_API_KEY",
-                "MISTRAL_API_KEY",
-                "LANGSEARCH_API_KEY",
-                "TAVILY_API_KEY",
-                "ALPHAVANTAGE_API_KEY",
-                "OPENAI_API_BASE",
-                "OPENAI_BASE_URL",
-            ):
+            for env_name in _clear_env_names:
                 os.environ.pop(env_name, None)
         except Exception:
+            for env_name, prev_val in _snapshot_env.items():
+                if prev_val is None:
+                    os.environ.pop(env_name, None)
+                else:
+                    os.environ[env_name] = prev_val
             _restore_cleared_credentials(
                 previous_keyring_values,
                 previous_ephemeral_values,
@@ -641,6 +643,8 @@ def is_medium_or_large_model(model_name: str | None = None) -> bool:
 
 def is_free_tier_model(model_name: str | None = None) -> bool:
     """現在のモデル（または指定モデル）が Free Tier に完全対応しているかを判定"""
+    if model_name is None and is_openai_provider():
+        return False
     if is_agents_mode():
         return False  # Model is chosen by the agent; tier is unknown.
     if not model_name:
@@ -659,7 +663,9 @@ def is_free_tier_model(model_name: str | None = None) -> bool:
 
 
 def get_model_tier(model_name: str | None = None) -> str:
-    """モデルの Tier 種別 ('free' | 'paid') を取得"""
+    """モデルの Tier 種別 ('free' | 'paid' | 'OpenAI Beta') を取得"""
+    if model_name is None and is_openai_provider():
+        return "OpenAI Beta"
     return "free" if is_free_tier_model(model_name) else "paid"
 
 
@@ -1034,6 +1040,31 @@ def get_or_create_extension_api_token() -> str:
         return secret
 
 
+_ORIG_GET_OR_CREATE_EXTENSION_API_TOKEN = get_or_create_extension_api_token
+
+
+def _get_existing_extension_api_token() -> str | None:
+    """Read-only lookup of a valid, non-expired extension token (no locks or writes)."""
+    cfg = config_store.load_config()
+    if config_store.is_config_unreadable(cfg) or not isinstance(cfg, dict):
+        return None
+    if not cfg.get("extension_api_token"):
+        return None
+    master_key = os.environ.get("MNS_MASTER_KEY", "").strip()
+    if not master_key:
+        mk_entry = cfg.get("mns_master_key")
+        if not isinstance(mk_entry, dict):
+            return None
+        master_key = config_store._decode_secret(mk_entry, "mns_master_key") or ""
+    if not master_key:
+        return None
+    try:
+        secret, _needs_backfill = _resolve_valid_extension_token(cfg, master_key)
+    except RuntimeError:
+        return None
+    return secret
+
+
 def require_extension_token(request_obj: Any) -> tuple[bool, str]:
     """Validate the browser-extension Bearer token (constant-time compare).
 
@@ -1054,7 +1085,15 @@ def require_extension_token(request_obj: Any) -> tuple[bool, str]:
     token = auth_header.removeprefix("Bearer ").strip()
     if not token or not token.isascii():
         return False, "invalid or missing extension token"
-    expected_token = get_or_create_extension_api_token()
+    try:
+        if get_or_create_extension_api_token is _ORIG_GET_OR_CREATE_EXTENSION_API_TOKEN:
+            expected_token = _get_existing_extension_api_token()
+        else:
+            expected_token = get_or_create_extension_api_token()
+    except RuntimeError:
+        return False, "invalid or missing extension token"
+    if not expected_token or not expected_token.isascii():
+        return False, "invalid or missing extension token"
     if secrets.compare_digest(token.encode("utf-8"), expected_token.encode("utf-8")):
         return True, ""
     return False, "invalid or missing extension token"

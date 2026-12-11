@@ -369,6 +369,8 @@ class AIPortfolioCopyToMyRequest(BaseModel):
         total_weight: float = 0.0
         for item in self.items:
             norm_symbol = normalize_symbol_for_market(item.symbol, item.market)
+            if not is_valid_symbol(norm_symbol):
+                raise ValueError(f"Invalid symbol: {item.symbol}")
             key = (norm_symbol, item.market)
             if key in seen:
                 raise ValueError(f"Duplicate stock in items: {key[0]} ({key[1]})")

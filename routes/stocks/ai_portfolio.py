@@ -28,6 +28,8 @@ from route_helpers import (
     _parse_ai_rebalance_request,
     _parse_ai_save_request,
     _stock_display_name,
+    apply_upstream_retry_after_header,
+    clamp_upstream_http_status,
     ensure_stock_placeholder_in_caches,
     extract_api_key,
     invalidate_stock_caches,
@@ -171,11 +173,14 @@ def _ai_portfolio_error_response(
         )
         safe_reason = sanitize_client_upstream_text(job_err, default_reason)
         safe_extra = _safe_provider_error_details(job_err.details)
-        return error_response(
+        status_out = clamp_upstream_http_status(job_err.status_code)
+        resp, code_out = error_response(
             ErrorCode.API_SERVICE_ERROR,
             details={"reason": safe_reason, "error_type": err_type, **safe_extra},
-            status_code=job_err.status_code,
+            status_code=status_out,
         )
+        apply_upstream_retry_after_header(resp, code_out, details=safe_extra, exc=job_err)
+        return resp, code_out
 
     if isinstance(job_err, (httpx.TimeoutException, requests.Timeout)):
         current_app.logger.error(
@@ -195,11 +200,14 @@ def _ai_portfolio_error_response(
         current_app.logger.error(
             "AI portfolio HTTP status error id=%s status=%d: %s", req_id, status, safe_log_msg
         )
-        return error_response(
+        status_out = clamp_upstream_http_status(status)
+        resp, code_out = error_response(
             ErrorCode.API_SERVICE_ERROR,
-            details={"reason": f"AIサービスエラー (HTTP {status})", "error_type": err_type},
-            status_code=status,
+            details={"reason": f"AIサービスエラー (HTTP {status_out})", "error_type": err_type},
+            status_code=status_out,
         )
+        apply_upstream_retry_after_header(resp, code_out, exc=job_err)
+        return resp, code_out
 
     if isinstance(job_err, queue.Full):
         current_app.logger.warning(
@@ -331,6 +339,15 @@ def _invalidate_ai_portfolio_result_cache(*targets: Any) -> None:
                 keys_to_pop.append(k)
         for k in keys_to_pop:
             ai_portfolio_result_cache.pop(k, None)
+        for tok in list(ai_portfolio_token_records):
+            record = ai_portfolio_token_records.get(tok)
+            if record is None:
+                continue
+            fp, delivered = record
+            if not delivered and len(fp) == 3 and fp[2] in tokens:
+                tok_inflight_key = f"{fp[0]}:{fp[1]}:{fp[2]}"
+                if tok_inflight_key not in ai_portfolio_fetch_inflight:
+                    ai_portfolio_token_records[tok] = (fp, True)
 
 
 @ai_portfolio_bp.route("/api/ai-portfolio", methods=["GET"])

@@ -223,6 +223,8 @@ def _build_batch_results(
     items: list[tuple[str, str, str]],
     batch_items: list[tuple[str, str, str]],
     results_map: dict[tuple[str, str], Any],
+    *,
+    live_keys: set[tuple[str, str]] | None = None,
 ) -> list[Any]:
     """Assemble full-length result list matching *items* order (BG-002)."""
     batch_len = len(batch_items)
@@ -230,7 +232,14 @@ def _build_batch_results(
         results_map.get((item[0], item[2])) if idx < batch_len else None
         for idx, item in enumerate(items)
     ]
-    if any(isinstance(entry, dict) for entry in results):
+    if live_keys is not None:
+        if any(
+            isinstance(results_map.get((item[0], item[2])), dict)
+            and (item[0], item[2]) in live_keys
+            for item in items[:batch_len]
+        ):
+            _reset_yfinance_streak_on_success()
+    elif any(isinstance(entry, dict) for entry in results):
         _reset_yfinance_streak_on_success()
     return results
 
@@ -259,7 +268,6 @@ def fetch_stocks_batch(
     symbols = [item[0] for item in batch_items]
     logger.info("Batch stock fetch starting: count=%d", len(symbols))
 
-    max_batch_size = len(symbols)
     if app_state.market.is_yf_rate_limited():
         max_batch_size = max(5, min(len(symbols), 10))
         if len(symbols) > max_batch_size:
@@ -307,15 +315,17 @@ def fetch_stocks_batch(
     # scheduled under two markets (e.g. a JP holding and an idx watchlist
     # entry); a bare-symbol key silently dropped one market's payload.
     results_map: dict[tuple[str, str], Any] = {}
+    live_keys: set[tuple[str, str]] = set()
     fallback_items = []
     max_fallbacks = 2
+    unique_symbol_count = len(set(symbols))
 
     for symbol, name, market in batch_items:
         payload = None
         if downloaded is not None and not downloaded.empty:
             try:
                 extract_fn = _get_app_bg_attr("extract_batch_history", extract_batch_history)
-                hist = extract_fn(downloaded, symbol, single_symbol=(len(symbols) == 1))
+                hist = extract_fn(downloaded, symbol, single_symbol=(unique_symbol_count == 1))
                 if not hist.empty and len(hist) >= 1:
                     build_fn = _get_app_bg_attr("build_stock_payload", build_stock_payload)
                     payload = build_fn(
@@ -331,6 +341,7 @@ def fetch_stocks_batch(
 
         if payload is not None:
             results_map[(symbol, market)] = payload
+            live_keys.add((symbol, market))
             if isinstance(payload, dict) and not lightweight:
                 try:
                     app_state.payload_disk_cache.set(
@@ -345,14 +356,14 @@ def fetch_stocks_batch(
         logger.debug("Lightweight mode: skipping all %d fallbacks", len(fallback_items))
         for symbol, _name, _market in fallback_items:
             results_map[(symbol, _market)] = None
-        return _build_batch_results(items, batch_items, results_map)
+        return _build_batch_results(items, batch_items, results_map, live_keys=live_keys)
 
     if app_state.market.is_yf_rate_limited():
         logger.warning(
             "yfinance rate-limited: skipping %d batch fallbacks.",
             len(fallback_items),
         )
-        return _build_batch_results(items, batch_items, results_map)
+        return _build_batch_results(items, batch_items, results_map, live_keys=live_keys)
 
     to_fetch = fallback_items[:max_fallbacks]
     skipped_items = fallback_items[max_fallbacks:]
@@ -424,7 +435,7 @@ def fetch_stocks_batch(
 
             fut.add_done_callback(_log_late_failure)
 
-    return _build_batch_results(items, batch_items, results_map)
+    return _build_batch_results(items, batch_items, results_map, live_keys=live_keys)
 
 
 def fetch_index_data(key: str, symbol: str) -> tuple[str, dict[str, Any]] | None:
@@ -478,6 +489,7 @@ def fetch_index_data(key: str, symbol: str) -> tuple[str, dict[str, Any]] | None
         KeyError,
         IndexError,
         OSError,
+        YFTickerMissingError,
         YFRateLimitError,
     ) as exc:
         _handle_yfinance_error(exc, key)

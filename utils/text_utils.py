@@ -262,24 +262,29 @@ def _parse_optional_json_request(*, max_size: int = MAX_JSON_SIZE) -> dict | Non
         return None
 
 
-def _sanitize_error_message(error_msg):
-    """Remove sensitive information (API keys, tokens, passwords) from error messages."""
-    if not error_msg:
-        return ""
-    sensitive_patterns = [
+_SENSITIVE_ERROR_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
         r"api[_-]?key['\"]?\s*[:=]\s*['\"]?[^\s'\"]+",
         r"token['\"]?\s*[:=]\s*['\"]?[^\s'\"]+",
         r"password['\"]?\s*[:=]\s*['\"]?[^\s'\"]+",
         r"authorization['\"]?\s*[:=]\s*['\"]?(?:(?:bearer|basic|token|digest)\s+)?[^\s'\"]+",
         r"bearer\s+[a-z0-9\._\-]{10,}",
-        r"https?://[^\s/'\"@]+:[^\s/'\"@]+@",
+        r"https?://[^\s/'\"@:]+:[^\s/'\"@]+@",
         r"secret['\"]?\s*[:=]\s*['\"]?[^\s'\"]+",
         r"\bsk-[a-zA-Z0-9_\-]{20,}\b",
         r"\btvly-[a-zA-Z0-9_\-]{20,}\b",
-    ]
+    )
+)
+
+
+def _sanitize_error_message(error_msg):
+    """Remove sensitive information (API keys, tokens, passwords) from error messages."""
+    if not error_msg:
+        return ""
     sanitized = str(error_msg)
-    for pattern in sensitive_patterns:
-        sanitized = re.sub(pattern, "[REDACTED]", sanitized, flags=re.IGNORECASE)
+    for pattern in _SENSITIVE_ERROR_PATTERNS:
+        sanitized = pattern.sub("[REDACTED]", sanitized)
     return sanitized
 
 

@@ -94,6 +94,7 @@ class ShutdownTokenManager:
         self._legacy_used_marker = BASE_DIR / ".mns_shutdown_token.used"
         self.shutdown_token: str | None = None
         self.shutdown_token_used = False
+        self._ephemeral_fallback_active = False
         self._lock = threading.Lock()
 
     def _ensure_runtime_state_dir(self) -> None:
@@ -124,7 +125,11 @@ class ShutdownTokenManager:
 
     def get_or_create_shutdown_token(self) -> str:
         with self._lock:
-            if self.shutdown_token and not self.shutdown_token_used and not self.used_marker.exists():
+            if (
+                self.shutdown_token
+                and not self.shutdown_token_used
+                and (self._ephemeral_fallback_active or not self.used_marker.exists())
+            ):
                 return self.shutdown_token
 
             # R1: One-time migration of a legacy project-root token into the
@@ -138,15 +143,10 @@ class ShutdownTokenManager:
                 self.logger.debug("Legacy shutdown token migration skipped: %s", exc)
 
             # Evaluate consumption AFTER migration: a used-marker moved in by
-            # _migrate_legacy_token_file proves the migrated token was already
-            # consumed in a previous run, so it must be regenerated instead of
-            # silently resurrected.
-            # M30 (2026-11-07 review): the used-marker must be unlinked ONLY
-            # after the replacement token is durably persisted. Deleting it
-            # first left a window (disk full / AV lock / crash) where the disk
-            # held the OLD consumed token with NO marker — the next boot
-            # validated and resurrected an already-used single-use token.
-            was_used = self.used_marker.exists()
+            # _migrate_legacy_token_file (or still present in legacy location
+            # if migration failed) proves the token was already consumed, so it
+            # must be regenerated instead of silently resurrected.
+            was_used = self.used_marker.exists() or self._legacy_used_marker.exists()
 
             try:
                 if not was_used and self.token_file.exists():
@@ -166,36 +166,42 @@ class ShutdownTokenManager:
                         if token:
                             self.shutdown_token = token
                             self.shutdown_token_used = False
+                            self._ephemeral_fallback_active = False
                             return self.shutdown_token
             except (OSError, UnicodeDecodeError):
                 pass
 
             import secrets
 
-            from crypto_utils import enforce_secure_permissions, protect_data
+            from crypto_utils import protect_data
 
             token = secrets.token_urlsafe(32)
-            self.shutdown_token = token
-            self.shutdown_token_used = False
+            persisted_ok = False
             try:
                 self._ensure_runtime_state_dir()
                 protected = protect_data(token, "shutdown_token")
                 # R6: Atomic 0o600 creation - avoid window with default perms.
-                _write_atomic_restricted(self.token_file, json.dumps(protected))
+                _write_atomic_restricted(self.token_file, json.dumps(protected, allow_nan=False))
                 self.logger.info("Session shutdown token generated and secured.")
+                persisted_ok = True
                 # M30: the replacement token is now durable — only now may the
                 # used-marker be cleared. On write failure the marker survives
                 # and keeps blocking the previously consumed token.
                 if was_used:
                     try:
                         self.used_marker.unlink(missing_ok=True)
+                        self._legacy_used_marker.unlink(missing_ok=True)
                     except OSError:
+                        persisted_ok = False
                         self.logger.warning(
                             "Failed to clear used shutdown-token marker after rotation; "
                             "the previously consumed token stays blocked."
                         )
             except Exception as exc:
                 self.logger.error("Failed to write shutdown token file: %s", exc)
+            self.shutdown_token = token
+            self.shutdown_token_used = False
+            self._ephemeral_fallback_active = not persisted_ok
             return self.shutdown_token
 
     def _migrate_single_legacy_file(self, legacy_path, target_path) -> None:
@@ -219,12 +225,14 @@ class ShutdownTokenManager:
         token and the used-marker are migrated so a previously-consumed token
         is not silently re-validated.
         """
+        # Migrate the used-marker BEFORE the token file so a partial failure
+        # cannot leave the migrated token active without its consumed marker.
         try:
-            self._migrate_single_legacy_file(self._legacy_token_file, self.token_file)
+            self._migrate_single_legacy_file(self._legacy_used_marker, self.used_marker)
         except OSError:
             pass
         try:
-            self._migrate_single_legacy_file(self._legacy_used_marker, self.used_marker)
+            self._migrate_single_legacy_file(self._legacy_token_file, self.token_file)
         except OSError:
             pass
 
@@ -261,6 +269,7 @@ class ShutdownTokenManager:
                 self.logger.error("Failed to persist shutdown token consumption")
                 return False
             self.shutdown_token_used = True
+            self._ephemeral_fallback_active = False
             return True
 
     def _persist_used_marker(self) -> bool:
@@ -317,6 +326,7 @@ class ShutdownTokenManager:
                 self.logger.error("Failed to persist shutdown token consumption")
                 return False
             self.shutdown_token_used = True
+            self._ephemeral_fallback_active = False
             return True
 
     def rotate_shutdown_token(self):
@@ -350,7 +360,7 @@ class ShutdownTokenManager:
                 raise RuntimeError("Failed to read current shutdown token state") from exc
             try:
                 protected = protect_data(new_token, "shutdown_token")
-                _write_atomic_restricted(self.token_file, json.dumps(protected))
+                _write_atomic_restricted(self.token_file, json.dumps(protected, allow_nan=False))
                 try:
                     self.used_marker.unlink(missing_ok=True)
                 except OSError:
@@ -361,6 +371,7 @@ class ShutdownTokenManager:
                     pass
                 self.shutdown_token = new_token
                 self.shutdown_token_used = False
+                self._ephemeral_fallback_active = False
                 self.logger.info("New shutdown token generated after consumption.")
             except Exception as exc:
                 self.logger.error("Failed to write new shutdown token: %s", exc)

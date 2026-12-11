@@ -466,6 +466,7 @@
             ? data.previous_close
             : null;
         let yfPrevClose = incomingPrevClose;
+        let hasResolvedFromState = false;
         let resolvedDeltaChange = data.change;
         let resolvedDeltaPct = data.change_percent;
         let foundStock = null;
@@ -506,7 +507,8 @@
               effectiveChange = roundChange(diff, symbol, itemMarket);
               effectivePct = roundPercent((diff / itemPrevClose) * 100);
             }
-            if (!yfPrevClose && itemPrevClose) {
+            if (!hasResolvedFromState && itemPrevClose) {
+              hasResolvedFromState = true;
               yfPrevClose = itemPrevClose;
               resolvedDeltaChange = effectiveChange;
               resolvedDeltaPct = effectivePct;

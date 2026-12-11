@@ -86,9 +86,9 @@
       if (!savedAiPortfoliosLoaded && !savedAiPortfoliosLoading) {
         loadSavedAiPortfolios();
       }
-      if (!currentAiPortfolio) {
+      if (!currentAiPortfolio && AI_PORTFOLIO_PRESET_IDS.has(activeAiPreset)) {
         loadAiPortfolio(activeAiPreset);
-      } else {
+      } else if (currentAiPortfolio) {
         renderAiPortfolio(currentAiPortfolio);
       }
     };
@@ -553,8 +553,11 @@
       refreshSavedAiPortfolios();
     } catch (err) {
       console.error("deleteSavedAiPortfolio error:", err);
-      setSavedAiPortfolioStatus("保存済みテーマの削除に失敗しました。");
-      showAiPortfolioFailure("保存済みテーマの削除に失敗しました");
+      const reason = err?.message || "保存済みテーマの削除に失敗しました。";
+      setSavedAiPortfolioStatus(reason);
+      showAiPortfolioFailure(
+        err?.message || "保存済みテーマの削除に失敗しました",
+      );
     } finally {
       deletingSavedAiPortfolioIds.delete(targetId);
       renderSavedAiPortfolios();
@@ -964,7 +967,9 @@
       }
     } catch (err) {
       console.error("saveAiPortfolio error:", err);
-      showAiPortfolioFailure("カスタムテーマの保存に失敗しました");
+      showAiPortfolioFailure(
+        err?.message || "カスタムテーマの保存に失敗しました",
+      );
     }
   }
 
@@ -973,23 +978,36 @@
       const sanitizedItems = (Array.isArray(items) ? items : []).map((item) => {
         if (!item || typeof item !== "object") return item;
         const itemCopy = { ...item };
-        const targetNum = Number(itemCopy.target_price);
-        if (
-          itemCopy.target_price === null ||
-          itemCopy.target_price === undefined ||
-          !Number.isFinite(targetNum) ||
-          targetNum <= 0
-        ) {
+        const rawTarget = itemCopy.target_price;
+        const targetNum =
+          rawTarget === null ||
+          rawTarget === undefined ||
+          rawTarget === "" ||
+          typeof rawTarget === "boolean"
+            ? NaN
+            : Number(rawTarget);
+        if (!Number.isFinite(targetNum) || targetNum <= 0) {
           itemCopy.target_price = 100.0;
+        } else {
+          itemCopy.target_price = targetNum;
         }
         // バックエンドの連続バリデーションは 0 < weight_pct <= 100 を要求
-        // (schemas/ai_portfolio.py copy_bad_weight_range)。0%/不正値の1銘柄が
+        // (schemas/ai_portfolio.py copy_bad_weight_range)。0%/不正値/booleanの1銘柄が
         // バッチ全体を400にしないよう、クライアント側で正の既定値へ補正する。
-        const weightNum = Number(itemCopy.weight_pct);
+        const rawWeight = itemCopy.weight_pct;
+        const weightNum =
+          rawWeight === null ||
+          rawWeight === undefined ||
+          rawWeight === "" ||
+          typeof rawWeight === "boolean"
+            ? NaN
+            : Number(rawWeight);
         if (!Number.isFinite(weightNum) || weightNum <= 0) {
           itemCopy.weight_pct = 20.0;
         } else if (weightNum > 100) {
           itemCopy.weight_pct = 100.0;
+        } else {
+          itemCopy.weight_pct = weightNum;
         }
         return itemCopy;
       });
@@ -1928,7 +1946,12 @@
       cleanupAiPortfolioResources();
       destroyAiPortfolioCharts();
     });
-    window.addEventListener("pagehide", cleanupAiPortfolioResources);
+    window.addEventListener("pagehide", (event) => {
+      cleanupAiPortfolioResources();
+      if (!event?.persisted) {
+        destroyAiPortfolioCharts();
+      }
+    });
     window.addEventListener("pageshow", (event) => {
       if (!event?.persisted) return;
       savedAiPortfoliosLoading = false;

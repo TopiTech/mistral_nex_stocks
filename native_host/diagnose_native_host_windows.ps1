@@ -19,13 +19,29 @@ foreach ($subKey in (Get-SubKeys -BrowserName $Browser -Name $HostName)) {
   }
   try {
     $manifest = $raw | ConvertFrom-Json
-    Write-Host "Name          : $($manifest.name)"
-    Write-Host "Type          : $($manifest.type)"
-    Write-Host "Path          : $($manifest.path)"
-    Write-Host "Origins       : $($manifest.allowed_origins -join ', ')"
-    $resolvedPath = if ([System.IO.Path]::IsPathRooted($manifest.path)) { $manifest.path } else { Join-Path (Split-Path $manifestPath -Parent) $manifest.path }
-    Write-Host "Resolved path : $resolvedPath"
-    Write-Host "Path exists   : $(Test-Path -LiteralPath $resolvedPath -PathType Leaf)"
+    $getManifestProp = {
+      param($Obj, [string]$PropName)
+      if ($null -eq $Obj) { return $null }
+      $prop = $Obj.PSObject.Properties[$PropName]
+      if ($null -ne $prop) { return $prop.Value }
+      return $null
+    }
+    $manifestName = & $getManifestProp $manifest 'name'
+    $manifestType = & $getManifestProp $manifest 'type'
+    $manifestExecPath = & $getManifestProp $manifest 'path'
+    $manifestOrigins = & $getManifestProp $manifest 'allowed_origins'
+    Write-Host "Name          : $manifestName"
+    Write-Host "Type          : $manifestType"
+    Write-Host "Path          : $manifestExecPath"
+    Write-Host "Origins       : $(@($manifestOrigins) -join ', ')"
+    if ($manifestExecPath) {
+      $resolvedPath = if ([System.IO.Path]::IsPathRooted([string]$manifestExecPath)) { [string]$manifestExecPath } else { Join-Path (Split-Path $manifestPath -Parent) ([string]$manifestExecPath) }
+      Write-Host "Resolved path : $resolvedPath"
+      Write-Host "Path exists   : $(Test-Path -LiteralPath $resolvedPath -PathType Leaf)"
+    } else {
+      Write-Host "Resolved path : (missing 'path' field)" -ForegroundColor Yellow
+      Write-Host "Path exists   : False"
+    }
   } catch {
     Write-Host "JSON parse    : FAILED ($($_.Exception.Message))" -ForegroundColor Red
   }

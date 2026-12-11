@@ -115,7 +115,7 @@ def _extract_tavily_status_code(exc: BaseException | None) -> int | None:
     if status is None:
         status = getattr(exc, "status_code", None)
     try:
-        return int(status) if status is not None else None
+        return int(status) if status is not None and not isinstance(status, bool) else None
     except (TypeError, ValueError):
         return None
 
@@ -172,12 +172,10 @@ def _tavily_request_retryable(exc: BaseException) -> bool:
     if status is None:
         # tavily-python exposes the HTTP status directly on TavilyError.
         status = getattr(exc, "status_code", None)
-    if status is not None:
-        return status in (429, 500, 502, 503, 504)
+    if status is not None and not isinstance(status, bool):
+        return status in (500, 502, 503, 504)
     msg = str(exc).lower()
-    if "timeout" in msg or "timed out" in msg or "connection" in msg:
-        return True
-    return "429" in msg or "too many requests" in msg or "rate limit" in msg
+    return "timeout" in msg or "timed out" in msg or "connection" in msg
 
 
 @retry(

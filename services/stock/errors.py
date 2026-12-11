@@ -90,7 +90,7 @@ def _is_yfinance_rate_limit_error(exc: Exception) -> bool:
         if callable(body_callable):
             try:
                 payload = body_callable()
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, OSError, RuntimeError, AttributeError):
                 payload = None
             if isinstance(payload, dict):
                 code = payload.get("code") or (payload.get("finance") or {}).get("error", {}).get(
@@ -98,7 +98,7 @@ def _is_yfinance_rate_limit_error(exc: Exception) -> bool:
                 )
                 if code in (401, 402, 403, 429, 439, "401", "402", "403", "429", "439"):
                     return True
-    except (AttributeError, ValueError, TypeError):
+    except (AttributeError, ValueError, TypeError, RuntimeError):
         pass
 
     return "ratelimit" in exc_name

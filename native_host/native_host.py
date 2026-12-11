@@ -700,7 +700,14 @@ def _posix_executable_path_is_trusted(path: str) -> bool:
         st = os.stat(path)
     except OSError:
         return False
-    if st.st_mode & 0o002:
+
+    def _uid_is_untrusted(st_obj: object) -> bool:
+        uid = getattr(st_obj, "st_uid", None)
+        return isinstance(uid, int) and not isinstance(uid, bool) and uid != 0
+
+    # Reject group- or world-writable executables (0o022) and non-root ownership
+    # when st_uid is present on real POSIX stat results.
+    if (st.st_mode & 0o022) or _uid_is_untrusted(st):
         return False
     cur = os.path.dirname(os.path.abspath(path))
     while cur:
@@ -708,7 +715,7 @@ def _posix_executable_path_is_trusted(path: str) -> bool:
             cur_st = os.stat(cur)
         except OSError:
             return False
-        if cur_st.st_mode & 0o002:
+        if (cur_st.st_mode & 0o022) or _uid_is_untrusted(cur_st):
             return False
         parent = os.path.dirname(cur)
         if parent == cur:
@@ -768,7 +775,7 @@ def _get_posix_ancestor_process_names(
                     resolved_name = ""
                 if resolved_name:
                     ancestors.append(resolved_name)
-                elif not exe_resolved_untrusted:
+                elif not exe_resolved_untrusted and not enforce_path_trust:
                     cmdline_file = proc_path / str(ppid) / "cmdline"
                     if cmdline_file.exists():
                         try:
@@ -1919,6 +1926,13 @@ def main():
                 if not is_backend_healthy_once():
                     send_message({"ok": False, "error": "Backend is not running"})
                     continue
+                if get_backend_verification is not None:
+                    try:
+                        if get_backend_verification() is False:
+                            send_message({"ok": False, "error": "Backend process verification failed"})
+                            continue
+                    except Exception:
+                        pass
                 # R1: Prefer the per-user runtime-state copy and fall back to
                 # a legacy project-root copy so older backend installations
                 # keep working after this native host update.
@@ -2099,6 +2113,13 @@ def main():
                 if not is_backend_healthy_once():
                     send_message({"ok": False, "error": "Backend is not running"})
                     continue
+                if get_backend_verification is not None:
+                    try:
+                        if get_backend_verification() is False:
+                            send_message({"ok": False, "error": "Backend process verification failed"})
+                            continue
+                    except Exception:
+                        pass
                 try:
                     from credential_manager import get_or_create_extension_api_token
 

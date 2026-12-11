@@ -29,7 +29,7 @@ from constants import (
     YFINANCE_SHORT_CACHE_TTL,
 )
 from session_manager import yf_session_manager
-from utils.normalization import finite_float, is_bool_like
+from utils.normalization import finite_float, is_bool_like, is_jp_stock_code
 
 logger = logging.getLogger("backend")
 
@@ -390,6 +390,12 @@ class MarketDataState:
                     target["timeout_streak"] = 0
                     target["probing"] = False
                     target["probing_since"] = 0.0
+                elif target.get("status") == "OPEN":
+                    existing_until = finite_float(target.get("open_until"), 0.0) or 0.0
+                    target["open_until"] = max(existing_until, now + open_sec)
+                    target["timeout_streak"] = 0
+                    target["probing"] = False
+                    target["probing_since"] = 0.0
                 else:
                     target["timeout_streak"] = (target.get("timeout_streak") or 0) + 1
                     if target["timeout_streak"] >= threshold:
@@ -677,9 +683,22 @@ class MarketDataState:
 
     @staticmethod
     def _symbol_cache_variants(symbol: str) -> tuple[str, ...]:
-        if symbol.endswith(".T") and len(symbol) > 2:
-            return (symbol, symbol[:-2])
-        return (symbol, f"{symbol}.T")
+        norm = symbol.strip().upper()
+        if not norm:
+            return ()
+        if norm.endswith(".T") and len(norm) > 2:
+            bare = norm[:-2]
+            if symbol != norm:
+                return (norm, bare, symbol)
+            return (norm, bare)
+        if is_jp_stock_code(norm):
+            qualified = f"{norm}.T"
+            if symbol != norm:
+                return (norm, qualified, symbol)
+            return (norm, qualified)
+        if symbol != norm:
+            return (norm, symbol)
+        return (norm,)
 
     def clear_previous_close_cache(self, symbol: str | None = None) -> None:
         """Drop one symbol or the whole previous-close cache."""
@@ -714,13 +733,13 @@ class MarketDataState:
         """Return the cached volume for *symbol* without sse_data_lock."""
         if not symbol:
             return None
+        variants = self._symbol_cache_variants(symbol)
         with self.yfinance_volume_cache_lock:
-            value = self.yfinance_volume_cache.get(symbol)
-            if value is not None:
-                return value
-            if symbol.endswith(".T"):
-                return self.yfinance_volume_cache.get(symbol[:-2])
-            return self.yfinance_volume_cache.get(f"{symbol}.T")
+            for variant in variants:
+                value = self.yfinance_volume_cache.get(variant)
+                if value is not None:
+                    return value
+        return None
 
     def clear_volume_cache(self, symbol: str | None = None) -> None:
         """Drop one symbol or the whole volume cache."""
@@ -735,8 +754,8 @@ class MarketDataState:
         """
         Record a yfinance 429/401/402/439 with graduated exponential backoff.
 
-        Backoff progression (default 30s initial, 2x multiplier):
-          streak 1 = 30s, streak 2 = 60s, ..., streak 5 = 480s (capped at 600s)
+        Backoff progression (default 15s initial, 2x multiplier):
+          streak 1 = 15s, streak 2 = 30s, ..., streak 5 = 240s (capped at 600s)
 
         If the server supplied a ``Retry-After`` hint (via ``retry_after``), the
         effective backoff is the larger of the graduated value and that hint, so we

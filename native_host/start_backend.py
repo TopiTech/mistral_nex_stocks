@@ -234,11 +234,46 @@ def _pid_is_backend_process(pid: int) -> bool | None:
         return None
     if not cmdline:
         return False
-    for arg in cmdline:
+    expected_app_resolved = (
+        Path(APP).resolve()
+        if isinstance(APP, (str, os.PathLike))
+        else None
+    )
+    expected_app_norm = (
+        os.path.normcase(str(expected_app_resolved))
+        if expected_app_resolved is not None
+        else None
+    )
+    proc_cwd: str | None = None
+    proc_cwd_checked = False
+    for idx, arg in enumerate(cmdline):
+        if idx == 0 and len(cmdline) > 1:
+            continue
         try:
-            if Path(arg).name.lower() == "app.py":
+            arg_path = Path(arg)
+            if arg_path.name.lower() != "app.py":
+                continue
+            if expected_app_norm is None:
                 return True
-        except (TypeError, ValueError):
+            if arg_path.is_absolute():
+                candidate = arg_path.resolve()
+            else:
+                if not proc_cwd_checked:
+                    proc_cwd_checked = True
+                    try:
+                        raw_cwd = proc.cwd()
+                        if isinstance(raw_cwd, str) and raw_cwd:
+                            proc_cwd = raw_cwd
+                    except psutil.NoSuchProcess:
+                        return False
+                    except (psutil.AccessDenied, OSError):
+                        return None
+                if not proc_cwd:
+                    return False
+                candidate = (Path(proc_cwd) / arg_path).resolve()
+            if os.path.normcase(str(candidate)) == expected_app_norm:
+                return True
+        except (TypeError, ValueError, OSError):
             continue
     return False
 
@@ -295,6 +330,7 @@ def get_backend_verification(port: int | None = None) -> bool | None:
     except (psutil.AccessDenied, OSError):
         return None
     unknown_owner = False
+    saw_matching_port = False
     for connection in connections:
         local = getattr(connection, "laddr", None)
         if local is None or getattr(local, "port", None) != target_port:
@@ -306,6 +342,7 @@ def get_backend_verification(port: int | None = None) -> bool | None:
             and str(status).upper() != "LISTEN"
         ):
             continue
+        saw_matching_port = True
         connection_pid = getattr(connection, "pid", None)
         if connection_pid is None:
             unknown_owner = True
@@ -329,7 +366,9 @@ def get_backend_verification(port: int | None = None) -> bool | None:
             connection_pid, pid
         ) and _pid_is_backend_process(connection_pid) is True:
             return True
-    return None if unknown_owner else False
+    if unknown_owner or (stale_pid and not saw_matching_port):
+        return None
+    return False
 
 
 def wait_for_backend_ready(timeout_sec: float = 20.0) -> bool:  # 個人利用向けに最適化
@@ -438,7 +477,13 @@ def _startup_lock():
         import errno as _errno
         import fcntl  # pylint: disable=import-error
 
-        with STARTUP_LOCK_FILE.open("a+", encoding="utf-8") as lock_handle:
+        _lock_fd = os.open(str(STARTUP_LOCK_FILE), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            lock_handle = os.fdopen(_lock_fd, "a+", encoding="utf-8")
+        except Exception:
+            os.close(_lock_fd)
+            raise
+        with lock_handle:
             # A-2 (DATA-4 twin): bounded LOCK_EX|LOCK_NB retries with OSError
             # on budget exhaustion — same failure class the Windows LK_LOCK
             # timeout already produces, so native_host's handler covers both.

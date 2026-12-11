@@ -354,12 +354,12 @@ def _migrate_legacy_user_stocks() -> bool:
 
             # Legacy files were plaintext.  Never copy them into the active store:
             # convert the complete payload to the current Fernet envelope first.
-            encoded = json.dumps(data, ensure_ascii=False, indent=2)
+            encoded = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False)
             master_key = config_store.get_or_create_master_key()
             protected = protect_data(encoded, key_name="user_stocks", master_key=master_key)
             config_store._ensure_runtime_dir()
             target.parent.mkdir(parents=True, exist_ok=True)
-            content = json.dumps(protected, ensure_ascii=False, indent=2)
+            content = json.dumps(protected, ensure_ascii=False, indent=2, allow_nan=False)
 
             lock_file = target.with_suffix(".lock")
             lock_fd = _acquire_exclusive_lock_fd(lock_file)
@@ -387,15 +387,15 @@ def _migrate_legacy_user_stocks() -> bool:
                         fd = os.open(
                             str(tmp_target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
                         )
-                        with safe_fdopen(fd, "w", encoding="utf-8") as f:
-                            f.write(content)
-                            f.flush()
-                            try:
-                                os.fsync(f.fileno())
-                            except OSError:
-                                pass
                     finally:
                         os.umask(old_umask)
+                with safe_fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(content)
+                    f.flush()
+                    try:
+                        os.fsync(f.fileno())
+                    except OSError:
+                        pass
             for attempt in range(4):
                 try:
                     os.replace(tmp_target, target)
@@ -541,9 +541,15 @@ def _locked_read_user_stocks(lock_file: Path):
     return _USER_STOCKS_READ_FAILED
 
 
-def _mark_user_stocks_load_failure(reason: str) -> None:
+def _mark_user_stocks_load_failure(reason: str, start_rev: int | None = None) -> None:
     """Preserve the current portfolio and prevent a later destructive save."""
-    app_state.market.user_stocks_load_error = True
+    with app_state.market.user_stocks_lock:
+        if start_rev is not None and (
+            getattr(app_state.market, "user_stocks_save_pending", 0) > 0
+            or app_state.market.user_stocks_rev != start_rev
+        ):
+            return
+        app_state.market.user_stocks_load_error = True
     try:
         _backup_unreadable_user_stocks()
     except OSError as backup_exc:
@@ -605,6 +611,7 @@ def load_user_stocks(force=False):
                 "Failed to migrate legacy user_stocks.json; refusing to treat it as empty."
             )
         return
+    start_rev: int | None = None
     try:
         # Check revision/pending state under user_stocks_lock, then release the
         # lock before cross-process file lock waits, keyring/Fernet I/O, and
@@ -636,11 +643,9 @@ def load_user_stocks(force=False):
                     raw_data = _USER_STOCKS_READ_FAILED
 
         if raw_data is _USER_STOCKS_READ_FAILED:
-            if (
-                getattr(app_state.market, "user_stocks_save_pending", 0) == 0
-                and app_state.market.user_stocks_rev == start_rev
-            ):
-                _mark_user_stocks_load_failure("Failed to read or parse user_stocks.json.")
+            _mark_user_stocks_load_failure(
+                "Failed to read or parse user_stocks.json.", start_rev=start_rev
+            )
             return
 
         if isinstance(raw_data, dict) and "scheme" in raw_data and "value" in raw_data:
@@ -652,38 +657,23 @@ def load_user_stocks(force=False):
                 try:
                     data = json.loads(unprotected)
                 except json.JSONDecodeError:
-                    if (
-                        getattr(app_state.market, "user_stocks_save_pending", 0) == 0
-                        and app_state.market.user_stocks_rev == start_rev
-                    ):
-                        _mark_user_stocks_load_failure(
-                            "Decrypted user_stocks.json contains invalid JSON."
-                        )
+                    _mark_user_stocks_load_failure(
+                        "Decrypted user_stocks.json contains invalid JSON.", start_rev=start_rev
+                    )
                     return
             else:
-                # Decryption failed: DO NOT reset the in-memory lists to {}.
-                # Wiping them would let a later save_user_stocks() persist an
-                # empty set over the (backed-up) on-disk data, causing
-                # irreversible loss of the user's portfolio. Instead we keep
-                # the current in-memory state, flag the error, and abort the
-                # load so the on-disk data remains recoverable.
-                if (
-                    getattr(app_state.market, "user_stocks_save_pending", 0) == 0
-                    and app_state.market.user_stocks_rev == start_rev
-                ):
-                    _mark_user_stocks_load_failure(
-                        "Failed to decrypt user_stocks.json (master key / keyring mismatch?)."
-                    )
+                _mark_user_stocks_load_failure(
+                    "Failed to decrypt user_stocks.json (master key / keyring mismatch?).",
+                    start_rev=start_rev,
+                )
                 return
         else:
             data = raw_data
 
         if not isinstance(data, dict):
-            if (
-                getattr(app_state.market, "user_stocks_save_pending", 0) == 0
-                and app_state.market.user_stocks_rev == start_rev
-            ):
-                _mark_user_stocks_load_failure("user_stocks.json root value must be a JSON object.")
+            _mark_user_stocks_load_failure(
+                "user_stocks.json root value must be a JSON object.", start_rev=start_rev
+            )
             return
 
         # A malformed section must not be normalized to {}: doing so would
@@ -694,14 +684,11 @@ def load_user_stocks(force=False):
             if section in data and not isinstance(data.get(section), dict)
         ]
         if invalid_sections:
-            if (
-                getattr(app_state.market, "user_stocks_save_pending", 0) == 0
-                and app_state.market.user_stocks_rev == start_rev
-            ):
-                _mark_user_stocks_load_failure(
-                    "user_stocks.json contains non-object portfolio sections: "
-                    + ", ".join(invalid_sections)
-                )
+            _mark_user_stocks_load_failure(
+                "user_stocks.json contains non-object portfolio sections: "
+                + ", ".join(invalid_sections),
+                start_rev=start_rev,
+            )
             return
 
         us = data.get("us", {})
@@ -744,15 +731,9 @@ def load_user_stocks(force=False):
         except Exception as exc:
             logger.debug("Failed registering loaded symbols with RealtimeMarketEngine: %s", exc)
     except Exception as exc:
-        # U-01: this handler is the only thing that arms the destructive-save
-        # guard (``user_stocks_load_error``). Narrowing it to
-        # ``(OSError, json.JSONDecodeError)`` let ``RuntimeError`` from
-        # ``get_or_create_master_key()`` (undecodable key, missing keyring,
-        # production without MNS_MASTER_KEY) and crypto ``InvalidToken`` escape
-        # unmarked, so the next ``save_user_stocks()`` overwrote a recoverable
-        # encrypted portfolio with the empty in-memory state. Any failure to
-        # load must fail closed, so the breadth here is deliberate.
-        _mark_user_stocks_load_failure(f"Failed to load user stocks: {exc}")
+        _mark_user_stocks_load_failure(
+            f"Failed to load user stocks: {exc}", start_rev=start_rev
+        )
 
 
 def _rotate_user_stocks_backups(directory: Path, limit: int = 5) -> None:
@@ -950,16 +931,16 @@ def _write_user_stocks_with_lock(
                 with restrictive_umask_lock():
                     old_umask = os.umask(0o077)
                     try:
-                        fd = os.open(str(tmp_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                        with safe_fdopen(fd, "w", encoding="utf-8") as f:
-                            f.write(data_encoded)
-                            f.flush()
-                            try:
-                                os.fsync(f.fileno())
-                            except OSError:
-                                pass
+                        fd = os.open(str(tmp_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                     finally:
                         os.umask(old_umask)
+                with safe_fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(data_encoded)
+                    f.flush()
+                    try:
+                        os.fsync(f.fileno())
+                    except OSError:
+                        pass
                 # Promote inside the lock (no TOCTOU window).
                 _replace_user_stocks_with_retry(tmp_file, target_file)
                 o_dir = getattr(os, "O_DIRECTORY", None)
@@ -1066,7 +1047,7 @@ def save_user_stocks():
 
             # Data snapshot completed; release user_stocks_lock during slow serialization,
             # encryption, and filesystem disk I/O (fsync)
-            encoded = json.dumps(data, ensure_ascii=False, indent=2)
+            encoded = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False)
             _master_key = config_store.get_or_create_master_key()
             protected = protect_data(encoded, key_name="user_stocks", master_key=_master_key)
 
@@ -1074,7 +1055,7 @@ def save_user_stocks():
             # The tmp file is unique per call (uuid) so concurrent writers never
             # clobber each other's buffer, and os.replace(tmp -> final) is done
             # INSIDE the lock inside _write_user_stocks_with_lock (no TOCTOU window).
-            encoded_data = json.dumps(protected, ensure_ascii=False, indent=2)
+            encoded_data = json.dumps(protected, ensure_ascii=False, indent=2, allow_nan=False)
             import uuid
 
             user_stocks_path = _get_user_stocks_path()

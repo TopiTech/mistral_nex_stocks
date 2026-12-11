@@ -279,12 +279,20 @@ select {
     filter 0.16s ease,
     box-shadow 0.16s ease;
 }
-.save-prompt-btn:hover,
-#save-prompt-btn:hover,
-#save-alpha-btn:hover {
+.save-prompt-btn:hover:not(:disabled),
+#save-prompt-btn:hover:not(:disabled),
+#save-alpha-btn:hover:not(:disabled) {
   transform: translateY(-1px);
   filter: brightness(1.08);
   box-shadow: 0 4px 14px rgba(59, 130, 246, 0.35);
+}
+.save-prompt-btn:disabled,
+#save-prompt-btn:disabled,
+#save-alpha-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
 }
 #prompt-save-status,
 #alpha-save-status {
@@ -1033,7 +1041,7 @@ select {
 }
 
 .provider-toggle-label input[type="radio"]:checked + .provider-toggle-card {
-  border-color: var(--accent, #00f2fe);
+  border-color: var(--primary, #3b82f6);
   background: rgba(0, 242, 254, 0.08);
   box-shadow:
     0 0 20px rgba(0, 242, 254, 0.2),

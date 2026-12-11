@@ -17,7 +17,12 @@ from credential_manager import (
     is_openai_provider,
     is_preview_api_key,
 )
-from services.ai_service import ProviderAPIError, call_mistral_chat, is_mistral_error
+from services.ai_service import (
+    ProviderAPIError,
+    call_mistral_chat,
+    is_mistral_error,
+    repair_news_json_with_llm,
+)
 from services.news_formatter import NewsFormatter
 from services.search_service import (
     _determine_search_strategy,
@@ -32,7 +37,12 @@ from utils.caching import (
 from utils.text_utils import sanitize_cdata
 from utils.text_utils import wrap_cdata as _wrap_cdata
 from utils.threading import DaemonThreadPoolExecutor
-from utils.validators import NewsSummaryModel, normalize_chat_parse_payload
+from utils.validators import (
+    NewsSummaryModel,
+    _is_chat_content_failure,
+    extract_chat_content,
+    normalize_chat_parse_payload,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -368,15 +378,38 @@ class NewsService:
                     details=err_info if isinstance(err_info, dict) else {},
                 )
 
+            def _section_text(raw: object) -> str:
+                if raw is None:
+                    return ""
+                if isinstance(raw, str):
+                    return raw
+                return NewsFormatter._coerce_news_section_text(raw)
+
             try:
                 # D-3: 共通パースヘルパーで dict/parsed/文字列JSON を正規化
                 payload = normalize_chat_parse_payload(combined_res)
                 if isinstance(payload, dict):
                     return {
-                        "us": str(payload.get("us") or ""),
-                        "jp": str(payload.get("jp") or ""),
-                        "trends": str(payload.get("trends") or ""),
+                        "us": _section_text(payload.get("us")),
+                        "jp": _section_text(payload.get("jp")),
+                        "trends": _section_text(payload.get("trends")),
                     }
+                raw_content = extract_chat_content(combined_res, preserve_for_history=False)
+                if (
+                    isinstance(raw_content, str)
+                    and raw_content.strip()
+                    and not _is_chat_content_failure(raw_content)
+                    and raw_content.strip() != "{}"
+                ):
+                    repaired, _ = repair_news_json_with_llm(api_key, raw_content)
+                    if isinstance(repaired, dict) and any(
+                        str(repaired.get(k) or "").strip() for k in ("us", "jp", "trends")
+                    ):
+                        return {
+                            "us": _section_text(repaired.get("us")),
+                            "jp": _section_text(repaired.get("jp")),
+                            "trends": _section_text(repaired.get("trends")),
+                        }
                 logger.warning(
                     "News bundle structured payload was empty or non-dict. combined_res type=%s",
                     type(combined_res).__name__,

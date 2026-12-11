@@ -13,6 +13,9 @@ import threading
 import time
 import weakref
 from typing import Any, ClassVar
+from urllib.parse import quote
+
+import requests as _requests_mod
 
 from credential_manager import get_alphavantage_api_key
 from services.nikkei225jp_parser import (
@@ -44,6 +47,22 @@ except ImportError:
     BeautifulSoup = None
 
 logger = logging.getLogger(__name__)
+_ORIG_REQUESTS_GET = _requests_mod.get
+
+
+def _positive_number(val: Any) -> float | None:
+    num = _finite_number(val)
+    return num if num is not None and num > 0 else None
+
+
+def _parse_first_price_number(raw_val: Any) -> float | None:
+    if raw_val is None or is_bool_like(raw_val):
+        return None
+    m = re.search(r"(\d[\d,]*(?:\.\d+)*)", str(raw_val))
+    if not m:
+        return None
+    num = _finite_number(m.group(1).replace(",", ""))
+    return num if num is not None and num > 0 else None
 
 
 def _nested_dict(mapping: Any, *keys: str) -> dict[str, Any]:
@@ -230,6 +249,54 @@ class AlphaVantageProvider(BaseFallbackProvider):
         # though those origins are healthy. Keep the cooldown provider-local.
         self._blocked_until = 0.0
         self._block_lock = threading.Lock()
+        self._local = threading.local()
+        self._sessions_lock = threading.Lock()
+        self._all_sessions: weakref.WeakSet[Any] = weakref.WeakSet()
+        self._session_epoch = 0
+
+    def _get_requests_session(self) -> Any:
+        with self._sessions_lock:
+            current_epoch = self._session_epoch
+            local_sess = getattr(self._local, "session", None)
+            local_epoch = getattr(self._local, "session_epoch", None)
+            if local_sess is not None and local_epoch != current_epoch:
+                self._local.session = None
+                self._local.session_epoch = None
+                local_sess = None
+        if local_sess is None:
+            created = _requests_mod.Session()
+            close_orphan = False
+            with self._sessions_lock:
+                if self._session_epoch != current_epoch:
+                    close_orphan = True
+                else:
+                    try:
+                        self._all_sessions.add(created)
+                    except TypeError:
+                        pass
+                    self._local.session = created
+                    self._local.session_epoch = current_epoch
+                    local_sess = created
+            if close_orphan:
+                try:
+                    created.close()
+                except Exception:
+                    pass
+                return _requests_mod
+        return local_sess
+
+    def close(self) -> None:
+        with self._sessions_lock:
+            sessions = list(self._all_sessions)
+            self._all_sessions.clear()
+            self._session_epoch += 1
+        for sess in sessions:
+            try:
+                sess.close()
+            except Exception:
+                pass
+        self._local.session = None
+        self._local.session_epoch = None
 
     def _is_locally_blocked(self) -> bool:
         with self._block_lock:
@@ -262,7 +329,14 @@ class AlphaVantageProvider(BaseFallbackProvider):
         params = {"function": "GLOBAL_QUOTE", "symbol": av_symbol, "apikey": api_key}
         resp: requests.Response | None = None
         try:
-            resp = requests.get(self._base_url, params=params, timeout=10.0)
+            if requests.get is _ORIG_REQUESTS_GET:
+                resp = self._get_requests_session().get(
+                    self._base_url, params=params, timeout=10.0
+                )
+            else:
+                resp = requests.get(self._base_url, params=params, timeout=10.0)
+            if resp is None:
+                return None
             if resp.status_code != 200:
                 status = (
                     resp.status_code
@@ -326,10 +400,10 @@ class AlphaVantageProvider(BaseFallbackProvider):
             # providers already return None for exactly this reason; the
             # downstream payload and services tolerate None (no change
             # rendered until real data arrives).
-            prev_close = _finite_number(quote.get("08. previous close"))
-            open_num = _finite_number(quote.get("02. open"))
-            high_num = _finite_number(quote.get("03. high"))
-            low_num = _finite_number(quote.get("04. low"))
+            prev_close = _positive_number(quote.get("08. previous close"))
+            open_num = _positive_number(quote.get("02. open"))
+            high_num = _positive_number(quote.get("03. high"))
+            low_num = _positive_number(quote.get("04. low"))
 
             return {
                 "symbol": symbol,
@@ -407,7 +481,7 @@ class YahooWebScraperProvider(_CurlCffiSessionProvider):
         if not client:
             return None
 
-        url = f"https://finance.yahoo.com/quote/{symbol}/"
+        url = f"https://finance.yahoo.com/quote/{quote(symbol, safe='')}/"
         resp: Any = None
         try:
             resp = (
@@ -498,7 +572,7 @@ class YahooWebScraperProvider(_CurlCffiSessionProvider):
 
             def _quote_float(field: str, default: float | None) -> float | None:
                 raw = _extract_fmt(field)
-                num = _finite_number(raw) if raw is not None else None
+                num = _positive_number(raw) if raw is not None else None
                 return num if num is not None else default
 
             def _quote_int(field: str, default: int = 0) -> int:
@@ -618,16 +692,19 @@ class YahooJPScraperProvider(_CurlCffiSessionProvider):
     def get_latest_quote(self, symbol: str) -> dict | None:
         if _is_scraper_blocked():
             return None
-        from utils.normalization import is_valid_symbol
+        from utils.normalization import is_jp_stock_code, is_valid_symbol
 
         if not is_valid_symbol(symbol):
             logger.debug("Yahoo JP scraper rejected invalid symbol: %r", symbol)
+            return None
+        base_symbol = symbol.split(".")[0].strip().upper()
+        if not is_jp_stock_code(base_symbol):
+            logger.debug("Yahoo JP scraper rejected non-JP code: %r", symbol)
             return None
         client, is_session = self._get_client()
         if not client or BeautifulSoup is None:
             return None
 
-        base_symbol = symbol.split(".")[0]
         url = f"https://finance.yahoo.co.jp/quote/{base_symbol}.T"
 
         resp: Any = None
@@ -656,7 +733,7 @@ class YahooJPScraperProvider(_CurlCffiSessionProvider):
                 logger.debug("Yahoo JP scraper could not locate a price for %s", symbol)
                 return None
 
-            price = _finite_number(re.sub(r"[^\d.]", "", str(price_text)))
+            price = _parse_first_price_number(price_text)
             if price is None or not math.isfinite(price) or price <= 0:
                 logger.debug("Yahoo JP scraper parsed non-positive/invalid price for %s: %r", symbol, price_text)
                 return None
@@ -699,6 +776,8 @@ class Nikkei225JPProvider(_CurlCffiSessionProvider):
         self._index_cache: dict[int, list[str]] = {}
         self._index_cache_time: float = 0.0
         self._cache_lock = threading.Lock()
+        self._adr_refresh_lock = threading.Lock()
+        self._index_refresh_lock = threading.Lock()
 
     @staticmethod
     def _report_http_block(resp: Any) -> bool:
@@ -746,37 +825,43 @@ class Nikkei225JPProvider(_CurlCffiSessionProvider):
             if self._adr_cache and (now - self._adr_cache_time) < max_age:
                 return self._adr_cache
 
-        resp: Any = None
-        refreshed = False
-        try:
-            resp = (
-                client.get(self.ADR_ALL_URL, timeout=6.0)
-                if is_session
-                else client.get(self.ADR_ALL_URL, impersonate="chrome120", timeout=6.0)
-            )
-            if self._report_http_block(resp):
-                return self._stale_adr_cache_on_error(max_age)
-            if resp.status_code == 200:
-                text = (
-                    resp.text
-                    if hasattr(resp, "text")
-                    else resp.content.decode("utf-8", errors="replace")
-                )
-                cache = parse_adr_all_js(text)
-                if cache:
-                    with self._cache_lock:
-                        self._adr_cache = cache
-                        self._adr_cache_time = time.time()
-                    refreshed = True
-        except Exception as exc:
-            logger.debug("Nikkei225JPProvider failed fetching _adr_all.js: %s", exc)
-        finally:
-            close_response_quietly(resp)
-
-        if refreshed:
+        with self._adr_refresh_lock:
+            now = time.time()
             with self._cache_lock:
-                return self._adr_cache
-        return self._stale_adr_cache_on_error(max_age)
+                if self._adr_cache and (now - self._adr_cache_time) < max_age:
+                    return self._adr_cache
+
+            resp: Any = None
+            refreshed = False
+            try:
+                resp = (
+                    client.get(self.ADR_ALL_URL, timeout=6.0)
+                    if is_session
+                    else client.get(self.ADR_ALL_URL, impersonate="chrome120", timeout=6.0)
+                )
+                if self._report_http_block(resp):
+                    return self._stale_adr_cache_on_error(max_age)
+                if resp.status_code == 200:
+                    text = (
+                        resp.text
+                        if hasattr(resp, "text")
+                        else resp.content.decode("utf-8", errors="replace")
+                    )
+                    cache = parse_adr_all_js(text)
+                    if cache:
+                        with self._cache_lock:
+                            self._adr_cache = cache
+                            self._adr_cache_time = time.time()
+                        refreshed = True
+            except Exception as exc:
+                logger.debug("Nikkei225JPProvider failed fetching _adr_all.js: %s", exc)
+            finally:
+                close_response_quietly(resp)
+
+            if refreshed:
+                with self._cache_lock:
+                    return self._adr_cache
+            return self._stale_adr_cache_on_error(max_age)
 
     def _refresh_index_cache(
         self, client: Any, is_session: bool, max_age: float = 10.0
@@ -786,59 +871,65 @@ class Nikkei225JPProvider(_CurlCffiSessionProvider):
             if self._index_cache and (now - self._index_cache_time) < max_age:
                 return self._index_cache
 
-        cache: dict[int, list[str]] = {}
-        blocked = False
-        for url in (self.INDEX_MID_URL, self.INDEX_BTM_URL):
-            resp: Any = None
-            try:
-                resp = (
-                    client.get(url, timeout=6.0)
-                    if is_session
-                    else client.get(url, impersonate="chrome120", timeout=6.0)
-                )
-                if self._report_http_block(resp):
-                    blocked = True
-                    break
-                if resp.status_code == 200:
-                    text = (
-                        resp.text
-                        if hasattr(resp, "text")
-                        else resp.content.decode("utf-8", errors="replace")
-                    )
-                    parse_ajax_index_js(text, cache)
-            except Exception as exc:
-                logger.debug("Nikkei225JPProvider failed fetching index %s: %s", url, exc)
-            finally:
-                close_response_quietly(resp)
-
-        if not blocked:
-            resp_ndy: Any = None
-            try:
-                resp_ndy = (
-                    client.get(self.INDEX_NDY_URL, timeout=6.0)
-                    if is_session
-                    else client.get(self.INDEX_NDY_URL, impersonate="chrome120", timeout=6.0)
-                )
-                self._report_http_block(resp_ndy)
-                if resp_ndy.status_code == 200:
-                    text = (
-                        resp_ndy.text
-                        if hasattr(resp_ndy, "text")
-                        else resp_ndy.content.decode("utf-8", errors="replace")
-                    )
-                    parse_ndy_min_js(text, cache)
-            except Exception as exc:
-                logger.debug("Nikkei225JPProvider failed fetching NDY min: %s", exc)
-            finally:
-                close_response_quietly(resp_ndy)
-
-        if cache:
+        with self._index_refresh_lock:
+            now = time.time()
             with self._cache_lock:
-                self._index_cache = cache
-                self._index_cache_time = time.time()
-                return self._index_cache
+                if self._index_cache and (now - self._index_cache_time) < max_age:
+                    return self._index_cache
 
-        return self._stale_index_cache_on_error(max_age)
+            cache: dict[int, list[str]] = {}
+            blocked = False
+            for url in (self.INDEX_MID_URL, self.INDEX_BTM_URL):
+                resp: Any = None
+                try:
+                    resp = (
+                        client.get(url, timeout=6.0)
+                        if is_session
+                        else client.get(url, impersonate="chrome120", timeout=6.0)
+                    )
+                    if self._report_http_block(resp):
+                        blocked = True
+                        break
+                    if resp.status_code == 200:
+                        text = (
+                            resp.text
+                            if hasattr(resp, "text")
+                            else resp.content.decode("utf-8", errors="replace")
+                        )
+                        parse_ajax_index_js(text, cache)
+                except Exception as exc:
+                    logger.debug("Nikkei225JPProvider failed fetching index %s: %s", url, exc)
+                finally:
+                    close_response_quietly(resp)
+
+            if not blocked:
+                resp_ndy: Any = None
+                try:
+                    resp_ndy = (
+                        client.get(self.INDEX_NDY_URL, timeout=6.0)
+                        if is_session
+                        else client.get(self.INDEX_NDY_URL, impersonate="chrome120", timeout=6.0)
+                    )
+                    self._report_http_block(resp_ndy)
+                    if resp_ndy.status_code == 200:
+                        text = (
+                            resp_ndy.text
+                            if hasattr(resp_ndy, "text")
+                            else resp_ndy.content.decode("utf-8", errors="replace")
+                        )
+                        parse_ndy_min_js(text, cache)
+                except Exception as exc:
+                    logger.debug("Nikkei225JPProvider failed fetching NDY min: %s", exc)
+                finally:
+                    close_response_quietly(resp_ndy)
+
+            if cache:
+                with self._cache_lock:
+                    self._index_cache = cache
+                    self._index_cache_time = time.time()
+                    return self._index_cache
+
+            return self._stale_index_cache_on_error(max_age)
 
     def get_latest_quote(self, symbol: str) -> dict | None:
         if _is_scraper_blocked():
@@ -869,8 +960,9 @@ class Nikkei225JPProvider(_CurlCffiSessionProvider):
             return candidate if math.isfinite(candidate) and candidate > 0 else None
 
         # 1. Index / Forex mapping
-        if symbol.startswith("^") or "=" in symbol or symbol in self.INDEX_MAP:
-            code = self.INDEX_MAP.get(symbol)
+        sym_upper = symbol.upper()
+        if sym_upper.startswith("^") or "=" in sym_upper or sym_upper in self.INDEX_MAP:
+            code = self.INDEX_MAP.get(sym_upper)
             if not code:
                 return None
             idx_cache = self._refresh_index_cache(client, is_session)
@@ -898,7 +990,11 @@ class Nikkei225JPProvider(_CurlCffiSessionProvider):
             }
 
         # 2. JP Stock ADR mapping
-        clean_code = symbol.split(".")[0].strip()
+        from utils.normalization import is_jp_stock_code
+
+        clean_code = symbol.split(".")[0].strip().upper()
+        if not is_jp_stock_code(clean_code):
+            return None
         adr_cache = self._refresh_adr_cache(client, is_session)
         parts = adr_cache.get(clean_code)
 
@@ -913,7 +1009,8 @@ class Nikkei225JPProvider(_CurlCffiSessionProvider):
                 )
                 body_html = decode_http_response_text(resp)
                 if not self._report_http_block(resp) and (
-                    resp.status_code == 200 and f'var Sno="{clean_code}"' in body_html
+                    resp.status_code == 200
+                    and f'var sno="{clean_code.lower()}"' in body_html.lower()
                 ):
                     parts = extract_direct_adr_parts(body_html)
                     if not parts:
@@ -952,15 +1049,18 @@ class MinkabuProvider(_CurlCffiSessionProvider):
     def get_latest_quote(self, symbol: str) -> dict | None:
         if _is_scraper_blocked():
             return None
-        from utils.normalization import is_valid_symbol
+        from utils.normalization import is_jp_stock_code, is_valid_symbol
 
         if not is_valid_symbol(symbol):
             logger.debug("Minkabu rejected invalid symbol: %r", symbol)
             return None
+        code = symbol.split(".")[0].strip().upper()
+        if not is_jp_stock_code(code):
+            logger.debug("Minkabu rejected non-JP code: %r", symbol)
+            return None
         client, is_session = self._get_client()
         if not client:
             return None
-        code = symbol.split(".")[0].strip()
         url = f"https://minkabu.jp/stock/{code}"
         resp: Any = None
         try:
@@ -1023,7 +1123,13 @@ class CompositeFallbackProvider:
 
     def close(self) -> None:
         """Close all sub-provider HTTP sessions."""
-        for provider in (self.yahoo_web, self.yahoo_jp, self.nikkei225jp, self.minkabu):
+        for provider in (
+            self.alpha_vantage,
+            self.yahoo_web,
+            self.yahoo_jp,
+            self.nikkei225jp,
+            self.minkabu,
+        ):
             if hasattr(provider, "close"):
                 provider.close()
 
@@ -1050,10 +1156,11 @@ class CompositeFallbackProvider:
             return quote
 
         # For index / forex symbols, try Nikkei225JP then Yahoo Web
+        sym_upper = symbol.upper()
         if (
-            symbol.startswith("^")
-            or "=" in symbol
-            or symbol in Nikkei225JPProvider.INDEX_MAP
+            sym_upper.startswith("^")
+            or "=" in sym_upper
+            or sym_upper in Nikkei225JPProvider.INDEX_MAP
         ):
             if not _budget_remains():
                 return None
@@ -1081,7 +1188,7 @@ class CompositeFallbackProvider:
 
         from utils.normalization import is_jp_stock_code
 
-        if symbol.endswith(".T") or is_jp_stock_code(symbol):
+        if sym_upper.endswith(".T") or is_jp_stock_code(symbol):
             # 1. Yahoo JP Scraper
             if not _budget_remains():
                 return None

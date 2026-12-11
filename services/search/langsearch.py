@@ -1,3 +1,4 @@
+import json
 import logging
 import math
 import os
@@ -58,6 +59,11 @@ def _log_langsearch_retry(retry_state: Any) -> None:
 
 
 _LANGSEARCH_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+_ORIG_CURL_POST = curl_requests.post
+
+
+class _LangSearchDeadlineExceeded(RuntimeError):
+    """Raised when the local LangSearch deadline expires before an HTTP attempt."""
 
 
 def _check_langsearch_response_size(response: Any) -> None:
@@ -91,20 +97,52 @@ def _request_json_post(url, payload, headers, timeout=LANGSEARCH_TIMEOUT):
     Translate transport exceptions back to ``requests`` exceptions to preserve
     this module's public retry/fallback contract.
     """
+    use_bounded_callback = curl_requests.post is _ORIG_CURL_POST
+    body_chunks: list[bytes] = []
+    body_total = 0
+    body_exceeded = False
+
+    def _collect_bounded_chunk(chunk: bytes) -> int:
+        nonlocal body_total, body_exceeded
+        size = len(chunk)
+        body_total += size
+        if body_total > _LANGSEARCH_MAX_RESPONSE_BYTES:
+            body_exceeded = True
+            return 0  # Abort libcurl write immediately upon exceeding cap.
+        body_chunks.append(bytes(chunk))
+        return size
+
     try:
-        response: Any = curl_requests.post(
-            url,
-            json=payload,
-            headers=headers,
-            timeout=timeout,
-            allow_redirects=False,
+        response: Any = (
+            curl_requests.post(
+                url,
+                json=payload,
+                headers=headers,
+                timeout=timeout,
+                allow_redirects=False,
+                content_callback=_collect_bounded_chunk,
+            )
+            if use_bounded_callback
+            else curl_requests.post(
+                url,
+                json=payload,
+                headers=headers,
+                timeout=timeout,
+                allow_redirects=False,
+            )
         )
     except curl_exceptions.Timeout as exc:
         raise requests.Timeout(str(exc)) from exc
     except curl_exceptions.ConnectionError as exc:
         raise requests.ConnectionError(str(exc)) from exc
     except curl_exceptions.RequestException as exc:
+        if body_exceeded:
+            raise requests.RequestException("LangSearch response exceeds size limit") from exc
         raise requests.RequestException(str(exc)) from exc
+
+    if body_exceeded:
+        close_response_quietly(response)
+        raise requests.RequestException("LangSearch response exceeds size limit")
 
     parsed: Any = {}
     try:
@@ -119,10 +157,18 @@ def _request_json_post(url, payload, headers, timeout=LANGSEARCH_TIMEOUT):
                 response=response,
             )
         _check_langsearch_response_size(response)
-        try:
-            parsed = response.json()
-        except (ValueError, TypeError):
-            pass
+        if use_bounded_callback:
+            raw_body = b"".join(body_chunks)
+            if raw_body:
+                try:
+                    parsed = json.loads(raw_body.decode("utf-8", errors="replace"))
+                except (ValueError, TypeError):
+                    pass
+        else:
+            try:
+                parsed = response.json()
+            except (ValueError, TypeError):
+                pass
 
         if not response.ok:
             error_msg = "Unknown LangSearch error"
@@ -188,9 +234,11 @@ def _langsearch_acquire_slot(deadline: float | None = None):
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise requests.Timeout("LangSearch operation deadline exceeded")
+                raise _LangSearchDeadlineExceeded("LangSearch operation deadline exceeded")
             if wait_seconds > remaining:
-                raise RuntimeError("LangSearch operation deadline would expire during cooldown")
+                raise _LangSearchDeadlineExceeded(
+                    "LangSearch operation deadline would expire during cooldown"
+                )
         if wait_seconds > _LANGSEARCH_SLOT_MAX_WAIT_SEC:
             raise RuntimeError(f"LangSearch rate-limit cooldown active ({wait_seconds:.0f}s)")
         app_state.ai.langsearch_next_allowed_ts = (
@@ -217,7 +265,7 @@ def _langsearch_timeout_within(deadline: float) -> tuple[float, float]:
     """Return a requests timeout tuple that fits within the operation deadline."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise requests.Timeout("LangSearch operation deadline exceeded")
+        raise _LangSearchDeadlineExceeded("LangSearch operation deadline exceeded")
 
     # requests applies connect and read values independently. Partition the
     # remaining budget so even a worst-case connect followed by a worst-case
@@ -225,7 +273,7 @@ def _langsearch_timeout_within(deadline: float) -> tuple[float, float]:
     connect_timeout = min(LANGSEARCH_TIMEOUT[0], remaining / 3.0)
     read_timeout = min(LANGSEARCH_TIMEOUT[1], remaining - connect_timeout)
     if connect_timeout <= 0 or read_timeout <= 0:
-        raise requests.Timeout("LangSearch operation deadline exhausted")
+        raise _LangSearchDeadlineExceeded("LangSearch operation deadline exhausted")
     return connect_timeout, read_timeout
 
 
@@ -318,12 +366,12 @@ def _langsearch_post_json(endpoint, payload, headers):
         deadline_token = _LANGSEARCH_SHARED_DEADLINE.set(deadline)
     try:
         if deadline <= time.monotonic():
-            raise RuntimeError("LangSearch operation deadline exceeded")
+            raise _LangSearchDeadlineExceeded("LangSearch operation deadline exceeded")
         try:
             result = _langsearch_post_json_attempt(endpoint, payload, headers, deadline)
             circuit_probe_claimed = False
             return result
-        except _LangSearchCircuitOpenError:
+        except (_LangSearchCircuitOpenError, _LangSearchDeadlineExceeded):
             raise
         except requests.HTTPError as exc:
             response = getattr(exc, "response", None)
@@ -503,8 +551,9 @@ def langsearch_rerank(query, documents, api_key):
     }
 
     # ドキュメントテキストの抽出とサニタイズ。
+    candidates = list(documents[:50])
     doc_texts = []
-    for d in documents[:50]:
+    for d in candidates:
         if isinstance(d, dict):
             text = (d.get("summary") or d.get("title") or "").strip()
         elif isinstance(d, str):
@@ -541,12 +590,19 @@ def langsearch_rerank(query, documents, api_key):
 
         # スコアに基づいてドキュメントをマッピング
         scored_docs: list[dict[str, Any]] = []
+        seen_indices: set[int] = set()
         for result in results:
             if not isinstance(result, dict):
                 continue
             idx = result.get("index")
-            if isinstance(idx, int) and not is_bool_like(idx) and 0 <= idx < len(documents):
-                raw_doc = documents[idx]
+            if (
+                isinstance(idx, int)
+                and not is_bool_like(idx)
+                and 0 <= idx < len(doc_texts)
+                and idx not in seen_indices
+            ):
+                seen_indices.add(idx)
+                raw_doc = candidates[idx]
                 doc: dict[str, Any] = (
                     dict(raw_doc) if isinstance(raw_doc, dict) else {"text": str(raw_doc)}
                 )

@@ -1353,36 +1353,8 @@ input {
 }
 
 /* =============================================
- * Detail Panel (Expand/Collapse)
+ * Detail Panel Inner Container (drawer-hosted)
  * ============================================= */
-.detail-panel {
-  display: grid;
-  grid-template-rows: 0fr;
-  opacity: 0;
-  overflow: hidden;
-  visibility: hidden;
-  /* 閉じているときは高さ0でflex空間を占有しない */
-  max-height: 0;
-  flex-grow: 0;
-  min-width: 0;
-  transition:
-    grid-template-rows 0.35s ease,
-    opacity 0.3s ease,
-    visibility 0.3s,
-    margin 0.3s,
-    max-height 0.35s ease;
-  will-change: max-height, opacity;
-  transform: translateZ(0);
-}
-
-.detail-panel.open {
-  grid-template-rows: 1fr;
-  opacity: 1;
-  visibility: visible;
-  max-height: none;
-  margin-top: 6px;
-  flex-grow: 1;
-}
 
 .detail-inner {
   background: linear-gradient(
@@ -2815,45 +2787,7 @@ input {
   padding: 20px;
 }
 
-#toast-container {
-  position: fixed;
-  right: 20px;
-  bottom: 20px;
-  z-index: var(--z-toast);
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.toast {
-  --toast-accent: #6bb6ff;
-  width: min(420px, calc(100vw - 32px));
-  min-width: 0;
-  overflow-wrap: anywhere;
-  padding: 12px 16px;
-  border-radius: 8px;
-  background: rgba(11, 16, 32, 0.95);
-  border-left: 4px solid var(--toast-accent);
-  color: #fff;
-  font-size: 0.85rem;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
-  opacity: 0;
-  transform: translateX(50px);
-  transition:
-    opacity 0.3s ease,
-    transform 0.3s ease;
-}
-
-.toast.show {
-  opacity: 1;
-  transform: translateX(0);
-}
-
-.toast.hide {
-  opacity: 0;
-  transform: translateX(50px);
-}
-
+/* Shared toast base styles live in colors.css (#toast-container / .toast). */
 @media (max-width: 768px) {
   /* Keep transient feedback above the fixed mobile navigation. */
   #toast-container {
@@ -2893,10 +2827,6 @@ input {
  * Responsive: Tablet (≤900px)
  * ============================================= */
 @media (max-width: 900px) {
-  header {
-    padding-top: 70px;
-  }
-
   .settings-btn,
   .api-status {
     position: static;
@@ -2981,9 +2911,6 @@ input {
   h1 {
     font-size: 1.6rem;
   }
-  header {
-    padding: 15px 10px 10px;
-  }
 
   .bulk-actions {
     flex-wrap: wrap;
@@ -3006,13 +2933,6 @@ input {
  * Responsive: Small Mobile (≤600px) — merged
  * ============================================= */
 @media (max-width: 600px) {
-  header {
-    padding-top: 55px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-  }
-
   h1 {
     font-size: 1.5rem;
     margin-top: 10px;

@@ -1,9 +1,19 @@
+import os
 from pathlib import Path
 
-from flask import Blueprint, current_app, render_template, send_from_directory
+from flask import (
+    Blueprint,
+    current_app,
+    has_request_context,
+    render_template,
+    request,
+    send_from_directory,
+)
 
 from credential_manager import get_api_credential_state, get_model_badge
 from schemas.config import TemplateConfigSchema
+from utils.env_helpers import _env_bool
+from utils.networking import _is_local_request, check_admin_token
 from utils.stock_payload import get_default_symbols
 from utils.validators import DefaultSymbolsSchema
 
@@ -45,17 +55,30 @@ def _get_safe_template_context() -> tuple[dict, dict]:
     return safe_symbols, safe_config
 
 
-def _template_config_for_render(safe_config: dict) -> dict:
+def _is_authorized_page_request() -> bool:
+    """Return True when HTML templates may embed credential/provider metadata."""
+    if not has_request_context():
+        return True
+    admin_token = os.environ.get("MNS_ADMIN_TOKEN", "").strip()
+    allow_remote = _env_bool("MNS_ALLOW_REMOTE_API")
+    if allow_remote or admin_token:
+        provided = (request.headers.get("X-MNS-Admin-Token") or "").strip()
+        return bool(admin_token) and check_admin_token(provided)
+    return _is_local_request(request)
+
+
+def _template_config_for_render(safe_config: dict, *, redacted: bool = False) -> dict:
     """API-8: upgrade the degraded ``{}`` fallback to a typed contract.
 
     On schema failure the context builder returns ``{}`` (pinned contract);
     templates read ``app_config.*`` directly, so rendering that empty dict
     makes /setup and /settings render "no API key configured" wizards even
     when a key exists. This render-boundary helper supplies the minimum
-    template contract plus an additive ``config_error`` flag — booleans and
-    empty defaults only, no secrets can leak.
+    template contract plus an additive ``config_error`` (or
+    ``config_redacted``) flag — booleans and empty defaults only, no secrets
+    or internal endpoints can leak.
     """
-    if safe_config:
+    if safe_config and not redacted:
         return safe_config
     fallback = TemplateConfigSchema(
         has_mistral_api_key=False,
@@ -65,78 +88,91 @@ def _template_config_for_render(safe_config: dict) -> dict:
         mistral_model="",
         is_ai_technical_lines_eligible=False,
     ).model_dump()
-    fallback["config_error"] = True
+    if redacted:
+        fallback["config_redacted"] = True
+    else:
+        fallback["config_error"] = True
     return fallback
+
+
+def _page_render_context() -> tuple[dict, dict, str]:
+    safe_symbols, safe_config = _get_safe_template_context()
+    authorized = _is_authorized_page_request()
+    return (
+        safe_symbols,
+        _template_config_for_render(safe_config, redacted=not authorized),
+        get_model_badge() if authorized else "",
+    )
 
 
 @pages_bp.route("/")
 @pages_bp.route("/setup")
 def setup():
     """セットアップページを表示する"""
-    safe_symbols, safe_config = _get_safe_template_context()
+    safe_symbols, app_config, model_badge = _page_render_context()
     return render_template(
         "setup.html",
-        model_badge=get_model_badge(),
+        model_badge=model_badge,
         default_symbols=safe_symbols,
-        app_config=_template_config_for_render(safe_config),
+        app_config=app_config,
     )
 
 
 @pages_bp.route("/main")
 def main_page():
     """メインページを表示する"""
-    safe_symbols, safe_config = _get_safe_template_context()
+    safe_symbols, app_config, model_badge = _page_render_context()
     return render_template(
         "index.html",
-        model_badge=get_model_badge(),
+        model_badge=model_badge,
         default_symbols=safe_symbols,
-        app_config=_template_config_for_render(safe_config),
+        app_config=app_config,
     )
 
 
 @pages_bp.route("/heatmap")
 def heatmap_page():
     """ヒートマップページを表示する"""
-    safe_symbols, safe_config = _get_safe_template_context()
+    safe_symbols, app_config, model_badge = _page_render_context()
     return render_template(
         "heatmap.html",
-        model_badge=get_model_badge(),
+        model_badge=model_badge,
         default_symbols=safe_symbols,
-        app_config=_template_config_for_render(safe_config),
+        app_config=app_config,
     )
 
 
 @pages_bp.route("/screener")
 def screener_page():
     """簡易スクリーナーページを表示する"""
-    safe_symbols, safe_config = _get_safe_template_context()
+    safe_symbols, app_config, model_badge = _page_render_context()
     return render_template(
         "screener.html",
-        model_badge=get_model_badge(),
+        model_badge=model_badge,
         default_symbols=safe_symbols,
-        app_config=_template_config_for_render(safe_config),
+        app_config=app_config,
     )
 
 
 @pages_bp.route("/settings")
 def settings_page():
     """設定ページを表示する"""
-    safe_symbols, safe_config = _get_safe_template_context()
+    safe_symbols, app_config, model_badge = _page_render_context()
     return render_template(
         "settings.html",
-        model_badge=get_model_badge(),
+        model_badge=model_badge,
         default_symbols=safe_symbols,
-        app_config=_template_config_for_render(safe_config),
+        app_config=app_config,
     )
 
 
 @pages_bp.route("/experimental/orbit")
 def experimental_orbit_page():
     """実験的表示モード「Market Observatory」ページを表示する"""
-    safe_symbols, safe_config = _get_safe_template_context()
+    safe_symbols, app_config, model_badge = _page_render_context()
     return render_template(
         "experimental_orbit.html",
-        model_badge=get_model_badge(),
+        model_badge=model_badge,
         default_symbols=safe_symbols,
-        app_config=_template_config_for_render(safe_config),
+        app_config=app_config,
     )

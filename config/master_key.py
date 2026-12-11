@@ -79,9 +79,12 @@ def get_or_create_master_key() -> str:
     # keyring-provisioned installs fail to start on a production switch. The
     # production env requirement applies only to generation of a new key
     # below, not to reading a stored one.
-    def _stored_master_key_if_present() -> str | None:
-        _cfg = config_store.load_config()
+    def _extract_stored_master_key(_cfg: object) -> str | None:
         if config_store.is_config_corrupted():
+            raise RuntimeError(
+                "Refusing to access or generate mns_master_key while configuration is corrupted."
+            )
+        if config_store.is_config_unreadable(_cfg):
             return None
         if not isinstance(_cfg, dict):
             return None
@@ -95,6 +98,24 @@ def get_or_create_master_key() -> str:
             return _validate_master_key(_key)
         _reject_undecodable_master_key()
         return None
+
+    def _stored_master_key_if_present() -> str | None:
+        _cfg = config_store.load_config()
+        if config_store.is_config_unreadable(_cfg):
+            if config_store.is_config_corrupted():
+                raise RuntimeError(
+                    "Refusing to access or generate mns_master_key while configuration is corrupted."
+                )
+            with config_store._MASTER_KEY_LOCK, config_store._master_key_update_lock():
+                config_store._CONFIG_CACHE["data"] = None
+                config_store._CONFIG_CACHE["key"] = None
+                _cfg = config_store.load_config()
+                if config_store.is_config_unreadable(_cfg):
+                    raise RuntimeError(
+                        "Refusing to access or generate mns_master_key while configuration is corrupted or unreadable."
+                    )
+                return _extract_stored_master_key(_cfg)
+        return _extract_stored_master_key(_cfg)
 
     _stored_key = _stored_master_key_if_present()
     if _stored_key is not None:
@@ -110,13 +131,13 @@ def get_or_create_master_key() -> str:
             "to become unreadable and lost upon next restart. Please set a persistent MNS_MASTER_KEY in your environment."
         )
 
-    from crypto_utils import KEYRING_AVAILABLE, _is_windows
+    from crypto_utils import KEYRING_AVAILABLE
     from utils.env_helpers import _env_bool as _config_store_env_bool
 
     _allow_ephemeral_master = _config_store_env_bool("MNS_ALLOW_EPHEMERAL_MASTER_KEY")
     if (
         not KEYRING_AVAILABLE
-        and not _is_windows()
+        and not config_store._is_windows()
         and os.environ.get("MNS_EPHEMERAL_FALLBACK", "").strip().lower() in ("1", "true", "yes", "on")
         and not _allow_ephemeral_master
     ):
@@ -126,34 +147,6 @@ def get_or_create_master_key() -> str:
             "Generating or using a temporary master key would cause encrypted configurations and portfolio data "
             "to become unreadable and lost upon next restart. Please set a persistent MNS_MASTER_KEY in your environment."
         )
-
-    # Fast path: reading an existing key needs no lock. ``load_config()`` is
-    # already serialized internally and keyed on the file's (mtime_ns, size),
-    # so a concurrent writer is observed without forcing a cache flush. Taking
-    # the exclusive cross-process update lock here (as the generate path must)
-    # serialized every ``user_stocks`` read/write behind one global lock and
-    # re-read config.json on every call (CFG-01).
-    cfg = config_store.load_config()
-    if config_store.is_config_corrupted():
-        raise RuntimeError(
-            "Refusing to access or generate mns_master_key while configuration is corrupted."
-        )
-    if not isinstance(cfg, dict):
-        cfg = {}
-    key_entry = cfg.get("mns_master_key")
-    if key_entry:
-        if not isinstance(key_entry, dict):
-            _reject_undecodable_master_key()
-        key = config_store._decode_secret(key_entry, "mns_master_key")
-        if key:
-            return _validate_master_key(key)
-        # The entry exists but could not be decoded. This is NOT the same as
-        # "no key generated yet": silently generating a new key here would
-        # overwrite mns_master_key and permanently orphan every Fernet-
-        # encrypted value protected with the original key (user_stocks.json,
-        # flask_secret_key, extension_api_token). Fail closed instead of
-        # silently destroying data.
-        _reject_undecodable_master_key()
 
     # The read/generate/write sequence must be serialized inside a process.
     # save_config() already has an OS-level atomic replacement lock, while this

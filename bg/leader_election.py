@@ -367,19 +367,29 @@ def _try_acquire_advisory_file_lock(
             except (OSError, ValueError):
                 pass
             _set_leader_lock_file(None)
+            _set_leader_lock_mode(None)
 
-        lock_path.touch(exist_ok=True)
-        with contextlib.ExitStack() as stack:
-            lock_f = stack.enter_context(open(lock_path, "r+", encoding="utf-8"))
-            lock_handle(lock_f)
-            lock_f.seek(0)
-            lock_f.truncate(0)
-            lock_f.write(str(pid))
-            lock_f.flush()
-            _set_leader_lock_file(lock_f)
-            _set_leader_lock_mode("advisory", lock_path)
-            stack.pop_all()
-            return True
+        for _attempt in range(3):
+            lock_path.touch(exist_ok=True)
+            with contextlib.ExitStack() as stack:
+                lock_f = stack.enter_context(open(lock_path, "r+", encoding="utf-8"))
+                lock_handle(lock_f)
+                fd_stat = os.fstat(lock_f.fileno())
+                try:
+                    path_stat = os.stat(lock_path)
+                except FileNotFoundError:
+                    continue
+                if (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino):
+                    continue
+                lock_f.seek(0)
+                lock_f.truncate(0)
+                lock_f.write(str(pid))
+                lock_f.flush()
+                _set_leader_lock_file(lock_f)
+                _set_leader_lock_mode("advisory", lock_path)
+                stack.pop_all()
+                return True
+        raise OSError("leader lock inode changed during acquisition")
 
 
 def _verify_leader_ownership() -> None:

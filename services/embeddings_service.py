@@ -13,6 +13,7 @@ import math
 import threading
 from typing import Any
 
+import httpx
 from cachetools import LRUCache
 
 logger = logging.getLogger(__name__)
@@ -48,6 +49,7 @@ def get_mistral_embeddings_batch(
     rate-limit slot protection.
     """
     from credential_manager import (
+        get_openai_api_key,
         get_openai_base_url,
         get_openai_embeddings_model,
         is_openai_provider,
@@ -57,12 +59,12 @@ def get_mistral_embeddings_batch(
 
     if not isinstance(texts, (list, tuple)):
         return []
-    if (
-        not texts
-        or not api_key
-        or not isinstance(api_key, str)
-        or is_preview_api_key(api_key)
-    ):
+    if not texts:
+        return []
+    if is_preview_api_key(api_key):
+        return [None] * len(texts)
+    openai_active = is_openai_provider()
+    if not openai_active and (not api_key or not isinstance(api_key, str)):
         return [None] * len(texts)
 
     try:
@@ -71,7 +73,7 @@ def get_mistral_embeddings_batch(
         parsed_batch_size = 32
     effective_batch_size = max(1, parsed_batch_size)
 
-    if is_openai_provider():
+    if openai_active:
         norm_base = normalize_openai_base_url_for_compare(get_openai_base_url() or "")
         base_tag = hashlib.sha256(norm_base.encode("utf-8", errors="ignore")).hexdigest()[:12]
         emb_namespace = f"openai:{base_tag}:{get_openai_embeddings_model()}"
@@ -103,7 +105,6 @@ def get_mistral_embeddings_batch(
 
     from app_state import app_state
     from constants import MISTRAL_MIN_INTERVAL_SEC
-    from credential_manager import get_openai_api_key, is_openai_provider
     from services.ai_service import (
         _acquire_mistral_call_slot_with_reservation,
         _extract_error_payload,
@@ -115,12 +116,17 @@ def get_mistral_embeddings_batch(
         _wait_for_rate_limit_slot,
     )
 
-    if is_openai_provider():
+    if openai_active:
         from services.openai_service import get_openai_embeddings_batch
 
         eff_key = (
             api_key
-            if (api_key and not api_key.startswith("mns-preview"))
+            if (
+                isinstance(api_key, str)
+                and api_key.strip()
+                and not is_preview_api_key(api_key)
+                and not api_key.startswith("mns-preview")
+            )
             else (get_openai_api_key() or "")
         )
         openai_embs = get_openai_embeddings_batch(
@@ -136,14 +142,20 @@ def get_mistral_embeddings_batch(
                     _EMBEDDINGS_CACHE[target_hash] = emb_copy
         return results
 
-    circuit_st = app_state.market.get_circuit_state("mistral")
-    if app_state.market.is_circuit_open("mistral") or circuit_st.get("status") in (
-        "OPEN",
-        "HALF_OPEN",
-    ):
+    def _mistral_circuit_blocked() -> tuple[bool, str]:
+        circuit_st = app_state.market.get_circuit_state("mistral")
+        status_label = str(circuit_st.get("status") or "OPEN")
+        blocked = app_state.market.is_circuit_open("mistral") or status_label in (
+            "OPEN",
+            "HALF_OPEN",
+        )
+        return blocked, status_label
+
+    blocked_pre, status_pre = _mistral_circuit_blocked()
+    if blocked_pre:
         logger.warning(
             "Mistral circuit is open or in recovery (status=%s); skipping batch embedding call.",
-            circuit_st.get("status", "OPEN"),
+            status_pre,
         )
         return results
 
@@ -175,7 +187,17 @@ def get_mistral_embeddings_batch(
             break
 
         try:
-            resp = client.embeddings.create(model="mistral-embed", inputs=chunk_texts)
+            with app_state.ai.mistral_call_semaphore:
+                blocked_chunk, status_chunk = _mistral_circuit_blocked()
+                if blocked_chunk:
+                    _release_mistral_call_slot(reserved_ts)
+                    logger.warning(
+                        "Mistral circuit is open or in recovery (status=%s); "
+                        "returning partial embeddings for the remaining chunks",
+                        status_chunk,
+                    )
+                    break
+                resp = client.embeddings.create(model="mistral-embed", inputs=chunk_texts)
             app_state.market.report_circuit_result("mistral", success=True)
             app_state.ai.reset_mistral_streak()
 
@@ -244,7 +266,7 @@ def get_mistral_embeddings_batch(
                 break
             elif (
                 status_code >= 500
-                or isinstance(exc, TimeoutError)
+                or isinstance(exc, (TimeoutError, ConnectionError, OSError, httpx.TransportError))
                 or "timeout" in str(exc).lower()
                 or "timed out" in str(exc).lower()
                 or "connection" in str(exc).lower()
@@ -319,11 +341,13 @@ def rank_news_by_semantic_relevance(
 
     Uses Delta-Batch Embeddings to calculate all article vectors in a single API call.
     """
-    from credential_manager import is_preview_api_key
+    from credential_manager import is_openai_provider, is_preview_api_key
 
     if not news_items or not isinstance(news_items, list):
         return []
-    if not api_key or not isinstance(api_key, str) or is_preview_api_key(api_key):
+    if is_preview_api_key(api_key):
+        return news_items
+    if not is_openai_provider() and (not api_key or not isinstance(api_key, str)):
         return news_items
 
     query_text = (

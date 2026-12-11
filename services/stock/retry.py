@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import os
 import random
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -49,15 +50,24 @@ def suppress_yfinance_retry_reset() -> None:
     _RETRY_RESET_STATE.suppressed = True
 
 
+def _facade_override(attr: str) -> Any:
+    facade = sys.modules.get("services.stock_provider")
+    return getattr(facade, attr, None) if facade is not None else None
+
+
 def _get_app_state_cached():
     global _cached_app_state
-    if _cached_app_state is None:
-        try:
-            from app_state import app_state
+    if _cached_app_state is not None:
+        return _cached_app_state
+    facade_state = _facade_override("_cached_app_state")
+    if facade_state is not None:
+        return facade_state
+    try:
+        from app_state import app_state
 
-            _cached_app_state = app_state
-        except (ImportError, AttributeError):
-            pass
+        _cached_app_state = app_state
+    except (ImportError, AttributeError):
+        pass
     return _cached_app_state
 
 
@@ -71,6 +81,9 @@ def _get_backoff_base_cached():
     """
     if _cached_backoff_base is not None:
         return _cached_backoff_base
+    facade_backoff = _facade_override("_cached_backoff_base")
+    if facade_backoff is not None:
+        return facade_backoff
     raw_env = os.environ.get("MNS_YFINANCE_RETRY_BACKOFF_BASE", "")
     if raw_env != "":
         from utils.env_helpers import _env_float
@@ -145,8 +158,15 @@ def with_yfinance_retry(
             # tests and runtime configuration are reflected correctly.
             effective_backoff = backoff_factor
             env_backoff = _get_backoff_base_cached()
-            if env_backoff is not None and env_backoff != effective_backoff:
-                effective_backoff = env_backoff
+            if env_backoff is not None:
+                explicit_override = (
+                    _cached_backoff_base is not None
+                    or _facade_override("_cached_backoff_base") is not None
+                    or os.environ.get("MNS_YFINANCE_RETRY_BACKOFF_BASE", "") != ""
+                )
+                effective_backoff = (
+                    env_backoff if explicit_override else max(backoff_factor, env_backoff)
+                )
 
             from utils.env_helpers import _is_testing
 

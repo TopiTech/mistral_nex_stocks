@@ -56,12 +56,65 @@ const jsFiles = [
 // ---------------------------------------------------------------------------
 // 1. No HTML-string or dynamic code-execution sinks (comment-stripped lexer).
 // ---------------------------------------------------------------------------
+const REGEX_PREFIX_KEYWORDS = new Set([
+  "return",
+  "throw",
+  "case",
+  "delete",
+  "void",
+  "typeof",
+  "await",
+  "yield",
+  "else",
+  "do",
+  "in",
+  "instanceof",
+  "of",
+]);
+
+function updateRegexExpectation(code, pos, lastTokenWord, lastNonWsChar) {
+  const ch = code[pos];
+  if (/\s/.test(ch)) {
+    return { lastTokenWord, lastNonWsChar };
+  }
+  if (/[A-Za-z0-9_$]/.test(ch)) {
+    const start = pos;
+    let end = pos + 1;
+    while (end < code.length && /[A-Za-z0-9_$]/.test(code[end])) {
+      end += 1;
+    }
+    return {
+      endPos: end - 1,
+      lastTokenWord: code.slice(start, end),
+      lastNonWsChar: code[end - 1],
+    };
+  }
+  return {
+    lastTokenWord: "",
+    lastNonWsChar: ch,
+  };
+}
+
+function canSlashStartRegex(lastTokenWord, lastNonWsChar) {
+  if (!lastNonWsChar) return true;
+  if (lastTokenWord && REGEX_PREFIX_KEYWORDS.has(lastTokenWord)) return true;
+  if (/[A-Za-z0-9_$)\]]/.test(lastNonWsChar)) return false;
+  return "(=,[!?:;{}+-*&|^~<>%".includes(lastNonWsChar);
+}
+
 function stripJsComments(code) {
   let out = "";
   let inLineComment = false;
   let inBlockComment = false;
   let inString = null;
+  let inRegex = false;
+  let inRegexClass = false;
   let escaped = false;
+  const templateBraceDepths = [];
+  let braceDepth = 0;
+  let lastTokenWord = "";
+  let lastNonWsChar = "";
+
   for (let i = 0; i < code.length; i += 1) {
     const ch = code[i];
     const next = code[i + 1] || "";
@@ -69,16 +122,20 @@ function stripJsComments(code) {
       if (ch === "\n") {
         inLineComment = false;
         out += "\n";
+      } else {
+        out += " ";
       }
       continue;
     }
     if (inBlockComment) {
       if (ch === "*" && next === "/") {
         inBlockComment = false;
-        out += " ";
+        out += "  ";
         i += 1;
       } else if (ch === "\n") {
         out += "\n";
+      } else {
+        out += " ";
       }
       continue;
     }
@@ -87,24 +144,108 @@ function stripJsComments(code) {
       out += ch;
       continue;
     }
+    if (inRegex) {
+      out += ch;
+      if (ch === "\\") {
+        escaped = true;
+      } else if (ch === "[") {
+        inRegexClass = true;
+      } else if (ch === "]" && inRegexClass) {
+        inRegexClass = false;
+      } else if (ch === "/" && !inRegexClass) {
+        inRegex = false;
+        // Consume regex flags such as g/i/m/s/u/y without confusing them for identifiers.
+        while (i + 1 < code.length && /[a-z]/i.test(code[i + 1])) {
+          i += 1;
+          out += code[i];
+        }
+        lastTokenWord = "";
+        lastNonWsChar = ")";
+      }
+      continue;
+    }
     if (inString) {
       out += ch;
-      if (ch === "\\") escaped = true;
-      else if (ch === inString) inString = null;
+      if (ch === "\\") {
+        escaped = true;
+      } else if (inString === "`" && ch === "$" && next === "{") {
+        templateBraceDepths.push(braceDepth);
+        braceDepth += 1;
+        inString = null;
+        out += "{";
+        i += 1;
+        lastTokenWord = "";
+        lastNonWsChar = "{";
+      } else if (ch === inString) {
+        inString = null;
+        lastTokenWord = "";
+        lastNonWsChar = ")";
+      }
       continue;
     }
     if (ch === "/" && next === "/") {
       inLineComment = true;
+      out += "  ";
       i += 1;
       continue;
     }
     if (ch === "/" && next === "*") {
       inBlockComment = true;
+      out += "  ";
       i += 1;
+      continue;
+    }
+    if (ch === "/" && canSlashStartRegex(lastTokenWord, lastNonWsChar)) {
+      inRegex = true;
+      inRegexClass = false;
+      out += ch;
       continue;
     }
     if (ch === '"' || ch === "'" || ch === "`") {
       inString = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === "{") {
+      braceDepth += 1;
+      out += ch;
+      lastTokenWord = "";
+      lastNonWsChar = "{";
+      continue;
+    }
+    if (ch === "}") {
+      braceDepth -= 1;
+      out += ch;
+      if (
+        templateBraceDepths.length > 0 &&
+        braceDepth === templateBraceDepths[templateBraceDepths.length - 1]
+      ) {
+        templateBraceDepths.pop();
+        inString = "`";
+        lastTokenWord = "";
+        lastNonWsChar = "`";
+      } else {
+        lastTokenWord = "";
+        lastNonWsChar = "}";
+      }
+      continue;
+    }
+
+    if (/[A-Za-z0-9_$]/.test(ch)) {
+      const tok = updateRegexExpectation(code, i, lastTokenWord, lastNonWsChar);
+      if (typeof tok.endPos === "number" && tok.endPos >= i) {
+        out += code.slice(i, tok.endPos + 1);
+        i = tok.endPos;
+      } else {
+        out += ch;
+      }
+      lastTokenWord = tok.lastTokenWord;
+      lastNonWsChar = tok.lastNonWsChar;
+      continue;
+    }
+    if (!/\s/.test(ch)) {
+      lastTokenWord = "";
+      lastNonWsChar = ch;
     }
     out += ch;
   }
@@ -118,7 +259,7 @@ const HTML_SINK_PATTERNS = [
   /(?:^|[^\w.$])eval\s*\(/,
   /\bnew\s+Function\s*\(/,
   /\.srcdoc\s*(?:\+?=)/,
-  /^\s*document\.open\s*\(/,
+  /(?:^|[^\w.$])document\s*\.\s*open\s*\(/,
   /(?:^|[\s;.(])location\.(?:assign|replace)\s*\(\s*["'`]\s*javascript:/i,
 ];
 for (const file of jsFiles) {
@@ -223,7 +364,13 @@ function extractBalancedFromOffset(source, openBraceOffset) {
   let inLineCmt = false;
   let inBlkCmt = false;
   let inStr = null;
+  let inRegex = false;
+  let inRegexClass = false;
   let esc = false;
+  const tplBraceDepths = [];
+  let lastTokenWord = "";
+  let lastNonWsChar = "";
+
   for (let i = openBraceOffset; i < source.length; i += 1) {
     const ch = source[i];
     const next = source[i + 1] || "";
@@ -242,9 +389,32 @@ function extractBalancedFromOffset(source, openBraceOffset) {
       esc = false;
       continue;
     }
+    if (inRegex) {
+      if (ch === "\\") esc = true;
+      else if (ch === "[") inRegexClass = true;
+      else if (ch === "]" && inRegexClass) inRegexClass = false;
+      else if (ch === "/" && !inRegexClass) {
+        inRegex = false;
+        while (i + 1 < source.length && /[a-z]/i.test(source[i + 1])) i += 1;
+        lastTokenWord = "";
+        lastNonWsChar = ")";
+      }
+      continue;
+    }
     if (inStr) {
       if (ch === "\\") esc = true;
-      else if (ch === inStr) inStr = null;
+      else if (inStr === "`" && ch === "$" && next === "{") {
+        tplBraceDepths.push(depth);
+        depth += 1;
+        inStr = null;
+        i += 1;
+        lastTokenWord = "";
+        lastNonWsChar = "{";
+      } else if (ch === inStr) {
+        inStr = null;
+        lastTokenWord = "";
+        lastNonWsChar = ")";
+      }
       continue;
     }
     if (ch === "/" && next === "/") {
@@ -257,14 +427,55 @@ function extractBalancedFromOffset(source, openBraceOffset) {
       i += 1;
       continue;
     }
+    if (ch === "/" && canSlashStartRegex(lastTokenWord, lastNonWsChar)) {
+      inRegex = true;
+      inRegexClass = false;
+      continue;
+    }
     if (ch === '"' || ch === "'" || ch === "`") {
       inStr = ch;
       continue;
     }
-    if (ch === "{") depth += 1;
-    else if (ch === "}") {
+    if (ch === "{") {
+      depth += 1;
+      lastTokenWord = "";
+      lastNonWsChar = "{";
+      continue;
+    }
+    if (ch === "}") {
       depth -= 1;
+      if (
+        tplBraceDepths.length > 0 &&
+        depth === tplBraceDepths[tplBraceDepths.length - 1]
+      ) {
+        tplBraceDepths.pop();
+        inStr = "`";
+        lastTokenWord = "";
+        lastNonWsChar = "`";
+        continue;
+      }
       if (depth === 0) return source.slice(openBraceOffset, i + 1);
+      lastTokenWord = "";
+      lastNonWsChar = "}";
+      continue;
+    }
+    if (/[A-Za-z0-9_$]/.test(ch)) {
+      const tok = updateRegexExpectation(
+        source,
+        i,
+        lastTokenWord,
+        lastNonWsChar,
+      );
+      if (typeof tok.endPos === "number" && tok.endPos >= i) {
+        i = tok.endPos;
+      }
+      lastTokenWord = tok.lastTokenWord;
+      lastNonWsChar = tok.lastNonWsChar;
+      continue;
+    }
+    if (!/\s/.test(ch)) {
+      lastTokenWord = "";
+      lastNonWsChar = ch;
     }
   }
   return "";
@@ -356,20 +567,31 @@ for (const file of jsFiles.filter((f) => f.startsWith("chrome_extension/"))) {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Storage JSON.parse is guarded by try/catch.
+// 5. Storage JSON.parse is guarded by an enclosing try/catch block.
 // ---------------------------------------------------------------------------
 const STORAGE_PARSE =
-  /JSON\.parse\(\s*(?:localStorage|sessionStorage|chrome\.storage|window\.localStorage)/;
+  /JSON\.parse\(\s*(?:localStorage|sessionStorage|chrome\.storage|window\.localStorage)/g;
 for (const file of jsFiles) {
-  const lines = read(file).split(/\r?\n/);
-  lines.forEach((line, index) => {
-    if (!STORAGE_PARSE.test(line)) return;
-    checks += 1;
-    const window = lines.slice(Math.max(0, index - 3), index + 1).join("\n");
-    if (!/\btry\s*\{/.test(window)) {
-      fail(`${file}:${index + 1}: storage JSON.parse outside try/catch`);
+  const cleanSource = stripJsComments(read(file));
+  const trySpans = [];
+  for (const tryMatch of cleanSource.matchAll(/\btry\s*\{/g)) {
+    const braceStart = cleanSource.indexOf("{", tryMatch.index);
+    const block = extractBalancedFromOffset(cleanSource, braceStart);
+    if (block) {
+      trySpans.push({ start: braceStart, end: braceStart + block.length });
     }
-  });
+  }
+  for (const match of cleanSource.matchAll(STORAGE_PARSE)) {
+    checks += 1;
+    const pos = match.index;
+    const insideTry = trySpans.some(
+      (span) => span.start < pos && pos < span.end,
+    );
+    if (!insideTry) {
+      const lineNum = cleanSource.slice(0, pos).split("\n").length;
+      fail(`${file}:${lineNum}: storage JSON.parse outside try/catch`);
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -380,7 +602,7 @@ for (const file of jsFiles) {
   const starts = cleanSource.match(/(?<!clear)setInterval\s*\(/g) || [];
   if (starts.length === 0) continue;
   checks += 1;
-  if (!/clearInterval\s*\(/.test(cleanSource)) {
+  if (!/(?<![\w$])clearInterval\s*\(/.test(cleanSource)) {
     fail(
       `${file}: creates ${starts.length} interval(s) but never calls clearInterval`,
     );
@@ -388,7 +610,7 @@ for (const file of jsFiles) {
 }
 
 // ---------------------------------------------------------------------------
-// 7. Post-build policy posture: no remote script without SRI + crossorigin.
+// 7. Post-build policy posture: no remote script/stylesheet without SRI + crossorigin.
 // ---------------------------------------------------------------------------
 for (const file of listFiles("templates")) {
   if (!file.endsWith(".html")) continue;
@@ -404,6 +626,21 @@ for (const file of listFiles("templates")) {
     if (!/\bcrossorigin\s*=\s*["']?anonymous\b/i.test(tag)) {
       fail(
         `${file}: CDN script without crossorigin="anonymous" -> ${tag.trim()}`,
+      );
+    }
+  }
+  const links = source.match(/<link\b[^>]*>/gi) || [];
+  for (const linkTag of links) {
+    if (!/\brel\s*=\s*["']?stylesheet\b/i.test(linkTag)) continue;
+    if (!/\bhref\s*=\s*["']?(?:https?:|\/\/)/i.test(linkTag)) continue;
+    checks += 1;
+    if (!/\bintegrity\s*=\s*["']?sha(?:256|384|512)-/i.test(linkTag)) {
+      fail(`${file}: CDN stylesheet without SRI -> ${linkTag.trim()}`);
+    }
+    checks += 1;
+    if (!/\bcrossorigin\s*=\s*["']?anonymous\b/i.test(linkTag)) {
+      fail(
+        `${file}: CDN stylesheet without crossorigin="anonymous" -> ${linkTag.trim()}`,
       );
     }
   }

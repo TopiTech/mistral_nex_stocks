@@ -105,8 +105,23 @@ def _warm_payload_cache_from_disk(*, sync_current: bool = False) -> None:
                 except OSError:
                     mtime = 0.0
 
-                if mtime != 0.0 and _state._last_loaded_mtimes.get(key) == mtime:
-                    continue
+                with _state._last_loaded_mtimes_lock:
+                    prev_mtime = _state._last_loaded_mtimes.get(key)
+                if mtime != 0.0 and prev_mtime == mtime:
+                    with app_state.cache.sse_data_lock:
+                        cur_list = (
+                            app_state.market.target_stocks_cache.get(market)
+                            if isinstance(app_state.market.target_stocks_cache, dict)
+                            else None
+                        )
+                        has_valid_entry = isinstance(cur_list, list) and any(
+                            isinstance(it, dict)
+                            and it.get("symbol") == symbol
+                            and it.get("price") not in (None, "", "--")
+                            for it in cur_list
+                        )
+                    if has_valid_entry:
+                        continue
 
                 cached = app_state.payload_disk_cache.get(key, ignore_ttl=True)
                 if cached and isinstance(cached, dict) and cached.get("symbol"):
@@ -126,7 +141,8 @@ def _warm_payload_cache_from_disk(*, sync_current: bool = False) -> None:
                             target_list.append(cached)
                         app_state.market.target_stocks_cache[market] = target_list
 
-                    _state._last_loaded_mtimes[key] = mtime
+                    with _state._last_loaded_mtimes_lock:
+                        _state._last_loaded_mtimes[key] = mtime
                     warmed += 1
 
             # Prune removed symbols from target_stocks_cache (and current_stocks_cache
@@ -185,15 +201,16 @@ def _warm_payload_cache_from_disk(*, sync_current: bool = False) -> None:
         # R17-13: prune mtimes for symbols no longer in the watchlist across all
         # markets and bound the dict so churn cannot grow it unboundedly.
         if expected_keys:
-            pruned_mtimes = {
-                k: v
-                for k, v in list(_state._last_loaded_mtimes.items())[
-                    -_state._LAST_LOADED_MTIMES_MAX :
-                ]
-                if k in expected_keys
-            }
-            _state._last_loaded_mtimes.clear()
-            _state._last_loaded_mtimes.update(pruned_mtimes)
+            with _state._last_loaded_mtimes_lock:
+                pruned_mtimes = {
+                    k: v
+                    for k, v in list(_state._last_loaded_mtimes.items())[
+                        -_state._LAST_LOADED_MTIMES_MAX :
+                    ]
+                    if k in expected_keys
+                }
+                _state._last_loaded_mtimes.clear()
+                _state._last_loaded_mtimes.update(pruned_mtimes)
         if warmed_indices or warmed > 0 or pruned_any:
             inval_fn = _get_app_bg_attr(
                 "_invalidate_sse_payload_cache", _invalidate_sse_payload_cache
@@ -499,8 +516,11 @@ def _update_indices_data(
         sym = item.get("symbol")
         if sym in header_mapping:
             h_key = header_mapping[sym]
+            item_price = item.get("price")
+            if item_price in (None, "", "--"):
+                continue
             new_header_data[h_key] = {
-                "price": item.get("price"),
+                "price": item_price,
                 "change": item.get("change"),
                 # M23 (2026-11-07 review): a legitimate rounded 0.0 percent is
                 # falsy — the `or` fallback coerced it to None and the header
@@ -553,7 +573,11 @@ def _update_indices_data(
                 )
                 fetch_fn = _get_app_bg_attr("fetch_index_data", fetch_index_data)
                 res = fetch_fn(key, sym)
-                if res and res[1]:
+                if (
+                    res
+                    and isinstance(res[1], dict)
+                    and res[1].get("price") not in (None, "", "--")
+                ):
                     new_header_data[key] = res[1]
             except (
                 RequestException,
@@ -565,6 +589,11 @@ def _update_indices_data(
                 YFRateLimitError,
             ) as safety_exc:
                 logger.warning("Safety net failed for %s: %s", key, safety_exc)
+    new_header_data = {
+        k: v
+        for k, v in new_header_data.items()
+        if isinstance(v, dict) and v.get("price") not in (None, "", "--")
+    }
     if new_header_data:
         with app_state.cache.sse_data_lock:
             if _is_stale_sync_generation(sync_generation, allow_zero=True):

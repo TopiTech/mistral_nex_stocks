@@ -430,8 +430,8 @@ class StockDiskCache:
         import hashlib
 
         safe_key = "".join(c if c.isalnum() or c in "-_" else "_" for c in key)
-        safe_key = safe_key[:120]
-        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        safe_key = safe_key[:64]
+        digest = hashlib.sha256(key.encode("utf-8", errors="surrogatepass")).hexdigest()[:32]
         return self._cache_dir / f"{safe_key}_{digest}.json"
 
     def _evict_if_needed(self) -> None:
@@ -584,7 +584,10 @@ class StockDiskCache:
                     # what the ``stored_at`` field exists to prevent.
                     age = _entry_age_seconds(data, path)
                     if not ignore_ttl and age > effective_ttl:
-                        path.unlink(missing_ok=True)
+                        try:
+                            path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                         return None
                     return data.get("value")
                 except (
@@ -799,10 +802,10 @@ class StockDiskCache:
         if not safe_prefix.strip("_"):
             logger.warning("delete_prefix called with non-alphanumeric prefix; ignoring")
             return 0
-        # Mirror ``_entry_path``: the filename keeps at most 120 sanitized
+        # Mirror ``_entry_path``: the filename keeps at most 64 sanitized
         # characters before the digest, so a longer prefix would never match
         # and the call would silently delete nothing.
-        safe_prefix = safe_prefix[:120]
+        safe_prefix = safe_prefix[:64]
         removed = 0
         try:
             with self._lock, self._process_lock():
@@ -826,7 +829,7 @@ class StockDiskCache:
                             payload = json.load(fh)
                         if isinstance(payload, dict) and isinstance(payload.get("key"), str):
                             stored_key = payload["key"]
-                            if len(prefix_str) > 120 or prefix_str.endswith(
+                            if len(prefix_str) > 64 or prefix_str.endswith(
                                 ("_", "-", ".", ":", "/")
                             ):
                                 should_delete = stored_key.startswith(prefix_str)

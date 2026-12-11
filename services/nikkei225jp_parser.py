@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 
 NIKKEI225JP_BASE_URL = "https://nikkei225jp.com/"
@@ -37,7 +38,7 @@ NIKKEI225JP_INDEX_MAP: dict[str, int] = {
 
 _ADR_LINE_RE = re.compile(r'A0\[\w+\]="([^"]+)"')
 _AJAX_INDEX_LINE_RE = re.compile(r'A\[(\d+)\]="([^"]+)"')
-_NDY_MIN_RE = re.compile(r"var NDY(\d+)V=([\d.]+),NDY\1Z=([+-]?[\d.]+);")
+_NDY_MIN_RE = re.compile(r"var NDY(\d+)V=(\d+(?:\.\d+)?),NDY\1Z=([+-]?\d+(?:\.\d+)?);")
 _DIRECT_A0_RE = re.compile(r'var\s+A0\s*=\s*"([^"]+)"')
 
 
@@ -45,8 +46,9 @@ def parse_adr_all_js(text: str) -> dict[str, list[str]]:
     """Parse ``_adr_all.js`` ``A0[...]="..."`` rows keyed by ticker code."""
     cache: dict[str, list[str]] = {}
     for line in text.splitlines():
-        if line.startswith("A0["):
-            match = _ADR_LINE_RE.search(line)
+        stripped = line.lstrip()
+        if stripped.startswith("A0["):
+            match = _ADR_LINE_RE.search(stripped)
             if match:
                 parts = match.group(1).split("_")
                 if len(parts) >= 21:
@@ -72,15 +74,19 @@ def parse_ndy_min_js(text: str, cache: dict[int, list[str]]) -> None:
         if code not in cache:
             price_str = match.group(2)
             change_str = match.group(3)
-            pct_str = "0"
             try:
                 price_val = float(price_str)
                 change_val = float(change_str)
-                prev_close = price_val - change_val
-                if prev_close > 0:
-                    pct_str = f"{(change_val / prev_close) * 100.0:.2f}"
-            except (ValueError, TypeError, ZeroDivisionError):
-                pct_str = "0"
+            except (ValueError, TypeError):
+                continue
+            if not (math.isfinite(price_val) and math.isfinite(change_val)):
+                continue
+            pct_str = "0"
+            prev_close = price_val - change_val
+            if math.isfinite(prev_close) and prev_close > 0:
+                pct_val = (change_val / prev_close) * 100.0
+                if math.isfinite(pct_val):
+                    pct_str = f"{pct_val:.2f}"
             cache[code] = [price_str, change_str, pct_str, "", ""]
 
 

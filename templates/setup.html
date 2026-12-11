@@ -145,8 +145,12 @@
       </div>
 
       <div class="input-group">
-        <label>プリセット設定（ワンクリック適用）</label>
-        <div class="preset-buttons-container">
+        <div class="field-label" id="openaiPresetLabel">プリセット設定（ワンクリック適用）</div>
+        <div
+          class="preset-buttons-container"
+          role="group"
+          aria-labelledby="openaiPresetLabel"
+        >
           <button type="button" class="preset-pill-btn" data-preset="openai">
             OpenAI
           </button>

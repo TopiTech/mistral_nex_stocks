@@ -468,7 +468,7 @@
   }
 
   /* colspan placeholder cells must span visible columns only (8→6) */
-  .screener-table td[colspan="8"] {
+  .screener-table td[data-colspan-full="8"] {
     display: table-cell;
   }
 }

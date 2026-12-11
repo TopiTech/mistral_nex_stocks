@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import importlib.abc
+import importlib.util
+import logging
 import os
 import sys
 import tempfile
@@ -134,7 +137,7 @@ def ensure_manifest_exists():
             / "com.mistral_nex_stocks.host.json.template"
         )
         if template_path.exists():
-            tmp_path = manifest_path.with_suffix(".json.tmp")
+            tmp_path = manifest_path.with_name(f"{manifest_path.name}.{os.getpid()}.tmp")
             try:
                 data = json.loads(template_path.read_text(encoding="utf-8"))
                 data["allowed_origins"] = ["chrome-extension://abcdefghijklmnopqrstuvwxyzabcdef/"]
@@ -155,23 +158,27 @@ def ensure_manifest_exists():
 
 
 @pytest.fixture(scope="session", autouse=True)
-def shutdown_app_state(cleanup_global_executors):
+def cleanup_test_temp_directory():
+    """Ensure test_temp_dir is cleaned up on session completion after executors/logs stop."""
+    yield
+    try:
+        logging.shutdown()
+    except Exception:
+        pass
+    try:
+        test_temp_dir.cleanup()
+    except Exception:
+        pass
+
+
+@pytest.fixture(scope="session", autouse=True)
+def shutdown_app_state(cleanup_global_executors, cleanup_test_temp_directory):
     """Cleanly shut down app_state executors on session finish."""
     yield
     try:
         from app_state import app_state
 
         app_state.shutdown_executors()
-    except Exception:
-        pass
-
-
-@pytest.fixture(scope="session", autouse=True)
-def cleanup_test_temp_directory():
-    """Ensure test_temp_dir is cleaned up on session completion."""
-    yield
-    try:
-        test_temp_dir.cleanup()
     except Exception:
         pass
 
@@ -197,6 +204,50 @@ def isolate_and_restore_environment():
         for base_key, base_val in _BASELINE_TEST_ENV.items():
             if os.environ.get(base_key) != base_val:
                 os.environ[base_key] = base_val
+
+
+_BASELINE_APP_CONFIG: dict[str, Any] | None = None
+
+
+class _BaselineAppCaptureLoader(importlib.abc.Loader):
+    """Wrap the real loader for ``app`` once to snapshot baseline app.config."""
+
+    def __init__(self, inner_loader: Any) -> None:
+        self._inner = inner_loader
+
+    def create_module(self, spec: Any) -> Any:
+        create_fn = getattr(self._inner, "create_module", None)
+        return create_fn(spec) if create_fn is not None else None
+
+    def exec_module(self, module: Any) -> None:
+        global _BASELINE_APP_CONFIG
+        self._inner.exec_module(module)
+        if _BASELINE_APP_CONFIG is None and hasattr(module, "app"):
+            _BASELINE_APP_CONFIG = dict(module.app.config)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class _OneShotAppFinder(importlib.abc.MetaPathFinder):
+    """Intercept the initial ``import app`` without eagerly importing it."""
+
+    def find_spec(self, fullname: str, path: Any, target: Any = None) -> Any:
+        if fullname != "app":
+            return None
+        try:
+            if self in sys.meta_path:
+                sys.meta_path.remove(self)
+            spec = importlib.util.find_spec(fullname)
+            if spec is not None and spec.loader is not None and hasattr(spec.loader, "exec_module"):
+                spec.loader = _BaselineAppCaptureLoader(spec.loader)
+            return spec
+        except Exception:
+            return None
+
+
+if "app" not in sys.modules:
+    sys.meta_path.insert(0, _OneShotAppFinder())
 
 
 @pytest.fixture(autouse=True)
@@ -258,22 +309,24 @@ def reset_app_state():
 
     _clear_persisted_state()
     _app_mod_before = sys.modules.get("app")
-    _saved_app_config = (
-        dict(_app_mod_before.app.config)
-        if _app_mod_before is not None and hasattr(_app_mod_before, "app")
-        else None
-    )
+    if _BASELINE_APP_CONFIG is None and _app_mod_before is not None and hasattr(_app_mod_before, "app"):
+        _saved_app_config: dict[str, Any] | None = dict(_app_mod_before.app.config)
+    elif _app_mod_before is not None and hasattr(_app_mod_before, "app"):
+        _saved_app_config = dict(_app_mod_before.app.config)
+    else:
+        _saved_app_config = _BASELINE_APP_CONFIG
     try:
         yield
     finally:
-        if _saved_app_config is not None:
+        _restore_cfg = _saved_app_config if _saved_app_config is not None else _BASELINE_APP_CONFIG
+        if _restore_cfg is not None:
             _app_mod_after = sys.modules.get("app")
             if _app_mod_after is not None and hasattr(_app_mod_after, "app"):
                 _cfg = _app_mod_after.app.config
                 for _k in list(_cfg.keys()):
-                    if _k not in _saved_app_config:
+                    if _k not in _restore_cfg:
                         _cfg.pop(_k, None)
-                for _k, _v in _saved_app_config.items():
+                for _k, _v in _restore_cfg.items():
                     if _k not in _cfg or _cfg.get(_k) != _v:
                         _cfg[_k] = _v
         _clear_persisted_state()

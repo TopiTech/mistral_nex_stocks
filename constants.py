@@ -108,9 +108,11 @@ MISTRAL_PAID_TIER_MODELS = frozenset(
         "mistral-medium-3.5",
         "mistral-medium-latest",
         "mistral-large-2512",
+        "mistral-large-4-0",
         "mistral-large-2411",
         "mistral-large-3",
         "mistral-large-latest",
+        "mistral-ocr-latest",
         "pixtral-large-latest",
         "pixtral-large-2411",
     }
@@ -255,7 +257,7 @@ YFINANCE_SESSION_IDLE_TTL_SEC = _env_int("MNS_YFINANCE_SESSION_IDLE_TTL_SEC", 36
 # noise and show pure linear interpolation toward the last real snapshot.
 # Note: mode-2 (TradingView realtime) NEVER simulates — it only forwards real
 # producer quotes, so this flag only affects the complementary mode.
-SIMULATE_FLUCTUATION = _env_int("MNS_SIMULATE_FLUCTUATION", 1, 0, 1) == 1
+SIMULATE_FLUCTUATION = _env_bool("MNS_SIMULATE_FLUCTUATION", True)
 
 # ------------------------------
 # Realtime scraper concurrency (Yahoo JP worker loop)

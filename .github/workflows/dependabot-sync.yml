@@ -34,11 +34,16 @@ jobs:
       - name: Update requirements-locked.txt
         shell: bash
         run: |
+          set -euo pipefail
           uv export --locked --no-hashes --no-dev -o requirements-locked.txt
-          if [[ -n $(git status -s requirements-locked.txt) ]]; then
+          if [[ -n $(git status --porcelain -- requirements-locked.txt) ]]; then
+            if [[ -L requirements-locked.txt || ! -f requirements-locked.txt ]]; then
+              echo "Refusing unexpected non-regular requirements-locked.txt" >&2
+              exit 1
+            fi
             git config --global user.name 'github-actions[bot]'
             git config --global user.email 'github-actions[bot]@users.noreply.github.com'
-            git add requirements-locked.txt
+            git add -- requirements-locked.txt
             git commit -m "chore(deps): sync requirements-locked.txt with uv.lock"
             git push
           fi

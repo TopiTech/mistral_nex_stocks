@@ -436,7 +436,11 @@ def resolve_model_target(arg: str):
     # mistral-medium-2604). They must therefore expand BEFORE the
     # supported-verbatim branch, which would otherwise return the raw tag
     # as the display name.
-    pointing_target = MISTRAL_LEGACY_ALIASES.get(raw) if raw.endswith("-latest") else None
+    pointing_target = (
+        MISTRAL_LEGACY_ALIASES.get(raw)
+        if (raw.endswith("-latest") or raw in ("mistral-medium-3.5", "mistral-medium-3-5"))
+        else None
+    )
     if pointing_target:
         match = next((v for v in MISTRAL_MODELS.values() if v.get("name") == pointing_target), None)
         if match:

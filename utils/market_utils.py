@@ -219,8 +219,14 @@ def is_us_market_holiday(target_date: Any = None) -> bool:
 
     year = target_date.year
 
+    new_years_day = dt_date(year, 1, 1)
+    # NYSE Rule 7.2: New Year's Day on Saturday is NOT observed on Dec 31 of prior year;
+    # Sunday Jan 1 is observed on Monday Jan 2.
+    observed_new_years = (
+        dt_date(year, 1, 2) if new_years_day.weekday() == 6 else new_years_day
+    )
     holidays: set[dt_date] = {
-        _us_observed_holiday(year, 1, 1),  # New Year's Day
+        observed_new_years,  # New Year's Day
         dt_date(
             year, 1, _get_nth_weekday_of_month(year, 1, 0, 3)
         ),  # MLK Day: 3rd Monday of January
@@ -240,9 +246,6 @@ def is_us_market_holiday(target_date: Any = None) -> bool:
     }
     if year >= 2022:
         holidays.add(_us_observed_holiday(year, 6, 19))  # Juneteenth (since 2022)
-    # New Year's Day observance can fall on the last trading day of the previous
-    # year (Jan 1 on a Saturday -> closed the preceding Friday).
-    holidays.add(_us_observed_holiday(year + 1, 1, 1))
 
     return target_date in holidays
 

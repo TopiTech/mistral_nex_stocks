@@ -213,19 +213,6 @@ def fetch_history_sync_impl(symbol, market, period, interval="auto"):
             with app_state.yfinance_short_cache_lock:
                 app_state.yfinance_short_cache.pop(payload_cache_key, None)
 
-        t = safe_get_ticker(symbol)
-        if not t:
-            is_negative = hasattr(
-                app_state.market, "is_negative_cached_symbol"
-            ) and app_state.market.is_negative_cached_symbol(symbol)
-            is_rate_limited = app_state.market.is_yf_rate_limited()
-            if is_negative or not is_rate_limited:
-                return {
-                    "error": "銘柄情報が取得できませんでした。",
-                    "symbol": symbol,
-                    "transient": not is_negative,
-                }
-
         fetch_interval = requested_interval
         orig_period = period
         orig_interval = requested_interval
@@ -255,6 +242,27 @@ def fetch_history_sync_impl(symbol, market, period, interval="auto"):
         if fetch_interval == "1d" and fetch_period in extended_period_map:
             extended_period = extended_period_map[fetch_period]
 
+        # Short-lived frame cache hit does not need a fresh Ticker handle.
+        warm_frame_key = _history_short_cache_key(symbol, extended_period, fetch_interval)
+        with app_state.yfinance_short_cache_lock:
+            warm_frame = app_state.yfinance_short_cache.get(warm_frame_key)
+        has_warm_frame = isinstance(warm_frame, pd.DataFrame) and not warm_frame.empty
+
+        if not has_warm_frame:
+            t = safe_get_ticker(symbol)
+            if not t:
+                is_negative = hasattr(
+                    app_state.market, "is_negative_cached_symbol"
+                ) and app_state.market.is_negative_cached_symbol(symbol)
+                is_rate_limited = app_state.market.is_yf_rate_limited()
+                if is_negative or not is_rate_limited:
+                    return {
+                        "error": "銘柄情報が取得できませんでした。",
+                        "symbol": symbol,
+                        "transient": not is_negative,
+                    }
+
+        attempted_intervals: set[tuple[str, str]] = {(extended_period, fetch_interval)}
         hist = _history_with_timeout(extended_period, fetch_interval, symbol, market)
 
         # フォールバック 1: 1d/5m または指定足が失敗した場合のフォールバック
@@ -265,12 +273,18 @@ def fetch_history_sync_impl(symbol, market, period, interval="auto"):
                 fetch_period,
                 fetch_interval,
             )
+            attempted_intervals.add(("1d", "1d"))
             hist = _history_with_timeout("1d", "1d", symbol, market)
             fetch_interval = "1d"
 
-        # フォールバック 2: 空またはデータが少なすぎる場合 → 5d/1d を試す
-        if (hist.empty or len(hist) < 1) and fetch_period in ["1d", "5d"]:
+        # フォールバック 2: 空またはデータが少なすぎる場合 → 5d/1d を試す（既試行は除く）
+        if (
+            (hist.empty or len(hist) < 1)
+            and fetch_period in ["1d", "5d"]
+            and ("5d", "1d") not in attempted_intervals
+        ):
             logger.info("%s: trying 5d/1d", symbol)
+            attempted_intervals.add(("5d", "1d"))
             hist = _history_with_timeout("5d", "1d", symbol, market)
             fetch_interval = "1d"
 
@@ -280,20 +294,29 @@ def fetch_history_sync_impl(symbol, market, period, interval="auto"):
             fallback_quote = app_state.fallback_provider.get_latest_quote(symbol)
             if fallback_quote:
                 close_px = _finite_float(fallback_quote.get("regularMarketPrice"), default=None)
-                if close_px is not None:
+                if close_px is not None and close_px > 0:
                     # Scrapers return OHLC=None when unknown (they never fake a
-                    # previous close). A partial bar used to become a bogus
-                    # "0-yen open" candle; the candle writer now drops
-                    # non-finite legs, but substituting the close keeps this
-                    # known-good quote visible. All-or-nothing keeps the candle
-                    # well-formed (H >= max(O, C), L <= min(O, C)).
-                    bar = [
-                        _finite_float(fallback_quote.get("regularMarketOpen"), default=None),
-                        _finite_float(fallback_quote.get("regularMarketDayHigh"), default=None),
-                        _finite_float(fallback_quote.get("regularMarketDayLow"), default=None),
-                    ]
-                    if any(px is None for px in bar):
-                        bar = [close_px, close_px, close_px]
+                    # previous close). Any missing, <=0, or internally
+                    # inconsistent OHLC leg falls back to the close price so a
+                    # valid live price is not discarded by candle validation.
+                    open_px = _finite_float(fallback_quote.get("regularMarketOpen"), default=None)
+                    high_px = _finite_float(fallback_quote.get("regularMarketDayHigh"), default=None)
+                    low_px = _finite_float(fallback_quote.get("regularMarketDayLow"), default=None)
+                    ohlc_valid = (
+                        open_px is not None
+                        and high_px is not None
+                        and low_px is not None
+                        and open_px > 0
+                        and high_px > 0
+                        and low_px > 0
+                        and high_px >= max(open_px, close_px)
+                        and low_px <= min(open_px, close_px)
+                    )
+                    bar = (
+                        [open_px, high_px, low_px] if ohlc_valid else [close_px, close_px, close_px]
+                    )
+                    raw_vol = _finite_float(fallback_quote.get("regularMarketVolume"), default=None)
+                    safe_vol = int(raw_vol) if raw_vol is not None and raw_vol >= 0 else None
                     now_dt = datetime.now(UTC)
                     hist = pd.DataFrame(
                         [
@@ -302,7 +325,7 @@ def fetch_history_sync_impl(symbol, market, period, interval="auto"):
                                 "High": bar[1],
                                 "Low": bar[2],
                                 "Close": close_px,
-                                "Volume": fallback_quote.get("regularMarketVolume"),
+                                "Volume": safe_vol,
                             }
                         ],
                         # tz-aware UTC index: the synthetic candle must anchor to
@@ -425,11 +448,14 @@ def fetch_history_async_task(
 ):
     probe_success = False
     probe_local_overload = False
+    probe_rate_limited = False
     circuit_key = history_circuit_key(symbol, market)
     try:
         res = fetch_history_sync_impl(symbol, market, period, interval=interval)
         if isinstance(res, dict) and res.pop("local_overload", False):
             probe_local_overload = True
+        if isinstance(res, dict) and res.get("error_code") == int(ErrorCode.API_RATE_LIMITED):
+            probe_rate_limited = True
         if isinstance(res, dict) and "error" not in res:
             # Final choke point before both the short-lived and persistent
             # caches: a producer added later cannot persist an invalid candle.
@@ -444,6 +470,8 @@ def fetch_history_async_task(
             else:
                 res = sanitized
         probe_success = isinstance(res, dict) and "error" not in res
+        if not probe_success and app_state.market.is_yf_rate_limited():
+            probe_rate_limited = True
         neg_duration = min(duration, NEGATIVE_CACHE_TTL)
         if isinstance(res, dict) and "error" not in res:
             if neg_duration != duration:
@@ -479,7 +507,7 @@ def fetch_history_async_task(
                     app_state.market.report_circuit_result(
                         "yfinance_history", success=True, symbol=circuit_key
                     )
-                elif probe_local_overload:
+                elif probe_local_overload or probe_rate_limited:
                     app_state.market.release_circuit_probe(
                         "yfinance_history", symbol=circuit_key
                     )

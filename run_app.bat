@@ -12,9 +12,22 @@ uv run --locked python app.py
 exit /b %errorlevel%
 
 :uv_missing
-if "%MNS_ALLOW_UNLOCKED%"=="1" goto fallback
-if /I "%MNS_ALLOW_UNLOCKED%"=="true" goto fallback
-if /I "%MNS_ALLOW_UNLOCKED%"=="yes" goto fallback
+setlocal EnableDelayedExpansion
+set "RAW_ALLOW="
+if defined MNS_ALLOW_UNLOCKED set "RAW_ALLOW=!MNS_ALLOW_UNLOCKED:"=!"
+if "!RAW_ALLOW!"=="1" (
+  endlocal
+  goto fallback
+)
+if /I "!RAW_ALLOW!"=="true" (
+  endlocal
+  goto fallback
+)
+if /I "!RAW_ALLOW!"=="yes" (
+  endlocal
+  goto fallback
+)
+endlocal
 echo [run_app.bat] uv not found. Refusing to start without lockfile.>&2
 echo Install uv or set MNS_ALLOW_UNLOCKED=1 to allow unlocked fallback (not recommended).>&2
 exit /b 1

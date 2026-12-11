@@ -96,6 +96,28 @@ def _is_complete_json_object(path: Path) -> bool:
         return False
 
 
+def _open_restricted_tmp(path: Path) -> int:
+    """Create and open a new temp file with 0o600 permissions under umask lock."""
+    with restrictive_umask_lock():
+        old_umask = os.umask(0o077)
+        try:
+            return os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        finally:
+            os.umask(old_umask)
+
+
+def _replace_with_retry(src: Path, dst: Path, max_retries: int = 5) -> None:
+    """Atomically replace *dst* with *src*, retrying transient Windows PermissionError."""
+    for attempt in range(max_retries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt >= max_retries - 1:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
 def _migrate_legacy_runtime_file(source: Path, target: Path) -> bool:
     """Copy a legacy source-tree file into the runtime directory if needed.
 
@@ -128,18 +150,11 @@ def _migrate_legacy_runtime_file(source: Path, target: Path) -> bool:
                 except OSError:
                     pass
         else:
-            with restrictive_umask_lock():
-                old_umask = os.umask(0o077)
-                try:
-                    fd = os.open(
-                        str(tmp_target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
-                    )
-                finally:
-                    os.umask(old_umask)
-                with safe_fdopen(fd, "wb", encoding=None) as dst, open(source, "rb") as src:
-                    shutil.copyfileobj(src, dst)
-                    dst.flush()
-                    os.fsync(dst.fileno())
+            fd = _open_restricted_tmp(tmp_target)
+            with safe_fdopen(fd, "wb", encoding=None) as dst, open(source, "rb") as src:
+                shutil.copyfileobj(src, dst)
+                dst.flush()
+                os.fsync(dst.fileno())
         try:
             os.link(tmp_target, target)
             published = True
@@ -228,19 +243,14 @@ def _durable_write_json(path: Path, data: dict) -> None:
                 except OSError:
                     pass
         else:
-            with restrictive_umask_lock():
-                old_umask = os.umask(0o077)
+            fd = _open_restricted_tmp(tmp)
+            with safe_fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+                f.flush()
                 try:
-                    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                    with safe_fdopen(fd, "w", encoding="utf-8") as f:
-                        json.dump(data, f, ensure_ascii=False, indent=2)
-                        f.flush()
-                        try:
-                            os.fsync(f.fileno())
-                        except OSError:
-                            pass
-                finally:
-                    os.umask(old_umask)
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
         os.replace(tmp, path)
         if not config_store._is_windows():
             _fsync_directory(path.parent)
@@ -259,19 +269,14 @@ def _durable_write_json(path: Path, data: dict) -> None:
 
 def _safe_write_json(tmp_file: Path, data: dict) -> None:
     """Write JSON data to tmp_file using restrictive permissions (0o600) with fsync."""
-    with restrictive_umask_lock():
-        old_umask = os.umask(0o077)
+    fd = _open_restricted_tmp(tmp_file)
+    with safe_fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.flush()
         try:
-            fd = os.open(str(tmp_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with safe_fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-                f.flush()
-                try:
-                    os.fsync(f.fileno())
-                except OSError:
-                    pass
-        finally:
-            os.umask(old_umask)
+            os.fsync(f.fileno())
+        except OSError:
+            pass
 
 
 def _write_and_replace_with_fcntl_lock(

@@ -58,6 +58,11 @@ _NON_SEARCH_FLAGS = frozenset({
 })
 
 
+_SHORT_VALUE_FLAGS = frozenset(
+    flag[1:] for flag in _VALUE_FLAGS if flag.startswith("-") and not flag.startswith("--") and len(flag) == 2
+)
+
+
 def _tokenize_args(arg_str: str) -> list[str]:
     """Split shell arguments respecting single/double quotes and backslash escapes."""
     tokens: list[str] = []
@@ -136,6 +141,13 @@ def _split_shell_segments(cmd_line: str) -> list[tuple[str, str]]:
             i += 2
             continue
         if ch in ("|", ";", "&", "\n"):
+            # Skip shell redirection sequences containing '&' such as '>&', '<&', '&>', '&>>'
+            if ch == "&":
+                prev_ch = cmd_line[i - 1] if i > 0 else ""
+                next_ch = cmd_line[i + 1] if i + 1 < n else ""
+                if prev_ch in (">", "<") or next_ch == ">":
+                    i += 1
+                    continue
             sep = ch
             if ch in ("|", "&") and i + 1 < n and cmd_line[i + 1] == ch:
                 sep = cmd_line[i : i + 2]
@@ -171,26 +183,23 @@ def _rewrite_rg_segment(segment: str, prev_sep: str = "") -> str:
 
     while i < len(raw_tokens):
         t = raw_tokens[i]
+        # Skip shell redirection operators and their target filenames before or
+        # after '--' so they are never miscounted as positional search paths.
+        if re.match(r"^(?:\d*>&\d+|\d*<&-)$", t):
+            i += 1
+            continue
+        if re.match(r"^(?:\d*>>?|\d*<<?|&>>?)$", t):
+            i += 2
+            continue
+        if re.match(r"^(?:\d*>>?|\d*<<?|&>>?)\S+$", t):
+            i += 1
+            continue
         if end_of_options:
-            if re.match(r"^(?:\d*>>?|\d*<&|\d*>&\d*|<<?)$", t):
-                i += 2 if t in (">", ">>", "<", "2>", "2>>", "&>", "&>>") else 1
-                continue
             positional_args.append(t)
             i += 1
             continue
         if t == "--":
             end_of_options = True
-            i += 1
-            continue
-        # Skip shell redirection operators and their target filenames so they are
-        # never miscounted as positional search paths.
-        if re.match(r"^(?:\d*>&\d+|\d*<&-)$", t):
-            i += 1
-            continue
-        if re.match(r"^(?:\d*>>?|\d*<|&>>?)$", t):
-            i += 2
-            continue
-        if re.match(r"^(?:\d*>>?|\d*<|&>>?)\S+$", t):
             i += 1
             continue
         if t.startswith("-") and t != "-":
@@ -231,6 +240,27 @@ def _rewrite_rg_segment(segment: str, prev_sep: str = "") -> str:
                 continue
             if t in _VALUE_FLAGS:
                 i += 2
+                continue
+            if not t.startswith("--") and len(t) > 2:
+                if "=" in t and t[:2] in _VALUE_FLAGS:
+                    if t[1] in ("e", "f"):
+                        has_regexp_flag = True
+                    elif t[1] == "g":
+                        has_globs = True
+                    i += 1
+                    continue
+                consumed_next = False
+                short_cluster = t[1:]
+                for pos, ch_flag in enumerate(short_cluster):
+                    if ch_flag in ("e", "f"):
+                        has_regexp_flag = True
+                    elif ch_flag == "g":
+                        has_globs = True
+                    if ch_flag in _SHORT_VALUE_FLAGS:
+                        if pos == len(short_cluster) - 1:
+                            consumed_next = True
+                        break
+                i += 2 if consumed_next else 1
                 continue
             i += 1
         else:

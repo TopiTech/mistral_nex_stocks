@@ -374,8 +374,19 @@ function handleUrlSearchParam() {
         if (stock.market && typeof setActiveTab === "function") {
           setActiveTab(stock.market);
         }
-        const searchResults = DOM.get("searchResults");
+        const searchResults = DOM.get("search-results");
         if (searchResults) searchResults.style.display = "none";
+        if (searchInput) {
+          searchInput.setAttribute?.("aria-expanded", "false");
+          searchInput.removeAttribute?.("aria-activedescendant");
+          if (
+            typeof window !== "undefined" &&
+            typeof window.Event === "function" &&
+            typeof searchInput.dispatchEvent === "function"
+          ) {
+            searchInput.dispatchEvent(new window.Event("searchresultschange"));
+          }
+        }
         // The inline detail-panel is permanently hidden by CSS
         // (.detail-panel { display:none !important }); the detail drawer is
         // the real detail UI, so deep links must open the drawer — same path
@@ -922,6 +933,8 @@ function openPortfolioModal(stockKey) {
   const stock = getStockByKey(stockKey);
   if (!stock) return;
   _currentPfStock = stock;
+  const myModalGen = (openPortfolioModal._openGen =
+    (openPortfolioModal._openGen || 0) + 1);
 
   initPortfolioStepButtons();
 
@@ -961,6 +974,7 @@ function openPortfolioModal(stockKey) {
   fxInput?.addEventListener("input", _pfFxRateHandler);
 
   const saveBtn = DOM.get("savePortfolioBtn");
+  saveBtn.disabled = false;
   saveBtn.onclick = async () => {
     saveBtn.disabled = true;
     try {
@@ -1012,6 +1026,9 @@ function openPortfolioModal(stockKey) {
         avg_fx_rate: fxRateParsed.value,
       };
 
+      if (typeof invalidatePendingPortfolioSnapshot === "function") {
+        invalidatePendingPortfolioSnapshot();
+      }
       const res = await csrfFetch("/api/stocks/portfolio", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1027,7 +1044,9 @@ function openPortfolioModal(stockKey) {
             }
           });
         }
-        closeModal("portfolioModal");
+        if (myModalGen === openPortfolioModal._openGen) {
+          closeModal("portfolioModal");
+        }
         // Immediately update local state so portfolio data is not lost
         // when fetchInitialStocks() receives stripped data from GET /api/stocks.
         const market = stock.market;
@@ -1082,7 +1101,9 @@ function openPortfolioModal(stockKey) {
     } catch (_e) {
       showToast("❌ 通信エラー", "#ff7d7d");
     } finally {
-      saveBtn.disabled = false;
+      if (myModalGen === openPortfolioModal._openGen) {
+        saveBtn.disabled = false;
+      }
     }
   };
 }
@@ -1369,6 +1390,7 @@ if (
   const cleanupInitialStocksFetch = () => {
     clearInitialSkeletonWatchdog();
     invalidatePendingInitialStocksFetch();
+    invalidatePendingPortfolioSnapshot();
   };
   window.addEventListener("beforeunload", cleanupInitialStocksFetch);
   window.addEventListener("pagehide", cleanupInitialStocksFetch);

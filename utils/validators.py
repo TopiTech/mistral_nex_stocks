@@ -152,7 +152,7 @@ class ScreenerFilterSchema(ScreenerQueryRequest):
 
     model_config = ConfigDict(str_strip_whitespace=True, allow_inf_nan=False)
 
-    sector: str = ""
+    sector: str = Field(default="", max_length=100)
 
 
 class HeatmapFilterSchema(HeatmapQueryRequest):
@@ -176,6 +176,8 @@ class NewsSummaryModel(BaseModel):
 class StockAnalysis(BaseModel):
     """個別銘柄のAI分析結果用の構造化モデル (2026仕様)"""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     recommendation: str = Field(
         description="Investment recommendation",
         pattern="^(強い買い|買い|中立|売り|強い売り)$",
@@ -194,6 +196,8 @@ class StockAnalysis(BaseModel):
 
 class TechnicalLineItem(BaseModel):
     """テクニカル描画線の個別要素モデル"""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     id: str = Field(description="線の識別子 (例: line_1)")
     type: str = Field(description="線の種類 (support, resistance, trend, breakout)")

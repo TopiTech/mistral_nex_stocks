@@ -29,7 +29,7 @@ FULL_SNAPSHOT_INTERVAL: int = 6
 
 # State tracking for SSE payload caching
 _sse_payload_cache: str = (
-    'data: {"stocks":[],"indices":[],'
+    'data: {"stream_event":"full_snapshot","stocks":{"us":[],"jp":[],"idx":[]},"indices":{},'
     '"is_yfinance_rate_limited":false,'
     '"is_us_market_open":false,"is_jp_market_open":false}\n\n'
 )
@@ -201,7 +201,7 @@ def _raw_announce_current_market_state() -> None:
                 allow_nan=False,
             )
         else:
-            current_gen, cached_gen, cached_yf, cached_us, cached_jp = _snapshot
+            current_gen, _cached_gen, cached_yf, cached_us, cached_jp = _snapshot
             prev_stocks = _get_app_bg_attr("_sse_prev_stocks", _sse_prev_stocks)
             prev_indices = _get_app_bg_attr("_sse_prev_indices", _sse_prev_indices)
             diff = _build_sse_diff(

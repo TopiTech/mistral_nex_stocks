@@ -347,6 +347,7 @@ class APIClient {
       // The timer callback and every early exit below clear it again.
       this._reconnecting = true;
       this.ssePendingReconnectTimeout = setTimeout(() => {
+        this.ssePendingReconnectTimeout = null;
         this._reconnecting = false;
         if (!this._lastSSEParams) return;
         // Resolve a fresh URL (new SSE ticket) on every reconnect so a

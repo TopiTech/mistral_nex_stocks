@@ -136,6 +136,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function switchMarket(market) {
     if (state.currentMarket === market) return;
+    if (typeof hideTooltip === "function") hideTooltip();
     state.currentMarket = market;
     els.toggleUs?.classList.toggle("active", market === "us");
     els.toggleJp?.classList.toggle("active", market === "jp");
@@ -206,6 +207,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function switchViewMode(mode) {
+    if (typeof hideTooltip === "function") hideTooltip();
     if (mode === "2d") {
       clear3DErrorBanner();
     }
@@ -257,6 +259,12 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     } else {
       clear3DErrorBanner();
+      if (state.three.hoveredMesh?.material) {
+        state.three.hoveredMesh.material.emissive.setHex(
+          state.three.hoveredMesh.userData?.origEmissive || 0x000000,
+        );
+      }
+      state.three.hoveredMesh = null;
       state.viewMode = mode;
       els.view2d?.classList.toggle("active", true);
       els.view3d?.classList.toggle("active", false);
@@ -293,6 +301,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function switchSizeMetric(metric) {
     if (state.sizeMetric === metric) return;
+    if (typeof hideTooltip === "function") hideTooltip();
     state.sizeMetric = metric;
     els.sizeMarketCap?.classList.toggle("active", metric === "market_cap");
     els.sizeVolume?.classList.toggle("active", metric === "volume");
@@ -413,6 +422,14 @@ document.addEventListener("DOMContentLoaded", () => {
   // heatmap固有: 不正値はNaNで返す（utils.jsのtoFiniteNumberは0を返す）。
   // グローバルの toFiniteNumber をシャドウしないよう別名を付ける。
   function toFiniteOrNan(value) {
+    if (
+      value === null ||
+      value === undefined ||
+      value === "" ||
+      typeof value === "boolean"
+    ) {
+      return NaN;
+    }
     const number = Number(value);
     return Number.isFinite(number) ? number : NaN;
   }
@@ -440,7 +457,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     return {
       ...stock,
-      price,
+      price: Number.isFinite(price) && price > 0 ? price : null,
       change_percent: Number.isFinite(changePercent) ? changePercent : 0,
       volume,
       market_cap:
@@ -1016,6 +1033,7 @@ document.addEventListener("DOMContentLoaded", () => {
     state.three.controls = controls;
     state.three.raycaster = raycaster;
     state.three.mouse = mouse;
+    state.three.gridHelper = gridHelper;
 
     // Raycasting Events
     const onMouseMove = (event) => {
@@ -1142,6 +1160,14 @@ document.addEventListener("DOMContentLoaded", () => {
     renderer.domElement.addEventListener("keydown", onKeyDown);
     renderer.domElement.addEventListener("mouseleave", hideTooltip);
     renderer.domElement.addEventListener("blur", hideTooltip);
+    state.three.cleanupDomListeners = () => {
+      renderer.domElement.removeEventListener?.("pointerdown", onPointerDown);
+      renderer.domElement.removeEventListener?.("mousemove", onMouseMove);
+      renderer.domElement.removeEventListener?.("click", onClick);
+      renderer.domElement.removeEventListener?.("keydown", onKeyDown);
+      renderer.domElement.removeEventListener?.("mouseleave", hideTooltip);
+      renderer.domElement.removeEventListener?.("blur", hideTooltip);
+    };
 
     start3DAnimation();
     // 初期化が完了してから成功フラグを立てる。途中で例外が発生した場合
@@ -1453,9 +1479,21 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     state.controller?.abort();
     state.controller = null;
+    state.three.cleanupDomListeners?.();
+    state.three.cleanupDomListeners = null;
+    if (state.three.hoveredMesh?.material) {
+      state.three.hoveredMesh.material.emissive.setHex(
+        state.three.hoveredMesh.userData?.origEmissive || 0x000000,
+      );
+    }
     state.three.hoveredMesh = null;
     state.three.controls?.dispose?.();
     state.three.controls = null;
+    if (state.three.gridHelper) {
+      if (state.three.scene) state.three.scene.remove(state.three.gridHelper);
+      disposeObject(state.three.gridHelper);
+      state.three.gridHelper = null;
+    }
     if (state.three.stockMeshes) {
       state.three.stockMeshes.forEach((mesh) => {
         if (state.three.scene) state.three.scene.remove(mesh);
@@ -1467,6 +1505,7 @@ document.addEventListener("DOMContentLoaded", () => {
       state.three.renderer.dispose();
       state.three.renderer = null;
     }
+    els.canvas3d?.replaceChildren?.();
     state.three.scene = null;
     state.three.camera = null;
     state.three.raycaster = null;

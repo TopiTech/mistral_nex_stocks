@@ -466,28 +466,31 @@ class StockHistoryQueryRequest(BaseModel):
     @field_validator("market", mode="before")
     @classmethod
     def _normalize_market_val(cls, v: Any) -> Any:
-        if v is None or v == "":
+        if v is None:
             return "us"
         if isinstance(v, str):
-            return v.strip().lower()
+            stripped = v.strip().lower()
+            return stripped or "us"
         return v
 
     @field_validator("period", mode="before")
     @classmethod
     def _normalize_period_val(cls, v: Any) -> Any:
-        if v is None or v == "":
+        if v is None:
             return DEFAULT_STOCK_HISTORY_PERIOD
         if isinstance(v, str):
-            return v.strip().lower()
+            stripped = v.strip().lower()
+            return stripped or DEFAULT_STOCK_HISTORY_PERIOD
         return v
 
     @field_validator("interval", mode="before")
     @classmethod
     def _normalize_interval_val(cls, v: Any) -> Any:
-        if v is None or v == "":
+        if v is None:
             return None
         if isinstance(v, str):
-            return v.strip().lower()
+            stripped = v.strip().lower()
+            return stripped or None
         return v
 
     @field_validator("symbol", mode="before")
@@ -522,10 +525,11 @@ class StockDetailsQueryRequest(BaseModel):
     @field_validator("market", mode="before")
     @classmethod
     def _normalize_market_val(cls, v: Any) -> Any:
-        if v is None or v == "":
+        if v is None:
             return "us"
         if isinstance(v, str):
-            return v.strip().lower()
+            stripped = v.strip().lower()
+            return stripped or "us"
         return v
 
     @field_validator("symbol", mode="before")

@@ -349,6 +349,8 @@ def load_sdk_agent(
                 instructions=instructions,
             )
 
+    if target.startswith(("ag_", "ag:")):
+        return mistral_agents.Agent.load_from(agent_id=target, api_key=api_key)
     try:
         parsed_uuid = UUID(target)
     except ValueError:

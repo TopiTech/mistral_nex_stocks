@@ -116,6 +116,14 @@
       this.data.stocks = map;
       this.data.stockList = validList;
 
+      const prevConnected = this.data.connectedSymbols || [];
+      const filteredConnected = prevConnected.filter((sym) => map.has(sym));
+      const connectedChanged =
+        filteredConnected.length !== prevConnected.length;
+      if (connectedChanged) {
+        this.data.connectedSymbols = filteredConnected;
+      }
+
       // If no selected symbol or selected symbol not in list, pick the first or top stock
       if (!this.data.selectedSymbol || !map.has(this.data.selectedSymbol)) {
         if (validList.length > 0) {
@@ -131,6 +139,9 @@
       }
 
       this.notify("stocks", validList);
+      if (connectedChanged) {
+        this.notify("connectedSymbols", filteredConnected);
+      }
       // 変更通知の契約: selectedSymbol は実際に変わったときだけ通知する。
       // 毎分の市場データ更新でも無条件に通知していたため、購読側の
       // TemporalController がタイムラプス再生を停止し、履歴の再適用を

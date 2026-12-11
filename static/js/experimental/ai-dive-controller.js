@@ -130,6 +130,17 @@
       });
     }
 
+    suspend() {
+      if (this._abortController) {
+        this._abortController.abort();
+        this._abortController = null;
+      }
+      if (this._newsAbortController) {
+        this._newsAbortController.abort();
+        this._newsAbortController = null;
+      }
+    }
+
     destroy() {
       if (typeof this._unsubState === "function") {
         this._unsubState();
@@ -371,7 +382,7 @@
             ? await global.apiFetch("/api/news", newsReqInit, {
                 showToast: false,
               })
-            : await fetch("/api/news", newsReqInit);
+            : await (global.csrfFetch || fetch)("/api/news", newsReqInit);
           data =
             res && typeof res.json === "function"
               ? await res.json().catch(() => null)

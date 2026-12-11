@@ -197,7 +197,10 @@ def build_heatmap_payload(
     batch_fetch = fetch_batch_fn or fetch_stocks_batch
     items = [(symbol, "", market) for symbol in symbols]
     fetched = batch_fetch(items, lightweight=True)
+    if not isinstance(fetched, list):
+        fetched = []
     results: list[dict[str, Any]] = []
+    seen_symbols: set[str] = set()
 
     for item in fetched:
         if not isinstance(item, dict) or not item:
@@ -233,6 +236,9 @@ def build_heatmap_payload(
         if not isinstance(sym, str) or not sym.strip():
             continue
         sym = sym.strip()
+        if sym in seen_symbols:
+            continue
+        seen_symbols.add(sym)
         name = (
             _first_nonempty_str(item.get("name"), item.get("shortName"), item.get("longName"))
             or PREDEFINED_NAMES.get(sym, sym)
@@ -339,7 +345,7 @@ def build_screener_base_rows(
     for mkt in ("us", "jp"):
         if market_filter != "all" and market_filter != mkt:
             continue
-        for item in stocks_data.get(mkt, []):
+        for item in stocks_data.get(mkt) or []:
             if not isinstance(item, dict) or not item.get("symbol"):
                 continue
             sym = item["symbol"]

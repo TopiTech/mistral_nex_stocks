@@ -9,6 +9,7 @@ sliding-window event replay log used for Last-Event-ID resume.
 import logging
 import queue
 import threading
+import time
 import weakref
 from collections import deque
 from contextlib import contextmanager
@@ -51,7 +52,7 @@ class SseListenerLimiter:
     """
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._reserved = 0
 
     def reserve(self) -> SseListenerReservation | None:
@@ -315,9 +316,7 @@ class SSEEventLog:
         """
         with self._lock:
             self._buffer_for(mode).append((seq, kind, payload))
-            import time as _time
-
-            self._last_used[mode] = _time.time()
+            self._last_used[mode] = time.time()
 
     def emit(self, mode: int, kind: str, payload: Any) -> int:
         """Allocate the next sequence id and record the event atomically.
@@ -333,9 +332,7 @@ class SSEEventLog:
         with self._lock:
             seq = self._next_seq_locked()
             self._buffer_for(mode).append((seq, kind, payload))
-            import time as _time
-
-            self._last_used[mode] = _time.time()
+            self._last_used[mode] = time.time()
             return seq
 
     def contains(self, seq: int, mode: int) -> bool:
@@ -357,11 +354,16 @@ class SSEEventLog:
         """
         if ttl_sec <= 0:
             return
-        stale = [
-            m
-            for m, ts in self._last_used.items()
-            if m != exclude_mode and now - ts > ttl_sec
-        ]
+        stale: list[int] = []
+        for m, ts in list(self._last_used.items()):
+            if m == exclude_mode:
+                continue
+            if now < ts:
+                # Backward wall-clock adjustment: rebase timestamp so idle GC
+                # does not stall until the clock catches back up.
+                self._last_used[m] = now
+            elif now - ts > ttl_sec:
+                stale.append(m)
         for m in stale:
             self._entries.pop(m, None)
             self._last_used.pop(m, None)
@@ -378,13 +380,11 @@ class SSEEventLog:
           * a list of ``(seq, kind, payload)`` tuples otherwise.
         """
         with self._lock:
-            import time as _time
-
             # R2: opportunistically evict deques for modes that have been
             # silent for 5 minutes. This prevents an idle mode-1 deque from
             # leaking forever in a server that only ever uses mode 2, while
             # never evicting the mode currently being replayed.
-            self._gc_idle_modes(_time.time(), ttl_sec=300.0, exclude_mode=mode)
+            self._gc_idle_modes(time.time(), ttl_sec=300.0, exclude_mode=mode)
             head = self._seq
             same_mode = list(self._entries.get(mode, ()))
         if last_id < 0 or last_id > self._SEQ_MASK:

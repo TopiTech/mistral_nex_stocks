@@ -134,6 +134,8 @@ def _normalize_origin(origin: str) -> str:
         return ""
     # Strip trailing slash
     origin = origin.rstrip("/")
+    if origin.lower().startswith("extension://"):
+        origin = "chrome-extension://" + origin[len("extension://") :]
     # Normalize localhost variants (including IPv6 bracket notation)
     replacements = [
         ("://127.0.0.1", "://localhost"),
@@ -573,6 +575,13 @@ def _is_loopback_ip(ip_str: str) -> bool:
     if ip_str.startswith("[") and "]" in ip_str:
         bracket_end = ip_str.index("]")
         inner = ip_str[1:bracket_end]
+        rest = ip_str[bracket_end + 1 :]
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isdigit():
+                return False
+            port_num = int(rest[1:])
+            if port_num < 1 or port_num > 65535:
+                return False
         try:
             addr = ipaddress.ip_address(inner)
             return addr.is_loopback
@@ -624,9 +633,15 @@ def _extract_embedded_ipv4s(addr: ipaddress.IPv6Address) -> list[ipaddress.IPv4A
     teredo = addr.teredo
     if teredo is not None:
         embedded.extend(teredo)
-    if (
+    if addr in _LOCAL_NAT64_NET:
+        packed = addr.packed
+        # RFC 6052 / RFC 8215 prefix lengths /48, /56, /64, and /96
+        embedded.append(ipaddress.IPv4Address(packed[6:8] + packed[9:11]))
+        embedded.append(ipaddress.IPv4Address(packed[7:8] + packed[9:12]))
+        embedded.append(ipaddress.IPv4Address(packed[9:13]))
+        embedded.append(ipaddress.IPv4Address(packed[12:16]))
+    elif (
         addr in _WELL_KNOWN_NAT64_NET
-        or addr in _LOCAL_NAT64_NET
         or addr in _SIIT_TRANSLATED_NET
         or (addr in _IPV4_COMPAT_NET and addr not in (ipaddress.IPv6Address("::"), ipaddress.IPv6Address("::1")))
     ):
@@ -876,9 +891,18 @@ def normalize_chart_image_url(image_data: str) -> tuple[str | None, str | None]:
     if lower_img.startswith("data:"):
         if not lower_img.startswith("data:image/"):
             return None, "サポートされていないデータURI形式です。"
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in clean_img):
+        if "," not in clean_img:
+            return None, "画像データが不正です。"
+        header, b64part = clean_img.split(",", 1)
+        if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in header):
             return None, "画像データに不正な制御文字が含まれています。"
-        return "data:image/" + clean_img[len("data:image/") :], None
+        if any((ord(ch) < 32 and ch not in ("\r", "\n", "\t")) or ord(ch) == 127 for ch in b64part):
+            return None, "画像データに不正な制御文字が含まれています。"
+        clean_b64 = "".join(b64part.split())
+        if not clean_b64:
+            return None, "画像データが不正です。"
+        header_rest = header[len("data:image/") :]
+        return f"data:image/{header_rest},{clean_b64}", None
 
     if lower_img.startswith(("http://", "https://")):
         if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in clean_img):
@@ -909,6 +933,30 @@ def normalize_chart_image_url(image_data: str) -> tuple[str | None, str | None]:
     return f"data:image/png;base64,{clean_b64}", None
 
 
+def _parse_host_header(host: str) -> str | None:
+    """Strictly parse an HTTP Host header into a lowercase hostname, or None if invalid."""
+    if not host or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in host):
+        return None
+    try:
+        parsed = urlsplit(f"http://{host}")
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is not None and port <= 0:
+        return None
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+    ):
+        return None
+    hostname = parsed.hostname
+    return hostname.lower() if hostname else None
+
+
 def _is_local_request(req):
     """Check if the request originates from localhost with 2026 security standards.
 
@@ -932,18 +980,18 @@ def _is_local_request(req):
         # must set X-Forwarded-For correctly. We still refuse to trust a spoofed
         # loopback Host in production.
         _host = (req.headers.get("Host") or "").strip()
-        if _host:
-            try:
-                from urllib.parse import urlsplit
-
-                _parsed_host = (urlsplit(f"http://{_host}").hostname or "").lower()
-            except Exception:
-                return False
-            if is_prod and (
-                _parsed_host in ("localhost", "127.0.0.1", "::1") or _is_loopback_ip(_parsed_host)
-            ):
-                return False
-        return True
+        if not _host:
+            return not is_prod
+        _parsed_host = _parse_host_header(_host)
+        if _parsed_host is None:
+            return False
+        return not (
+            is_prod
+            and (
+                _parsed_host in ("localhost", "127.0.0.1", "::1")
+                or _is_loopback_ip(_parsed_host)
+            )
+        )
 
     environ = getattr(req, "environ", None) or {}
     # The raw socket peer address captured before any proxy rewriting. This is
@@ -976,15 +1024,8 @@ def _is_local_request(req):
     if not host:
         return not proxied
 
-    try:
-        from urllib.parse import urlsplit
-
-        parsed = urlsplit(f"http://{host}")
-        parsed_host = parsed.hostname
-        if not parsed_host:
-            return False
-        parsed_host = parsed_host.lower()
-    except Exception:
+    parsed_host = _parse_host_header(host)
+    if parsed_host is None:
         return False
 
     # In production, do not trust loopback Host headers (e.g. 'localhost')

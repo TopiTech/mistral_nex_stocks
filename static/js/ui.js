@@ -177,6 +177,15 @@ if (
   }
   window.addEventListener("beforeunload", cleanupIntersectionObserver);
   window.addEventListener("pagehide", cleanupIntersectionObserver);
+  window.addEventListener("pageshow", (event) => {
+    if (!event?.persisted) return;
+    const obs = initCardIntersectionObserver();
+    if (obs && typeof document !== "undefined") {
+      document.querySelectorAll(".stock-wrapper").forEach((w) => {
+        obs.observe(w);
+      });
+    }
+  });
 }
 
 // #region Detail Panel Management
@@ -749,10 +758,24 @@ function updateStockUI(wrapper, stock) {
   ) {
     requestAnimationFrame(() => {
       if (wrapper.isConnected === false) return;
+      const currentDrawerEl =
+        typeof document !== "undefined"
+          ? document.getElementById("stock-detail-drawer")
+          : null;
+      const currentDrawerOpen = Boolean(
+        (typeof currentDrawerActiveWrapper !== "undefined" &&
+          currentDrawerActiveWrapper === wrapper) ||
+        (stockKey &&
+          currentDrawerEl?.classList.contains("open") &&
+          currentDrawerEl.dataset?.stockKey === stockKey),
+      );
+      const currentDetailOpen = Boolean(detail?.classList.contains("open"));
+      if (!currentDetailOpen && !currentDrawerOpen) return;
+
       if (isPortfolioTab) {
         const pnlCanvas =
           wrapper.querySelector(".chart-canvas-pnl") ||
-          (isDrawerOpen
+          (currentDrawerOpen
             ? document.querySelector(
                 "#drawerTabChartContent .chart-canvas-pnl, #stock-detail-drawer .chart-canvas-pnl",
               )
@@ -762,9 +785,10 @@ function updateStockUI(wrapper, stock) {
             animate: false,
           });
       } else {
-        // 期間保護: ユーザーが3moまたは1d以外の期間を選択中の場合、SSEデータでチャートを上書きしない（ガタつき防止）
+        // 期間保護: ユーザーが3mo(auto足)以外の期間・時間足を選択中の場合、SSEの3mo日足スナップショットでチャートを上書きしない
         const currentPeriod = getChartPref(stockKey, "period", "3mo");
-        if (currentPeriod === "3mo" || currentPeriod === "1d") {
+        const currentInterval = getChartPref(stockKey, "interval", "auto");
+        if (currentPeriod === "3mo" && currentInterval === "auto") {
           // 3mo デフォルト: 出来高アニメーションのみ残しつつ低遅延で更新
           const hasHistory =
             Array.isArray(stock.chart_data) && stock.chart_data.length >= 2;
@@ -778,7 +802,7 @@ function updateStockUI(wrapper, stock) {
             // SSE軽量ペイロード時は既存チャートの末尾だけ追従させる
             const canvas =
               wrapper.querySelector(".chart-canvas") ||
-              (isDrawerOpen
+              (currentDrawerOpen
                 ? document.querySelector(
                     "#drawerTabChartContent .chart-canvas, #stock-detail-drawer .chart-canvas",
                   )
@@ -787,10 +811,10 @@ function updateStockUI(wrapper, stock) {
             updateChartLastPoint(chart, stock.price);
           }
         } else {
-          // 他期間選択中: 既存チャートの最終データポイントのみ現在価格に更新 (SSEデータで上書きしない)
+          // 1d / 他期間 / カスタム足選択中: 既存チャートの最終データポイントのみ現在価格に更新
           const canvas =
             wrapper.querySelector(".chart-canvas") ||
-            (isDrawerOpen
+            (currentDrawerOpen
               ? document.querySelector(
                   "#drawerTabChartContent .chart-canvas, #stock-detail-drawer .chart-canvas",
                 )
@@ -818,6 +842,16 @@ function updateStockUI(wrapper, stock) {
         fsModal.classList.contains("hidden") ||
         fsModal.dataset.stockKey !== stockKey
       ) {
+        return;
+      }
+      const fsPriceEl = document.getElementById("fs-stock-price");
+      if (fsPriceEl && typeof formatPrice === "function") {
+        fsPriceEl.textContent = formatPrice(stock.price, stock);
+      }
+      const fsCanvasWrapper = document.getElementById(
+        "fs-chart-canvas-wrapper",
+      );
+      if (fsCanvasWrapper?.classList.contains("hidden")) {
         return;
       }
       const fsCanvas = document.getElementById("fs-chart-canvas");
@@ -922,8 +956,24 @@ function updatePortfolioInfoElements(wrapper, stock) {
     pfInfoEl.textContent = "\u00A0";
   }
 
-  // Detailed PF block
-  const pfBlock = wrapper.querySelector(".pf-detail-block");
+  // Detailed PF block (reparented to drawer while drawer is open for this wrapper)
+  const drawerElForPf =
+    typeof document !== "undefined"
+      ? document.getElementById("stock-detail-drawer")
+      : null;
+  const stockKeyForPf = wrapper.dataset?.stockKey;
+  const isDrawerOpenForPf = Boolean(
+    (typeof currentDrawerActiveWrapper !== "undefined" &&
+      currentDrawerActiveWrapper === wrapper) ||
+    (stockKeyForPf &&
+      drawerElForPf?.classList?.contains("open") &&
+      drawerElForPf.dataset?.stockKey === stockKeyForPf),
+  );
+  const pfBlock =
+    wrapper.querySelector(".pf-detail-block") ||
+    (isDrawerOpenForPf && drawerElForPf
+      ? drawerElForPf.querySelector(".pf-detail-block")
+      : null);
   if (pfBlock && shares > 0) {
     const plVal = (currentPrice - avgPrice) * shares;
     const plPct =
@@ -1616,6 +1666,28 @@ function _teardownStockWrapper(
   if (currentDrawerActiveWrapper === wrapper) {
     closeStockDetailDrawer();
   }
+  wrapper._chartAbortController?.abort();
+  wrapper._chartAbortController = null;
+  wrapper.__detailsReqController?.abort();
+  wrapper.__detailsReqController = null;
+  wrapper.__aiTechnicalLinesController?.abort();
+  wrapper.__aiTechnicalLinesController = null;
+  wrapper.__pendingSparklineData = null;
+  const priceEl = wrapper.querySelector?.(".compact-price");
+  if (priceEl) {
+    if (priceEl.__updateTimer) {
+      clearTimeout(priceEl.__updateTimer);
+      priceEl.__updateTimer = null;
+    }
+    if (priceEl.__flashCleanupTimer) {
+      clearTimeout(priceEl.__flashCleanupTimer);
+      priceEl.__flashCleanupTimer = null;
+    }
+    if (priceEl.__flashRafId && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(priceEl.__flashRafId);
+      priceEl.__flashRafId = null;
+    }
+  }
   wrapper.querySelectorAll("canvas").forEach((canvas) => destroyChart(canvas));
   if (cardIntersectionObserver) {
     cardIntersectionObserver.unobserve(wrapper);
@@ -1631,6 +1703,9 @@ function _teardownStockWrapper(
   if (removeNode) {
     wrapper.remove();
   }
+}
+if (typeof window !== "undefined") {
+  window._teardownStockWrapper = _teardownStockWrapper;
 }
 
 /**
@@ -2073,6 +2148,24 @@ function drawPortfolioSummaryChart(holdings) {
 
   const sortedDates = Array.from(allDates).sort();
   if (sortedDates.length < 2) {
+    if (
+      typeof pfSummaryChartInstance !== "undefined" &&
+      pfSummaryChartInstance
+    ) {
+      pfSummaryChartInstance.destroy();
+      pfSummaryChartInstance = null;
+    }
+    if (typeof lastPfChartSignature !== "undefined") {
+      lastPfChartSignature = "";
+    }
+    const staleCanvas =
+      typeof document !== "undefined"
+        ? document.getElementById("portfolio-summary-chart")
+        : null;
+    const staleCtx = staleCanvas?.getContext?.("2d");
+    if (staleCtx && staleCanvas) {
+      staleCtx.clearRect(0, 0, staleCanvas.width, staleCanvas.height);
+    }
     updatePortfolioHeader(
       holdings,
       usdJpyRate,
@@ -2481,7 +2574,7 @@ const formatMarketCap = (value) => {
     return "--";
   }
   const num = Number(value);
-  if (Number.isNaN(num)) return value ?? "--";
+  if (!Number.isFinite(num)) return "--";
   return num.toLocaleString();
 };
 
@@ -2791,9 +2884,13 @@ function chartErrorHosts(wrapper) {
     const fsHost = document.getElementById("fs-chart-canvas-wrapper");
     if (fsHost) hosts.push(fsHost);
   }
-  const inline =
-    wrapper.querySelector(".chart-container") ||
-    wrapper.querySelector(".chart-canvas-container");
+  const isPortfolioContext = wrapper.dataset?.marketContext === "portfolio";
+  const inline = isPortfolioContext
+    ? wrapper.querySelector(".pnl-chart-container") ||
+      wrapper.querySelector(".chart-container") ||
+      wrapper.querySelector(".chart-canvas-container")
+    : wrapper.querySelector(".chart-container") ||
+      wrapper.querySelector(".chart-canvas-container");
   if (inline) hosts.push(inline);
 
   const drawerEl = document.getElementById("stock-detail-drawer");
@@ -2806,9 +2903,12 @@ function chartErrorHosts(wrapper) {
       drawerEl.dataset.stockKey === stockKey,
     );
   if (isDrawerActive && drawerEl) {
-    const moved =
-      drawerEl.querySelector(".chart-container") ||
-      drawerEl.querySelector(".chart-canvas-container");
+    const moved = isPortfolioContext
+      ? drawerEl.querySelector(".pnl-chart-container") ||
+        drawerEl.querySelector(".chart-container") ||
+        drawerEl.querySelector(".chart-canvas-container")
+      : drawerEl.querySelector(".chart-container") ||
+        drawerEl.querySelector(".chart-canvas-container");
     if (moved && moved !== inline) hosts.push(moved);
   }
   return hosts;
@@ -3717,6 +3817,7 @@ function openStockDetailDrawer(stock, wrapper) {
   const detailPanel = wrapper ? wrapper.querySelector(".detail-panel") : null;
 
   if (detailPanel) {
+    const pfBlock = detailPanel.querySelector(".pf-detail-block");
     const info = detailPanel.querySelector(".detail-info");
     const actions = detailPanel.querySelector(".detail-actions");
     const chartControls = detailPanel.querySelector(".chart-controls");
@@ -3730,6 +3831,7 @@ function openStockDetailDrawer(stock, wrapper) {
 
     if (chartContent) {
       chartContent.replaceChildren();
+      if (pfBlock) chartContent.appendChild(pfBlock);
       if (info) chartContent.appendChild(info);
       if (actions) chartContent.appendChild(actions);
       if (chartControls) chartContent.appendChild(chartControls);
@@ -3882,6 +3984,20 @@ function closeStockDetailDrawer() {
     currentDrawerActiveWrapper._chartAbortController = null;
     currentDrawerActiveWrapper.__detailsReqController?.abort();
     currentDrawerActiveWrapper.__detailsReqController = null;
+    const fsModalForAbort =
+      typeof document !== "undefined"
+        ? document.getElementById("chart-fullscreen-modal")
+        : null;
+    const isSameStockFullscreen = Boolean(
+      fsModalForAbort &&
+      !fsModalForAbort.classList.contains("hidden") &&
+      fsModalForAbort.dataset?.stockKey ===
+        currentDrawerActiveWrapper.dataset?.stockKey,
+    );
+    if (!isSameStockFullscreen) {
+      currentDrawerActiveWrapper.__aiTechnicalLinesController?.abort();
+      currentDrawerActiveWrapper.__aiTechnicalLinesController = null;
+    }
     const detailInner = currentDrawerActiveWrapper.querySelector(
       ".detail-panel .detail-inner",
     );
@@ -3904,6 +4020,7 @@ function closeStockDetailDrawer() {
       // 移動させた「所有」要素のみを復帰し、一時要素はドロワー内に
       // 残して次回オープン時の replaceChildren() で破棄する。
       const ownedChartSelectors = [
+        ".pf-detail-block",
         ".detail-info",
         ".detail-actions",
         ".chart-controls",
@@ -4115,7 +4232,10 @@ async function triggerAiTechnicalLines(wrapper) {
     // 参照してヒットせず、不一致の履歴を送ってしまうのを防ぐ)。
     const interval = getChartPref(stockKey, "interval", "auto");
     const prefetch = getFreshPrefetchedHistory(stockKey, period, interval);
-    const historyData = prefetch ? prefetch.formattedData : [];
+    const historyData =
+      prefetch && Array.isArray(prefetch.formattedData)
+        ? prefetch.formattedData.slice(-5000)
+        : [];
 
     const fetchFn = typeof csrfFetch === "function" ? csrfFetch : fetch;
     const res = await fetchFn("/api/ai-technical-lines", {
@@ -4711,6 +4831,8 @@ function openFullscreenChart(wrapper) {
     }
 
     if (mode === "tradingview" && window.TradingViewManager && tvContainer) {
+      bumpFsToolbarReqId();
+      if (canvas) destroyChart(canvas);
       if (canvasWrapper) canvasWrapper.classList.add("hidden");
       if (toolbar) toolbar.classList.add("hidden");
       tvContainer.classList.remove("hidden");

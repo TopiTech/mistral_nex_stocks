@@ -100,6 +100,15 @@ def _emit_deduped_mode2_frame(kind_key: str, frame: str) -> int:
         return seq
 
 
+def _emit_client_sse_frame(
+    sse_mode: int, seq: int, frame: str, client_last_seq: int
+) -> tuple[int, str]:
+    """Ensure per-client SSE event IDs increase strictly even on dedup cache hits."""
+    if seq <= client_last_seq:
+        seq = sse_event_log.emit(sse_mode, "frame", frame)
+    return seq, f"id: {seq}\n{frame}"
+
+
 def _sse_data_generation() -> int:
     """Return the current SSE payload generation (0 when unavailable)."""
     try:
@@ -302,17 +311,23 @@ def api_stocks_stream() -> Any:
                     last_event_id = _parse_last_event_id()
                     replay_entries = None
                     replayed_frames_count = 0
+                    client_last_seq = 0
                     replay_requires_initial = False
                     if last_event_id > 0:
                         replay_requires_initial = not sse_event_log.contains(
                             last_event_id, sse_mode
                         )
-                        replay_entries = sse_event_log.replay_after(last_event_id, sse_mode)
+                        replay_entries = (
+                            []
+                            if replay_requires_initial
+                            else sse_event_log.replay_after(last_event_id, sse_mode)
+                        )
                         if replay_entries is not None:
                             for seq, kind, payload in replay_entries:
                                 try:
                                     frame = _replay_frame_for_entry(seq, kind, payload, sse_mode)
                                     if frame is not None:
+                                        client_last_seq = max(client_last_seq, seq)
                                         yield frame
                                         replayed_frames_count += 1
                                     else:
@@ -325,14 +340,15 @@ def api_stocks_stream() -> Any:
                                         exc,
                                     )
                                     replay_requires_initial = True
-                            current_app.logger.info(
-                                "SSE Stream replayed %d event(s) (%d frame(s)) id=%s (mode=%d, last_event_id=%s)",
-                                len(replay_entries),
-                                replayed_frames_count,
-                                request_id,
-                                sse_mode,
-                                last_event_id,
-                            )
+                            if not replay_requires_initial or replayed_frames_count > 0:
+                                current_app.logger.info(
+                                    "SSE Stream replayed %d event(s) (%d frame(s)) id=%s (mode=%d, last_event_id=%s)",
+                                    len(replay_entries),
+                                    replayed_frames_count,
+                                    request_id,
+                                    sse_mode,
+                                    last_event_id,
+                                )
 
                     send_initial = (
                         last_event_id <= 0
@@ -353,7 +369,11 @@ def api_stocks_stream() -> Any:
                                 current_app.logger.debug(
                                     "Failed to purge initial deltas: %s", purge_exc
                                 )
-                        yield f"id: {initial_seq}\n{initial_frame}"
+                        initial_seq, initial_wire = _emit_client_sse_frame(
+                            sse_mode, initial_seq, initial_frame, client_last_seq
+                        )
+                        client_last_seq = initial_seq
+                        yield initial_wire
 
                     heartbeat_interval = SSE_HEARTBEAT_INTERVAL
                     last_heartbeat_mono = time.monotonic()
@@ -362,15 +382,23 @@ def api_stocks_stream() -> Any:
                     )
 
                     def _queued_frame(item: str | tuple[Any, Any]) -> str:
+                        nonlocal client_last_seq
                         if isinstance(item, tuple):
                             seq, msg = item
                             if isinstance(msg, str) and msg.startswith(":"):
                                 return msg
+                            if isinstance(seq, int):
+                                seq, wire = _emit_client_sse_frame(
+                                    sse_mode, seq, str(msg), client_last_seq
+                                )
+                                client_last_seq = seq
+                                return wire
                             return f"id: {seq}\n{msg}"
                         msg = item
                         if msg.startswith(":"):
                             return msg
                         seq = sse_event_log.emit(sse_mode, "frame", msg)
+                        client_last_seq = max(client_last_seq, seq)
                         return f"id: {seq}\n{msg}"
 
                     while True:
@@ -409,7 +437,11 @@ def api_stocks_stream() -> Any:
                                     )
                                     delta_frame = f"event: realtime_update\ndata: {delta_data}\n\n"
                                     seq = _emit_deduped_mode2_frame("realtime_update", delta_frame)
-                                    yield f"id: {seq}\n{delta_frame}"
+                                    seq, wire_delta = _emit_client_sse_frame(
+                                        2, seq, delta_frame, client_last_seq
+                                    )
+                                    client_last_seq = seq
+                                    yield wire_delta
 
                                 pts_deltas = realtime_market_engine.get_pts_deltas(rt_client_id)
                                 if pts_deltas:
@@ -421,7 +453,11 @@ def api_stocks_stream() -> Any:
                                     )
                                     pts_frame = f"event: pts_update\ndata: {pts_data}\n\n"
                                     seq = _emit_deduped_mode2_frame("pts_update", pts_frame)
-                                    yield f"id: {seq}\n{pts_frame}"
+                                    seq, wire_pts = _emit_client_sse_frame(
+                                        2, seq, pts_frame, client_last_seq
+                                    )
+                                    client_last_seq = seq
+                                    yield wire_pts
                             except Exception as e:
                                 current_app.logger.debug(
                                     "Failed fetching realtime engine deltas: %s", e

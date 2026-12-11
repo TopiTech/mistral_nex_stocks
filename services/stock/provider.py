@@ -17,8 +17,10 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from decimal import Decimal
 from typing import Any
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -377,26 +379,38 @@ class YFinanceProvider(BaseStockProvider):
                 market_time_sec = None
 
             price_value = _finite_float(price)
+            if price_value is None or price_value <= 0.0:
+                return None
             prev_close_value = _finite_float(prev_close)
+            if prev_close_value is not None and prev_close_value <= 0.0:
+                prev_close_value = None
             volume_value = _finite_float(volume, default=0.0)
-            if (volume_value is None or volume_value <= 0.0) and "Volume" in df.columns:
-                numeric_vols = pd.to_numeric(
-                    df["Volume"].where(~df["Volume"].map(is_bool_like)),
-                    errors="coerce",
-                )
-                pos_vols = numeric_vols[numeric_vols > 0]
-                if not pos_vols.empty:
-                    cand_vol = _finite_float(pos_vols.iloc[-1], default=0.0)
-                    volume_value = cand_vol if cand_vol is not None and cand_vol > 0.0 else 0.0
+            if volume_value is None or volume_value <= 0.0:
+                volume_value = 0.0
+                if "Volume" in df.columns:
+                    numeric_vols = pd.to_numeric(
+                        df["Volume"].where(~df["Volume"].map(is_bool_like)),
+                        errors="coerce",
+                    )
+                    pos_vols = numeric_vols[numeric_vols > 0]
+                    if not pos_vols.empty:
+                        cand_vol = _finite_float(pos_vols.iloc[-1], default=0.0)
+                        volume_value = cand_vol if cand_vol is not None and cand_vol > 0.0 else 0.0
             open_value = _finite_float(open_p)
+            if open_value is not None and open_value <= 0.0:
+                open_value = None
             high_value = _finite_float(high)
+            if high_value is not None and high_value <= 0.0:
+                high_value = None
             low_value = _finite_float(low)
+            if low_value is not None and low_value <= 0.0:
+                low_value = None
             market_time_value = _finite_float(market_time_sec)
             quote = {
                 "symbol": symbol,
                 "regularMarketPrice": price_value,
                 "regularMarketPreviousClose": prev_close_value,
-                "regularMarketVolume": int(volume_value) if volume_value is not None else 0,
+                "regularMarketVolume": max(0, int(volume_value)),
                 "regularMarketOpen": open_value,
                 "regularMarketDayHigh": high_value,
                 "regularMarketDayLow": low_value,
@@ -497,10 +511,11 @@ class YFinanceProvider(BaseStockProvider):
 
         market_time_sec = _finite_float(quote.get("regularMarketTime"))
 
+        sym_upper = symbol.upper()
         is_jp = (
-            symbol.endswith(".T")
-            or is_jp_stock_code(symbol)
-            or symbol in ("^N225", "^TOPX", "N225", "TOPX")
+            sym_upper.endswith(".T")
+            or is_jp_stock_code(sym_upper)
+            or sym_upper in ("^N225", "^TOPX", "N225", "TOPX")
         )
         tz_str = "Asia/Tokyo" if is_jp else "America/New_York"
         try:
@@ -571,7 +586,10 @@ class YFinanceProvider(BaseStockProvider):
         return df
 
     def _pre_warm_caches_from_history(
-        self, hist_by_symbol: dict[str, pd.DataFrame], m_state: Any
+        self,
+        hist_by_symbol: dict[str, pd.DataFrame],
+        m_state: Any,
+        lightweight: bool = False,
     ) -> None:
         """取得済み history から price / currency 等を合成し、軽量キャッシュに注入する。
 
@@ -604,7 +622,7 @@ class YFinanceProvider(BaseStockProvider):
             if exchange is None:
                 # Zero-I/O heuristic first: .T -> TSE, ^ -> INDEX.
                 exchange = self._infer_exchange_from_symbol(symbol)
-            if exchange is None:
+            if exchange is None and not lightweight and not m_state.is_yf_rate_limited():
                 try:
                     t = self.get_ticker(symbol)
                     if t:
@@ -741,19 +759,11 @@ class YFinanceProvider(BaseStockProvider):
     ) -> pd.DataFrame:
         from constants import YFINANCE_TIMEOUT_BATCH
 
+        unique_symbols = list(dict.fromkeys(symbols))
+        if not unique_symbols:
+            return pd.DataFrame()
+
         m_state = self._get_market_state()
-        if m_state.is_yf_rate_limited():
-            logger.info(
-                "yfinance is rate-limited; skipping network batch download for %d symbols", len(symbols)
-            )
-            cached_dfs = []
-            for sym in symbols:
-                cached = self._load_history_disk_fallback(sym, period, "1d")
-                if cached is not None and not cached.empty:
-                    df_col = cached.copy()
-                    df_col.columns = pd.MultiIndex.from_product([df_col.columns, [sym]])
-                    cached_dfs.append(df_col)
-            return self._concat_symbol_dataframes(cached_dfs)
 
         # 各銘柄について、履歴データをキャッシュから引き出す、もしくは並行して取得する。
         # 注意: v7/finance/quote 等の別エンドポイントは使用しない。最新価格は
@@ -764,8 +774,8 @@ class YFinanceProvider(BaseStockProvider):
         cache_miss_symbols = []
         hist_by_symbol = {}
 
-        for symbol in symbols:
-            # a. インメモリキャッシュをチェック
+        for symbol in unique_symbols:
+            # a. インメモリキャッシュをチェック（レート制限中でも有効なキャッシュは活用する）
             cache_key = history_short_cache_key(symbol, period, "1d")
             try:
                 with m_state.yfinance_short_cache_lock:
@@ -781,8 +791,20 @@ class YFinanceProvider(BaseStockProvider):
                 hist_by_symbol[symbol] = cached_hist.copy()
                 continue
 
-            # b. キャッシュにない場合は並行フェッチの対象にする
+            # b. キャッシュにない場合はフェッチ対象にする
             cache_miss_symbols.append(symbol)
+
+        is_rate_limited = bool(m_state.is_yf_rate_limited())
+        if cache_miss_symbols and is_rate_limited:
+            logger.info(
+                "yfinance is rate-limited; skipping network batch download for %d cache-miss symbols",
+                len(cache_miss_symbols),
+            )
+            for sym in cache_miss_symbols:
+                cached_disk = self._load_history_disk_fallback(sym, period, "1d")
+                if cached_disk is not None and not cached_disk.empty:
+                    hist_by_symbol[sym] = cached_disk
+            cache_miss_symbols = []
 
         # キャッシュミスの銘柄を一括ダウンロード
         if cache_miss_symbols:
@@ -894,10 +916,12 @@ class YFinanceProvider(BaseStockProvider):
 
         # 3. 取得済み history から price / currency 等を合成し軽量キャッシュに注入。
         #    別エンドポイント(quote)は呼ばず、history から合成するため 429 を抑制。
-        self._pre_warm_caches_from_history(hist_by_symbol, m_state)
+        self._pre_warm_caches_from_history(
+            hist_by_symbol, m_state, lightweight=(lightweight or is_rate_limited)
+        )
 
         # 各銘柄の履歴 DataFrame を MultiIndex 列 (symbol レベル) で結合する
-        for symbol in symbols:
+        for symbol in unique_symbols:
             df = hist_by_symbol.get(symbol)
             if df is None or not isinstance(df, pd.DataFrame) or df.empty:
                 continue
@@ -914,10 +938,11 @@ class YFinanceProvider(BaseStockProvider):
         Index tickers (^ prefix) are typically in USD.
         All others default to None (caller handles fallback).
         """
-        if symbol.endswith(".T"):
+        sym_upper = symbol.upper()
+        if sym_upper.endswith(".T"):
             return "JPY"
-        if symbol.endswith("=X") and len(symbol) >= 8:
-            return symbol[-5:-2]
+        if sym_upper.endswith("=X") and len(sym_upper) >= 8:
+            return sym_upper[-5:-2]
 
         INDEX_CURRENCY_MAP = {
             "^N225": "JPY",
@@ -928,12 +953,12 @@ class YFinanceProvider(BaseStockProvider):
             "^GDAXI": "EUR",
             "^FCHI": "EUR",
         }
-        if symbol in INDEX_CURRENCY_MAP:
-            return INDEX_CURRENCY_MAP[symbol]
+        if sym_upper in INDEX_CURRENCY_MAP:
+            return INDEX_CURRENCY_MAP[sym_upper]
 
-        if symbol.startswith("^"):
+        if sym_upper.startswith("^"):
             return "USD"
-        if "." not in symbol:
+        if "." not in sym_upper:
             return "USD"
         return None
 
@@ -1226,14 +1251,20 @@ class YFinanceProvider(BaseStockProvider):
                     key_str = str(k)
                     if v is None or v is pd.NaT:
                         clean_row[key_str] = None
-                    elif isinstance(v, numbers.Real) and not is_bool_like(v):
-                        num_val = float(v)
-                        clean_row[key_str] = (
-                            None
-                            if (math.isinf(num_val) or math.isnan(num_val))
-                            else v
-                        )
-                    elif isinstance(v, (pd.Timestamp, datetime)):
+                    elif is_bool_like(v):
+                        clean_row[key_str] = bool(v)
+                    elif isinstance(v, numbers.Integral):
+                        clean_row[key_str] = int(v)
+                    elif isinstance(v, (numbers.Real, Decimal)):
+                        try:
+                            num_val = float(v)
+                        except (OverflowError, ValueError, TypeError, ArithmeticError):
+                            clean_row[key_str] = None
+                        else:
+                            clean_row[key_str] = (
+                                None if (math.isinf(num_val) or math.isnan(num_val)) else num_val
+                            )
+                    elif isinstance(v, (pd.Timestamp, datetime, date)):
                         clean_row[key_str] = v.isoformat()
                     else:
                         try:
@@ -1337,7 +1368,9 @@ class YFinanceProvider(BaseStockProvider):
 
     @classmethod
     def _normalize_calendar_value(cls, val: Any) -> Any:
-        if isinstance(val, list):
+        if isinstance(val, dict):
+            return {k: cls._normalize_calendar_value(v) for k, v in val.items()}
+        if isinstance(val, (list, tuple)):
             return [cls._normalize_calendar_value(item) for item in val]
         if val is pd.NaT or not cls._is_finite_value(val):
             return None
@@ -1412,16 +1445,30 @@ class YFinanceProvider(BaseStockProvider):
                 thumbnail = content.get("thumbnail") or {}
                 canonical = content.get("canonicalUrl") or {}
                 click = content.get("clickThroughUrl") or {}
-                link = (
-                    canonical.get("url", "")
+
+                def _safe_http_url(raw_url: Any) -> str:
+                    if not isinstance(raw_url, str):
+                        return ""
+                    cleaned = raw_url.strip()
+                    if not cleaned or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+                        return ""
+                    parsed = urlparse(cleaned)
+                    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+                        return ""
+                    return cleaned
+
+                raw_link = (
+                    canonical.get("url")
                     if isinstance(canonical, dict) and canonical.get("url")
-                    else click.get("url", "")
+                    else click.get("url")
                     if isinstance(click, dict)
                     else ""
                 )
+                link = _safe_http_url(raw_link)
                 raw_title = content.get("title")
                 raw_summary = content.get("summary")
                 raw_pub_date = content.get("pubDate") or content.get("displayTime")
+                raw_provider_name = provider.get("displayName") if isinstance(provider, dict) else ""
                 results.append(
                     {
                         "title": raw_title if isinstance(raw_title, str) else "",
@@ -1429,15 +1476,13 @@ class YFinanceProvider(BaseStockProvider):
                             :2000
                         ],
                         "pubDate": raw_pub_date if isinstance(raw_pub_date, str) else "",
-                        "provider": provider.get("displayName", "")
-                        if isinstance(provider, dict)
-                        else "",
-                        "providerUrl": provider.get("url", "")
-                        if isinstance(provider, dict)
-                        else "",
-                        "thumbnailUrl": thumbnail.get("originalUrl", "")
-                        if isinstance(thumbnail, dict)
-                        else "",
+                        "provider": raw_provider_name if isinstance(raw_provider_name, str) else "",
+                        "providerUrl": _safe_http_url(
+                            provider.get("url") if isinstance(provider, dict) else ""
+                        ),
+                        "thumbnailUrl": _safe_http_url(
+                            thumbnail.get("originalUrl") if isinstance(thumbnail, dict) else ""
+                        ),
                         "link": link,
                     }
                 )

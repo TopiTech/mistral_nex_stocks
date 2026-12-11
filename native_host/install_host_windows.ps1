@@ -35,6 +35,24 @@ function Test-SafePath {
   return $true
 }
 
+function Test-WritablePathHierarchy {
+  param(
+    [string]$Path,
+    [switch]$IncludeLeaf
+  )
+  if (-not $Path) { return $true }
+  $cur = if ($IncludeLeaf) { $Path } else { Split-Path -Parent $Path }
+  while ($cur) {
+    # Skip drive roots such as 'C:\' where default Windows ACLs may grant Users/Authenticated Users AppendData.
+    if ($cur -match '^[A-Za-z]:\\?$') { break }
+    if (Test-DirectoryUserWritable -Dir $cur) { return $true }
+    $parent = Split-Path -Parent $cur
+    if (-not $parent -or $parent -eq $cur) { break }
+    $cur = $parent
+  }
+  return $false
+}
+
 function Test-Admin {
   $id=[Security.Principal.WindowsIdentity]::GetCurrent();
   $p=New-Object Security.Principal.WindowsPrincipal($id);
@@ -170,8 +188,8 @@ if (($Scope -eq 'LocalMachine') -and (-not (Test-Admin))) { throw 'Run PowerShel
 # writable by any user (project clone dirs usually are), any local user could
 # replace native_host.cmd / the manifest and get their code launched by other
 # users' browsers. Refuse instead of installing with a weak target.
-if (($Scope -eq 'LocalMachine') -and ((Test-DirectoryUserWritable -Dir $ScriptDir) -or (Test-DirectoryUserWritable -Dir $RootDir))) {
-  throw 'Cannot install with -Scope LocalMachine: the project directory is writable by Users, Everyone, or Authenticated Users, so the generated launcher/manifest would be replaceable by any local user. Re-run with -Scope CurrentUser, or move the project to a protected location (e.g. under "%ProgramFiles%") before using -Scope LocalMachine.'
+if (($Scope -eq 'LocalMachine') -and ((Test-DirectoryUserWritable -Dir $ScriptDir) -or (Test-DirectoryUserWritable -Dir $RootDir) -or (Test-WritablePathHierarchy -Path $ScriptDir -IncludeLeaf) -or (Test-WritablePathHierarchy -Path $RootDir -IncludeLeaf))) {
+  throw 'Cannot install with -Scope LocalMachine: the project directory or an ancestor directory is writable by Users, Everyone, or Authenticated Users, so the generated launcher/manifest would be replaceable by any local user. Re-run with -Scope CurrentUser, or move the project to a protected location (e.g. under "%ProgramFiles%") before using -Scope LocalMachine.'
 }
 $cleanIds = @()
 foreach ($id in $ExtensionIds) {
@@ -191,6 +209,9 @@ $pythonExe = Resolve-PythonPath -Requested $PythonPath -RootDir $RootDir
 # would escape the closing quote in `"__PYTHON_EXE__" -u ...`, and (c) escape
 # '%' as '%%' because cmd expands % even inside quotes.
 if (-not (Test-SafePath -Path $pythonExe)) { throw "Unsafe Python path: $pythonExe" }
+if (($Scope -eq 'LocalMachine') -and (Test-WritablePathHierarchy -Path $pythonExe -IncludeLeaf)) {
+  throw "Cannot install with -Scope LocalMachine: the Python executable or its parent directory hierarchy is writable by Users, Everyone, or Authenticated Users: $pythonExe"
+}
 if ($pythonExe -match '[\\/]$' -and -not $pythonExe.EndsWith(':\') -and -not $pythonExe.EndsWith(':/')) {
   $pythonExe = $pythonExe.TrimEnd('\','/')
 }

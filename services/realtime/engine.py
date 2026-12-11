@@ -53,6 +53,11 @@ def _finite_numeric_value(value: object) -> float | None:
     return None
 
 
+def _is_oversized_positive_int(value: object) -> bool:
+    """Return True when *value* is a positive non-bool int that overflows IEEE-754 float."""
+    return isinstance(value, int) and not is_bool_like(value) and value > 0
+
+
 def _producer_symbol(payload: object) -> str | None:
     """Return a validated symbol from a producer payload, or ``None``.
 
@@ -105,7 +110,9 @@ class RealtimeMarketEngine:
         self.yahoojp_scraper.tertiary_fallback_provider = self.minkabu_scraper
         self.tv_client = TradingViewWSClient(on_update_callback=self._handle_producer_update)
 
-        self._bg_executor = DaemonThreadPoolExecutor(max_workers=4, thread_name_prefix="RealtimeBg")
+        self._bg_executor: DaemonThreadPoolExecutor | None = DaemonThreadPoolExecutor(
+            max_workers=4, thread_name_prefix="RealtimeBg"
+        )
 
         self.running = False
         self._lifecycle_lock = threading.RLock()
@@ -226,7 +233,15 @@ class RealtimeMarketEngine:
             or is_jp_stock_code(bare_code)
         )
         decimals = 2 if is_jpy else 4
-        price = _finite_numeric_value(payload.get("price"))
+        raw_price_input = payload.get("price")
+        has_price_key = "price" in payload
+        price = _finite_numeric_value(raw_price_input)
+        ch_val = _finite_numeric_value(payload.get("change"))
+        oversized_price = price is None and _is_oversized_positive_int(raw_price_input)
+        if has_price_key and not oversized_price and (price is None or price <= 0):
+            return
+        if not has_price_key and ch_val is None:
+            return
         if price is not None and price > 0:
             prev_close = _get_yfinance_previous_close(symbol)
             if prev_close and prev_close > 0:
@@ -245,10 +260,14 @@ class RealtimeMarketEngine:
         ch_val = _finite_numeric_value(payload.get("change"))
         if ch_val is not None:
             payload["change"] = round(ch_val, decimals)
+        elif "change" in payload:
+            payload["change"] = 0.0
 
         chp_val = _finite_numeric_value(payload.get("change_percent"))
         if chp_val is not None:
             payload["change_percent"] = round(chp_val, 2)
+        elif "change_percent" in payload:
+            payload["change_percent"] = 0.0
 
         should_continue, inc_vol_f, yf_vol_fallback = self._resolve_volume_before_lock(
             self.market_store, symbol, payload, registration
@@ -256,22 +275,36 @@ class RealtimeMarketEngine:
         if not should_continue:
             return
 
+        updated = False
         with self.store_lock:
             if registration is not None and not self._registration_is_current_locked(registration):
                 return
-            if (
-                registration is None
-                and payload.get("source") == "tradingview"
-                and hasattr(self.tv_client, "is_symbol_subscribed")
-                and not self.tv_client.is_symbol_subscribed(symbol)
-            ):
-                return
+            source = payload.get("source")
+            if registration is None and source == "tradingview":
+                tv_client = getattr(self, "tv_client", None)
+                if (
+                    tv_client is not None
+                    and hasattr(tv_client, "is_symbol_subscribed")
+                    and not tv_client.is_symbol_subscribed(symbol)
+                ):
+                    return
+            elif registration is None and _is_scraper_source(source):
+                scraper = getattr(self, "yahoojp_scraper", None)
+                if (
+                    scraper is not None
+                    and getattr(scraper, "_subscriptions_managed", False)
+                    and hasattr(scraper, "_is_symbol_current")
+                    and not scraper._is_symbol_current(symbol)
+                ):
+                    return
             existing = self.market_store.get(symbol)
             self._apply_resolved_volume_locked(existing, payload, inc_vol_f, yf_vol_fallback)
-            self.market_store[symbol] = payload
+            self.market_store[symbol] = dict(payload)
             self._dirty_symbols.add(symbol)
             for pending in self._client_pending.values():
                 pending.add(symbol)
+            updated = True
+        if updated:
             self._notify_all_clients()
 
     def _handle_pts_update(
@@ -301,8 +334,12 @@ class RealtimeMarketEngine:
         )
         decimals = 2 if is_jp else 4
 
-        raw_price = _finite_numeric_value(payload.get("price"))
-        if raw_price is not None and raw_price > 0:
+        raw_price_input = payload.get("price")
+        raw_price = _finite_numeric_value(raw_price_input)
+        oversized_price = raw_price is None and _is_oversized_positive_int(raw_price_input)
+        if not oversized_price and (raw_price is None or raw_price <= 0):
+            return
+        if raw_price is not None:
             payload["price"] = round(raw_price, decimals)
 
         raw_ch = _finite_numeric_value(payload.get("change"))
@@ -323,10 +360,8 @@ class RealtimeMarketEngine:
             except Exception as exc:
                 logger.debug("Failed updating previous_close cache for %s: %s", symbol, exc)
 
-            if (
-                raw_price is not None
-                and raw_price > 0
-                and (not has_ch or (raw_ch == 0.0 and abs(raw_price - prev_close) > 1e-4))
+            if raw_price is not None and (
+                not has_ch or (raw_ch == 0.0 and abs(raw_price - prev_close) > 1e-4)
             ):
                 calc_change = raw_price - prev_close
                 payload["change"] = round(calc_change, decimals)
@@ -335,15 +370,13 @@ class RealtimeMarketEngine:
                 has_ch = True
                 has_chp = True
 
-        if has_ch and "change" in payload:
+        if "change" in payload:
             ch_val = _finite_numeric_value(payload["change"])
-            if ch_val is not None:
-                payload["change"] = round(ch_val, decimals)
+            payload["change"] = round(ch_val, decimals) if ch_val is not None else 0.0
 
-        if has_chp and "change_percent" in payload:
+        if "change_percent" in payload:
             chp_val = _finite_numeric_value(payload["change_percent"])
-            if chp_val is not None:
-                payload["change_percent"] = round(chp_val, 2)
+            payload["change_percent"] = round(chp_val, 2) if chp_val is not None else 0.0
 
         should_continue, inc_vol_f, yf_vol_fallback = self._resolve_volume_before_lock(
             self.pts_store, symbol, payload, registration
@@ -351,15 +384,18 @@ class RealtimeMarketEngine:
         if not should_continue:
             return
 
+        updated = False
         with self.store_lock:
             if registration is not None and not self._registration_is_current_locked(registration):
                 return
             existing = self.pts_store.get(symbol)
             self._apply_resolved_volume_locked(existing, payload, inc_vol_f, yf_vol_fallback)
-            self.pts_store[symbol] = payload
+            self.pts_store[symbol] = dict(payload)
             self._dirty_pts_symbols.add(symbol)
             for pending in self._client_pts_pending.values():
                 pending.add(symbol)
+            updated = True
+        if updated:
             self._notify_all_clients()
 
     def _purge_stale_clients(self, ttl_seconds: float | None = None) -> None:
@@ -490,7 +526,8 @@ class RealtimeMarketEngine:
                         logger.debug("Background PTS fetch failed for %s: %s", target_sym, e)
 
                 try:
-                    self._bg_executor.submit(_bg_fetch)
+                    if self._bg_executor is not None:
+                        self._bg_executor.submit(_bg_fetch)
                 except Exception as exc:
                     logger.debug(
                         "Background PTS fetch could not be submitted for %s: %s",
@@ -526,7 +563,8 @@ class RealtimeMarketEngine:
                     logger.debug("Priority fetch failed for %s: %s", symbol, e)
 
             try:
-                self._bg_executor.submit(_priority_fetch)
+                if self._bg_executor is not None:
+                    self._bg_executor.submit(_priority_fetch)
             except Exception as exc:
                 logger.debug(
                     "Priority fetch could not be submitted for %s: %s",
@@ -920,6 +958,21 @@ class RealtimeMarketEngine:
                 stopped_cleanly = False
             with state_lock:
                 thread = self.pts_thread
+                scraper_thread = getattr(getattr(self, "yahoojp_scraper", None), "thread", None)
+                tv_thread = getattr(getattr(self, "tv_client", None), "thread", None)
+            if (
+                isinstance(scraper_thread, threading.Thread)
+                and scraper_thread is not threading.current_thread()
+                and scraper_thread.is_alive()
+            ) or (
+                isinstance(tv_thread, threading.Thread)
+                and tv_thread is not threading.current_thread()
+                and tv_thread.is_alive()
+            ):
+                logger.warning(
+                    "Realtime engine restart deferred: producer worker is still running"
+                )
+                return
             if (
                 thread is not None
                 and thread is not threading.current_thread()
@@ -950,13 +1003,24 @@ class RealtimeMarketEngine:
             if not self.running:
                 if self.pts_thread is not None and self.pts_thread.is_alive():
                     raise RuntimeError("previous PTS worker is still running")
+                scraper_thread = getattr(getattr(self, "yahoojp_scraper", None), "thread", None)
+                if isinstance(scraper_thread, threading.Thread) and scraper_thread.is_alive():
+                    raise RuntimeError("previous YahooJP scraper worker is still running")
                 self.running = True
                 logger.info("Starting RealtimeMarketEngine producers...")
+                reg_tokens = getattr(self, "_registration_tokens", None)
+                scraper_syms = getattr(getattr(self, "yahoojp_scraper", None), "symbols", None)
+                if isinstance(reg_tokens, dict) and isinstance(scraper_syms, (set, list, tuple)):
+                    with self.store_lock:
+                        for sym in list(scraper_syms):
+                            reg_tokens.setdefault(("jp", sym), object())
+                created_executor: DaemonThreadPoolExecutor | None = None
                 try:
                     if self._bg_executor is None or getattr(self._bg_executor, "_shutdown", True):
-                        self._bg_executor = DaemonThreadPoolExecutor(
+                        created_executor = DaemonThreadPoolExecutor(
                             max_workers=4, thread_name_prefix="RealtimeBg"
                         )
+                        self._bg_executor = created_executor
                     self.tv_client.start()
                     self.yahoojp_scraper.start()
                     self._pts_epoch += 1
@@ -978,6 +1042,13 @@ class RealtimeMarketEngine:
                         self.yahoojp_scraper.stop()
                     except Exception:
                         pass
+                    if created_executor is not None:
+                        try:
+                            created_executor.shutdown(wait=False, cancel_futures=True)
+                        except Exception:
+                            pass
+                        if self._bg_executor is created_executor:
+                            self._bg_executor = None
                     raise
 
     def _pts_fetch_tracker(self) -> threading.Event | None:
@@ -1055,8 +1126,17 @@ class RealtimeMarketEngine:
                 if self.pts_thread is not None and not self.pts_thread.is_alive():
                     self.pts_thread = None
                 pts_stopped = self.pts_thread is None
-            self.yahoojp_scraper.close()
-            self.sbi_scraper.close()
-            self.nikkei225jp_scraper.close()
-            self.minkabu_scraper.close()
-            return pts_stopped
+                scraper_thread = getattr(getattr(self, "yahoojp_scraper", None), "thread", None)
+                scraper_alive = isinstance(scraper_thread, threading.Thread) and scraper_thread.is_alive()
+                tv_thread = getattr(getattr(self, "tv_client", None), "thread", None)
+                tv_alive = isinstance(tv_thread, threading.Thread) and tv_thread.is_alive()
+            if pts_stopped and not scraper_alive:
+                self.yahoojp_scraper.close()
+            else:
+                logger.warning(
+                    "Skipping scraper session close in stop() while worker thread is still alive "
+                    "(pts_stopped=%s scraper_alive=%s)",
+                    pts_stopped,
+                    scraper_alive,
+                )
+            return pts_stopped and not scraper_alive and not tv_alive

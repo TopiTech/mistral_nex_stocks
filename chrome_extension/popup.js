@@ -863,17 +863,41 @@ function isInjectableUrl(url) {
     // が injection されない。従来はここを通過し、executeScript の失敗が
     // 下流で「ティッカー0件」(データ主張)として誤報告されていた。
     lower.startsWith("file://") ||
-    lower.startsWith("file:///") ||
     lower.startsWith("chrome://") ||
     lower.startsWith("chrome-extension://") ||
     lower.startsWith("edge://") ||
+    lower.startsWith("brave://") ||
+    lower.startsWith("extension://") ||
     lower.startsWith("about:") ||
     lower.startsWith("view-source:") ||
     lower.startsWith("devtools://") ||
     lower.startsWith("data:") ||
-    lower.startsWith("javascript:") ||
-    lower.includes("chrome.google.com/webstore") ||
-    lower.includes("chromewebstore.google.com")
+    lower.startsWith("javascript:")
+  ) {
+    return false;
+  }
+  let host = "";
+  let pathname = "";
+  if (/^https?:\/\//i.test(url)) {
+    try {
+      if (typeof URL === "function") {
+        const parsed = new URL(url);
+        host = parsed.hostname.toLowerCase();
+        pathname = parsed.pathname.toLowerCase();
+      } else {
+        const match = /^https?:\/\/(?:[^@/?#]+@)?([^/:?#]+)([^?#]*)/i.exec(url);
+        if (!match) return false;
+        host = match[1].toLowerCase();
+        pathname = (match[2] || "").toLowerCase();
+      }
+    } catch {
+      return false;
+    }
+  }
+  if (
+    host === "chromewebstore.google.com" ||
+    (host === "chrome.google.com" && pathname.startsWith("/webstore")) ||
+    (host === "microsoftedge.microsoft.com" && pathname.startsWith("/addons"))
   ) {
     return false;
   }

@@ -25,7 +25,7 @@ import time
 import weakref
 from collections.abc import Callable
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from constants import (
     YFINANCE_BACKOFF_MAX,
@@ -200,6 +200,31 @@ def _notify_auth_reset_listeners() -> None:
             )
 
 
+# ---------------------------------------------------------------------------
+# yfinance cookie-cache boundary (reset_yfinance_auth step 2)
+# ---------------------------------------------------------------------------
+@runtime_checkable
+class _CookieCacheWithStore(Protocol):
+    """Structural boundary for a cookie cache exposing ``store`` eviction.
+
+    yfinance 1.x ``_CookieCache`` has no ``clear()``; storing ``None``
+    deletes the strategy row. ``isinstance`` against this protocol narrows
+    the untyped ``get_cookie_cache()`` result (``None`` with missing-import
+    stubs) to a typed ``store`` callable for both static checkers without
+    casts. Runtime-checkable protocols only test attribute presence, so
+    the ``db``/``close`` probe below keeps its own ``hasattr`` guard.
+    """
+
+    def store(self, strategy: str, cookie: Any) -> None: ...
+
+
+@runtime_checkable
+class _CookieCacheWithInitialise(Protocol):
+    """Structural boundary for a cookie cache exposing ``initialise``."""
+
+    def initialise(self) -> None: ...
+
+
 def reset_yfinance_auth() -> None:
     """Force yfinance to re-authenticate on the next request.
 
@@ -234,22 +259,24 @@ def reset_yfinance_auth() -> None:
 
     # 2) Evict the persisted cookie cache (SQLite-backed) so the stale A3
     #    cookie used by curl_cffi is dropped and re-fetched.
+    #    yfinance 1.x _CookieCache has no ``clear()`` method: its only
+    #    eviction path is ``store(strategy, None)``, which deletes that
+    #    strategy row. Probing ``getattr(cc, "clear", None)`` therefore
+    #    always misses on the real class (and its ``clear`` attribute is
+    #    typed ``None``), which pylint flags as a non-callable call. Drop
+    #    the dead probe and call the real eviction API directly.
     try:
         import yfinance.cache as yfc
 
         if hasattr(yfc, "get_cookie_cache"):
             cc = yfc.get_cookie_cache()
-            clear = getattr(cc, "clear", None)
-            if callable(clear):
-                clear()
-                found.append("cookie_cache.clear()")
-            elif hasattr(cc, "store") and callable(cc.store):
+            if isinstance(cc, _CookieCacheWithStore):
                 # In yfinance 1.5.1, storing None deletes the strategy row from the SQLite database
                 cc.store("curlCffi", None)
                 cc.store("basic", None)
                 cc.store("csrf", None)
                 found.append("cookie_cache.store(None)")
-            elif hasattr(cc, "initialise") and callable(cc.initialise):
+            elif isinstance(cc, _CookieCacheWithInitialise):
                 # _CookieCache reinitialises its DB via initialise()
                 if hasattr(cc, "db") and cc.db is not None and hasattr(cc.db, "close"):
                     try:

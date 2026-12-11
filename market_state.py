@@ -10,7 +10,7 @@ import math
 import threading
 import time
 from collections import OrderedDict
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from cachetools import TTLCache
 
@@ -32,6 +32,40 @@ from session_manager import yf_session_manager
 from utils.normalization import finite_float, is_bool_like
 
 logger = logging.getLogger("backend")
+
+
+UsdjpySnapshot = tuple[float, float]
+
+
+@runtime_checkable
+class _UsdjpySnapshotSource(Protocol):
+    """Structural boundary for objects exposing the USDJPY snapshot callable.
+
+    ``isinstance`` against this runtime-checkable protocol narrows the
+    attribute to its declared ``() -> tuple[float, float]`` signature for
+    both static checkers. Runtime-checkable protocols only test attribute
+    presence, so ``read_usdjpy_snapshot_from`` additionally requires the
+    attribute to be callable (a string attribute satisfies presence but
+    is not callable). Production ``MarketDataState`` satisfies it
+    structurally; test doubles that intentionally lack the method (or are
+    plain ``MagicMock`` objects, whose auto-created attributes are not
+    methods) fall through to the attribute fallback unchanged.
+    """
+
+    def get_usdjpy_rate_snapshot(self) -> UsdjpySnapshot: ...
+
+
+def read_usdjpy_snapshot_from(obj: Any) -> UsdjpySnapshot | None:
+    """Read a typed snapshot from any object exposing the snapshot callable.
+
+    Returns ``None`` when *obj* does not expose a callable snapshot method,
+    so callers keep their attribute fallback for lightweight test doubles.
+    """
+    if not isinstance(obj, _UsdjpySnapshotSource):
+        return None
+    if not callable(obj.get_usdjpy_rate_snapshot):
+        return None
+    return obj.get_usdjpy_rate_snapshot()
 
 
 def _make_circuit_state() -> "CircuitState":

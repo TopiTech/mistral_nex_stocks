@@ -16,6 +16,7 @@ from flask import Response, jsonify
 from app_state import app_state
 from constants import DEFAULT_USDJPY_RATE
 from error_codes import ErrorCode, get_error_message
+from market_state import read_usdjpy_snapshot_from
 from sectors import (
     PREDEFINED_INDUSTRIES,
     PREDEFINED_MARKET_CAPS,
@@ -744,9 +745,9 @@ def get_current_usdjpy_rate(
 def _read_market_usdjpy_snapshot() -> tuple[float, float]:
     """Read ``(last_usdjpy_rate, last_usdjpy_rate_ts)`` atomically under lock."""
     market_state = app_state.market
-    snapshot_fn = getattr(market_state, "get_usdjpy_rate_snapshot", None)
-    if callable(snapshot_fn):
-        return snapshot_fn()
+    snapshot = read_usdjpy_snapshot_from(market_state)
+    if snapshot is not None:
+        return snapshot
     raw_rate = getattr(market_state, "last_usdjpy_rate", 0.0)
     raw_ts = getattr(market_state, "last_usdjpy_rate_ts", 0.0)
     if is_bool_like(raw_rate) or is_bool_like(raw_ts):

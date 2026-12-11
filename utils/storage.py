@@ -18,6 +18,7 @@ import config_store
 from app_state import app_state
 from constants import DEFAULT_USDJPY_RATE
 from crypto_utils import _is_windows, protect_data, unprotect_data
+from market_state import read_usdjpy_snapshot_from
 from utils.normalization import is_bool_like, normalize_symbol_for_market
 from utils.threading import restrictive_umask_lock, safe_fdopen
 
@@ -65,9 +66,9 @@ def _update_market_usdjpy_rate(rate: float, ts: float | None = None) -> None:
 
 def _snapshot_market_usdjpy_rate() -> tuple[float, float]:
     market = app_state.market
-    snapshot_fn = getattr(market, "get_usdjpy_rate_snapshot", None)
-    if callable(snapshot_fn):
-        return snapshot_fn()
+    snapshot = read_usdjpy_snapshot_from(market)
+    if snapshot is not None:
+        return snapshot
     raw_rate = getattr(market, "last_usdjpy_rate", DEFAULT_USDJPY_RATE)
     raw_ts = getattr(market, "last_usdjpy_rate_ts", 0.0)
     return raw_rate, raw_ts

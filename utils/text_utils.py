@@ -11,7 +11,7 @@ import logging
 import math
 import numbers
 import re
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from flask import request
 from werkzeug.exceptions import BadRequest, RequestEntityTooLarge, UnsupportedMediaType
@@ -20,6 +20,21 @@ from constants import MAX_JSON_SIZE
 from utils.normalization import is_bool_like
 
 logger = logging.getLogger(__name__)
+
+@runtime_checkable
+class _TolistProducer(Protocol):
+    """Structural boundary for NumPy/pandas values exposing ``tolist()``.
+
+    Same root-cause boundary as ``routes/stocks/common.py``: ``isinstance``
+    against this runtime-checkable protocol narrows the declared
+    ``tolist() -> list`` signature for both static checkers, replacing the
+    ``hasattr`` + ``callable`` guard whose narrowed attribute type is
+    ``object``. The existing ``try``/``except Exception`` fallback keeps
+    objects whose ``tolist`` is non-callable (attribute present, not a
+    method) or raises on the ``to_dict``/scalar fallbacks.
+    """
+
+    def tolist(self) -> list[Any]: ...
 
 
 def sanitize_cdata(text: str | None) -> str:
@@ -392,7 +407,7 @@ def json_safe_tool_value(
         return "[circular]"
     _seen.add(obj_id)
     try:
-        if hasattr(value, "tolist") and callable(value.tolist):
+        if isinstance(value, _TolistProducer):
             try:
                 return json_safe_tool_value(value.tolist(), _seen=_seen, _depth=_depth + 1)
             except Exception:

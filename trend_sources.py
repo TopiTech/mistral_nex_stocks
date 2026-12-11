@@ -15,7 +15,7 @@ import time
 from collections.abc import Iterable
 from concurrent.futures import Future, wait
 from datetime import UTC, datetime, timedelta
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Protocol, runtime_checkable
 from urllib.parse import quote_plus
 
 import requests
@@ -390,6 +390,24 @@ class _ThreadSessionGuard:
 _MAX_TREND_RESPONSE_BYTES = 2 * 1024 * 1024
 
 
+@runtime_checkable
+class _ChunkedResponse(Protocol):
+    """Structural boundary for responses exposing streaming ``iter_content``.
+
+    ``isinstance`` against this runtime-checkable protocol narrows the
+    response to its declared ``iter_content(...) -> Iterable[bytes]``
+    signature for both static checkers, replacing the ``getattr`` +
+    ``callable`` guard whose narrowed callable returns ``object``
+    (not iterable). Runtime-checkable protocols only test attribute
+    presence, so the existing mock exclusion on the resolved bound method
+    is kept below to preserve the non-streaming test-double contract.
+    """
+
+    def iter_content(
+        self, chunk_size: int = 1, decode_unicode: bool = False
+    ) -> Iterable[bytes]: ...
+
+
 def _check_trend_header_size(response: Any, max_bytes: int | None = None) -> None:
     """Reject responses whose declared Content-Length exceeds *max_bytes*."""
     limit = _MAX_TREND_RESPONSE_BYTES if max_bytes is None else max_bytes
@@ -424,7 +442,18 @@ def _read_bounded_trend_bytes(
     """
     limit = _MAX_TREND_RESPONSE_BYTES if max_bytes is None else max_bytes
     _check_trend_header_size(response, max_bytes=limit)
-    is_real_response = isinstance(response, requests.Response)
+    # A spec'd MagicMock passes isinstance(..., requests.Response), so the
+    # mock-type exclusion on the bound method must gate the "real" branch
+    # too; otherwise a mock double is streamed (yielding b"") instead of
+    # keeping the non-streaming contract.
+    _iter_type_name = type(getattr(response, "iter_content", None)).__name__
+    _is_mock_iter = _iter_type_name in {
+        "MagicMock",
+        "Mock",
+        "NonCallableMagicMock",
+        "AsyncMock",
+    }
+    is_real_response = isinstance(response, requests.Response) and not _is_mock_iter
     if not is_real_response:
         raw_content = getattr(response, "content", None)
         if isinstance(raw_content, (bytes, bytearray)):
@@ -437,14 +466,12 @@ def _read_bounded_trend_bytes(
             raise ValueError("Trend response exceeds size limit")
         return raw_content
 
-    iter_content = getattr(response, "iter_content", None)
-    has_explicit_iter = callable(iter_content) and type(iter_content).__name__ not in {
-        "MagicMock",
-        "Mock",
-        "NonCallableMagicMock",
-        "AsyncMock",
-    }
-    if callable(iter_content) and (is_real_response or has_explicit_iter):
+    iter_content = None
+    has_explicit_iter = False
+    if isinstance(response, _ChunkedResponse):
+        iter_content = response.iter_content
+        has_explicit_iter = callable(iter_content) and not _is_mock_iter
+    if iter_content is not None and (is_real_response or has_explicit_iter):
         buf = bytearray()
         for chunk in iter_content(chunk_size=65536):
             if not chunk:

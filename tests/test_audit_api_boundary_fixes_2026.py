@@ -139,8 +139,31 @@ class TestDependencyAuditAndDocConsistency:
         env = dict(os.environ)
         env["PIPAPI_PYTHON_LOCATION"] = sys.executable
 
+        # Single source of truth for tolerated advisories: parse the
+        # dedicated security-scan CI job instead of duplicating the list.
+        # CI tolerates the unfixed orjson 3.13.0 advisories
+        # (PYSEC-2026-4403..4406, no fixed release yet) while keeping
+        # ``--strict`` for every other advisory; this test must apply the
+        # same ignores or it fails on the known-unfixed set alone.
+        ci_workflow = (ROOT_DIR / ".github" / "workflows" / "ci.yml").read_text(
+            encoding="utf-8"
+        )
+        ignore_vulns = re.findall(r"--ignore-vuln\s+(PYSEC-\d+-\d+)", ci_workflow)
+        ignore_flags = [
+            flag for vuln in ignore_vulns for flag in ("--ignore-vuln", vuln)
+        ]
+
         if uv_bin:
-            cmd = [uv_bin, "run", "--locked", "--group", "security", "pip-audit", "--strict"]
+            cmd = [
+                uv_bin,
+                "run",
+                "--locked",
+                "--group",
+                "security",
+                "pip-audit",
+                "--strict",
+                *ignore_flags,
+            ]
         else:
             venv_pip_audit = (
                 ROOT_DIR
@@ -155,7 +178,7 @@ class TestDependencyAuditAndDocConsistency:
 
             if pip_audit is None:
                 pytest.skip("pip-audit executable not found in PATH or virtualenv")
-            cmd = [pip_audit, "--strict"]
+            cmd = [pip_audit, "--strict", *ignore_flags]
 
         res = subprocess.run(
             cmd,

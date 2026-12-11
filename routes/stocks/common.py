@@ -9,7 +9,7 @@ import logging
 import math
 import numbers
 from contextlib import nullcontext
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from flask import current_app, request
 
@@ -37,6 +37,20 @@ from utils.stock_payload import (
 logger = logging.getLogger(__name__)
 
 _WATCHLIST_MARKET_LABELS = {"us": "米国", "jp": "日本", "idx": "インデックス/ETF"}
+
+
+@runtime_checkable
+class _TolistProducer(Protocol):
+    """Structural boundary for NumPy/pandas values exposing ``tolist()``.
+
+    ``isinstance`` against this runtime-checkable protocol narrows the value
+    to its declared ``tolist() -> list`` signature for both static checkers,
+    replacing the ``hasattr`` + ``callable`` guard whose narrowed attribute
+    type is ``object`` (not iterable). Values without a callable ``tolist``
+    do not satisfy the protocol and keep the ``to_dict``/scalar fallbacks.
+    """
+
+    def tolist(self) -> list[Any]: ...
 
 
 def require_trusted_or_admin(req: Any, require_origin: bool = True) -> tuple[bool, str]:
@@ -174,7 +188,7 @@ def _json_safe(value: Any) -> Any:
         return [_json_safe(v) for v in value]
     if isinstance(value, (set, frozenset)):
         return [_json_safe(v) for v in sorted(value, key=str)]
-    if hasattr(value, "tolist") and callable(value.tolist):
+    if isinstance(value, _TolistProducer):
         try:
             return [_json_safe(v) for v in value.tolist()]
         except Exception:

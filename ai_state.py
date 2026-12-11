@@ -21,6 +21,7 @@ from constants import (
     MISTRAL_BASE_URL,
     STREAM_CHAT_MAX_CONCURRENT,
 )
+from market_state import read_usdjpy_snapshot_from
 
 logger = logging.getLogger("backend")
 
@@ -35,9 +36,9 @@ def _tracked_usdjpy_rate() -> float:
         from app_state import app_state
 
         market = app_state.market
-        snapshot_fn = getattr(market, "get_usdjpy_rate_snapshot", None)
-        if callable(snapshot_fn):
-            rate, _ = snapshot_fn()
+        snapshot = read_usdjpy_snapshot_from(market)
+        if snapshot is not None:
+            rate, _ = snapshot
         else:
             raw_rate = getattr(market, "last_usdjpy_rate", 0.0)
             rate = float(raw_rate or 0.0)

@@ -271,6 +271,61 @@ def init_db() -> None:
 # instance is created. This avoids side effects at import time.
 
 
+class _ConnState:
+    """Track active transaction leases and pending close state for one connection."""
+
+    __slots__ = ("close_requested", "closed", "closing", "conn", "in_use", "owner_tid")
+
+    def __init__(self, conn: sqlite3.Connection, owner_tid: int) -> None:
+        self.conn = conn
+        self.owner_tid = owner_tid
+        self.in_use = 0
+        self.close_requested = False
+        self.closing = False
+        self.closed = False
+
+
+def _retire_conn(
+    conn: sqlite3.Connection,
+    active_conns: set[sqlite3.Connection],
+    conns_lock: threading.Lock,
+    conn_states: dict[sqlite3.Connection, _ConnState] | None = None,
+    conns_cond: threading.Condition | None = None,
+) -> bool:
+    """Retire *conn* and close it only when no transaction lease is active.
+
+    CPython's ``sqlite3`` extension releases the GIL during ``sqlite3_step`` /
+    ``sqlite3_prepare_v2``; closing a ``check_same_thread=False`` connection from
+    another thread concurrently causes a C-level use-after-free / access violation.
+    When *conn* currently has ``in_use > 0``, mark ``close_requested = True`` so
+    the owning thread closes it once its transaction finishes.
+    """
+    should_close = False
+    lock_ctx: Any = conns_cond if conns_cond is not None else conns_lock
+    with lock_ctx:
+        active_conns.discard(conn)
+        if conn_states is not None:
+            state = conn_states.get(conn)
+            if state is None or state.closed:
+                return False
+            state.close_requested = True
+            if state.in_use > 0 or state.closing:
+                return False
+            state.closed = True
+            conn_states.pop(conn, None)
+            if conns_cond is not None:
+                conns_cond.notify_all()
+            should_close = True
+        else:
+            should_close = True
+    if should_close:
+        try:
+            conn.close()
+        except (sqlite3.Error, OSError) as exc:
+            logger.debug("Error closing chat history connection: %s", exc)
+    return should_close
+
+
 class _ThreadConnectionGuard:
     """Close a thread-local SQLite connection when its owning thread exits.
 
@@ -286,10 +341,14 @@ class _ThreadConnectionGuard:
         conn: sqlite3.Connection,
         active_conns: set[sqlite3.Connection],
         conns_lock: threading.Lock,
+        conn_states: dict[sqlite3.Connection, _ConnState] | None = None,
+        conns_cond: threading.Condition | None = None,
     ) -> None:
         self.conn: sqlite3.Connection | None = conn
         self.active_conns = active_conns
         self.conns_lock = conns_lock
+        self.conn_states = conn_states
+        self.conns_cond = conns_cond
 
     def close(self) -> None:
         conn = self.conn
@@ -297,12 +356,13 @@ class _ThreadConnectionGuard:
             return
         self.conn = None
         try:
-            conn.close()
-        except Exception:
-            pass
-        try:
-            with self.conns_lock:
-                self.active_conns.discard(conn)
+            _retire_conn(
+                conn,
+                self.active_conns,
+                self.conns_lock,
+                self.conn_states,
+                self.conns_cond,
+            )
         except Exception:
             pass
 
@@ -337,6 +397,8 @@ class SQLiteChatHistoryStore:
         self._local = threading.local()
         self._active_conns: set[sqlite3.Connection] = set()
         self._conns_lock = threading.Lock()
+        self._conns_cond = threading.Condition(self._conns_lock)
+        self._conn_states: dict[sqlite3.Connection, _ConnState] = {}
         self._conn_epoch: int = 0
         # Defer DB creation/migrations until first connection when lazy_init=True
         # (used by module-level AppState so importing app_state has no disk I/O).
@@ -354,6 +416,8 @@ class SQLiteChatHistoryStore:
                 self._local,
                 self._active_conns,
                 self._conns_lock,
+                self._conn_states,
+                self._conns_cond,
             )
         except Exception:
             self._finalizer = None
@@ -371,38 +435,73 @@ class SQLiteChatHistoryStore:
 
     def __del__(self) -> None:
         try:
-            self.close_all()
+            self.close_all(wait_timeout=0.0)
         except Exception:
             pass
 
     @staticmethod
-    def _close_local_conn(local, active_conns=None, conns_lock=None) -> None:
+    def _close_local_conn(
+        local,
+        active_conns=None,
+        conns_lock=None,
+        conn_states=None,
+        conns_cond=None,
+    ) -> None:
         guard = getattr(local, "guard", None)
         if guard is not None:
             guard.close()
             local.guard = None
         conn = getattr(local, "conn", None)
         if conn is not None:
-            try:
-                conn.close()
-            except (sqlite3.Error, OSError):
-                pass
+            if active_conns is not None and conns_lock is not None:
+                _retire_conn(conn, active_conns, conns_lock, conn_states, conns_cond)
+            else:
+                try:
+                    conn.close()
+                except (sqlite3.Error, OSError):
+                    pass
             local.conn = None
         if active_conns is not None and conns_lock is not None:
+            to_close: list[sqlite3.Connection] = []
             try:
                 with conns_lock:
+                    if conn_states is not None:
+                        for c, state in list(conn_states.items()):
+                            state.close_requested = True
+                            active_conns.discard(c)
+                            if state.in_use == 0 and not state.closed and not state.closing:
+                                state.closed = True
+                                conn_states.pop(c, None)
+                                to_close.append(c)
                     for c in list(active_conns):
-                        try:
-                            c.close()
-                        except (sqlite3.Error, OSError):
-                            pass
-                    active_conns.clear()
+                        active_conns.discard(c)
+                        if conn_states is None or c not in conn_states:
+                            to_close.append(c)
+                    if conns_cond is not None and to_close:
+                        conns_cond.notify_all()
+                for c in to_close:
+                    try:
+                        c.close()
+                    except (sqlite3.Error, OSError):
+                        pass
             except Exception:  # nosec B110
                 pass
 
     # ------------------------------------------------------------------
     # Connection-per-thread management
     # ------------------------------------------------------------------
+
+    def _detach_local_refs(self, expected_conn: sqlite3.Connection | None = None) -> None:
+        """Clear thread-local connection refs without closing an externally retired handle."""
+        cur = getattr(self._local, "conn", None)
+        if expected_conn is not None and cur is not expected_conn:
+            return
+        stale_guard = getattr(self._local, "guard", None)
+        if stale_guard is not None:
+            stale_guard.conn = None
+        self._local.conn = None  # type: ignore[attr-defined]
+        self._local.guard = None  # type: ignore[attr-defined]
+        self._local.conn_epoch = None  # type: ignore[attr-defined]
 
     def _get_connection(self) -> sqlite3.Connection:
         """Return a connection for the current thread (lazy-created per thread).
@@ -421,12 +520,7 @@ class SQLiteChatHistoryStore:
                     return conn
                 # Close-all ran on another thread and closed this connection; detach
                 # the stale thread-local reference before creating a replacement.
-                stale_guard = getattr(self._local, "guard", None)
-                if stale_guard is not None:
-                    stale_guard.conn = None
-                self._local.conn = None  # type: ignore[attr-defined]
-                self._local.guard = None  # type: ignore[attr-defined]
-                self._local.conn_epoch = None  # type: ignore[attr-defined]
+                self._detach_local_refs()
             # A transient failure during the one-shot init (locked DB, WAL
             # recovery, disk error) used to leave the process without a schema
             # until restart. Retry lazily before opening the first connection.
@@ -456,6 +550,7 @@ class SQLiteChatHistoryStore:
                 raise
             stale_conn: sqlite3.Connection | None = None
             created_epoch = current_epoch
+            owner_tid = threading.get_ident()
             with self._conns_lock:
                 # Discard connections opened concurrently across a close_all()
                 # barrier so they cannot leak or masquerade under the new epoch.
@@ -463,6 +558,7 @@ class SQLiteChatHistoryStore:
                     stale_conn = conn
                 else:
                     self._active_conns.add(conn)
+                    self._conn_states[conn] = _ConnState(conn, owner_tid)
                     created_epoch = self._conn_epoch
             if stale_conn is not None:
                 try:
@@ -472,7 +568,11 @@ class SQLiteChatHistoryStore:
                 continue
             self._local.conn = conn
             self._local.guard = _ThreadConnectionGuard(
-                conn, self._active_conns, self._conns_lock
+                conn,
+                self._active_conns,
+                self._conns_lock,
+                self._conn_states,
+                self._conns_cond,
             )
             self._local.conn_epoch = created_epoch
             return conn
@@ -509,30 +609,109 @@ class SQLiteChatHistoryStore:
         """
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
         guard = getattr(self._local, "guard", None)
-        if guard is not None:
-            guard.close()
-        elif conn is not None:
-            try:
-                conn.close()
-            except (sqlite3.Error, OSError) as exc:
-                logger.debug("Error closing thread-local chat history connection: %s", exc)
-            with self._conns_lock:
-                self._active_conns.discard(conn)
         self._local.conn = None  # type: ignore[attr-defined]
         self._local.guard = None  # type: ignore[attr-defined]
         self._local.conn_epoch = None  # type: ignore[attr-defined]
+        if guard is not None:
+            guard.close()
+        elif conn is not None:
+            _retire_conn(
+                conn,
+                self._active_conns,
+                self._conns_lock,
+                self._conn_states,
+                self._conns_cond,
+            )
 
-    def close_all(self) -> None:
-        """Close all active SQLite connections across all threads."""
+    def close_all(self, *, wait_timeout: float = 2.0) -> None:
+        """Close all active SQLite connections across all threads.
+
+        Connections idle between transactions are closed immediately. Connections
+        actively running a transaction on another thread are marked for deferred
+        close (to prevent C-level access violations in ``sqlite3``) and waited
+        on up to *wait_timeout* seconds until their owning thread finishes and
+        closes them.
+        """
         self.close()
-        with self._conns_lock:
+        to_close: list[sqlite3.Connection] = []
+        caller_tid = threading.get_ident()
+        with self._conns_cond:
             self._conn_epoch += 1
+            for conn, state in list(self._conn_states.items()):
+                state.close_requested = True
+                self._active_conns.discard(conn)
+                if state.in_use == 0 and not state.closed and not state.closing:
+                    state.closed = True
+                    self._conn_states.pop(conn, None)
+                    to_close.append(conn)
             for conn in list(self._active_conns):
-                try:
-                    conn.close()
-                except (sqlite3.Error, OSError) as exc:
-                    logger.debug("Error closing tracked chat history connection: %s", exc)
-            self._active_conns.clear()
+                self._active_conns.discard(conn)
+                if conn not in self._conn_states:
+                    to_close.append(conn)
+        for conn in to_close:
+            try:
+                conn.close()
+            except (sqlite3.Error, OSError) as exc:
+                logger.debug("Error closing tracked chat history connection: %s", exc)
+        if wait_timeout > 0:
+            deadline = time.monotonic() + wait_timeout
+            with self._conns_cond:
+                while True:
+                    pending_other = any(
+                        s.close_requested
+                        and s.owner_tid != caller_tid
+                        and (s.in_use > 0 or s.closing)
+                        for s in self._conn_states.values()
+                    )
+                    if not pending_other:
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._conns_cond.wait(timeout=remaining)
+
+    def _acquire_tx_conn(self) -> tuple[sqlite3.Connection, bool]:
+        """Acquire an active-use lease on the thread's connection for one attempt."""
+        for _ in range(8):
+            conn = self._get_connection()
+            with self._conns_lock:
+                state = self._conn_states.get(conn)
+                if state is not None and not state.close_requested and not state.closed:
+                    state.in_use += 1
+                    return conn, True
+                if getattr(self._local, "conn", None) is not conn:
+                    return conn, False
+            # close_all() retired this connection right after _get_connection();
+            # detach the stale reference and reconnect under the new epoch.
+            self._detach_local_refs(conn)
+        raise RuntimeError("Failed to acquire active SQLite chat history connection")
+
+    def _release_tx_conn(self, conn: sqlite3.Connection) -> None:
+        """Release an active-use lease and complete any deferred close."""
+        should_close = False
+        with self._conns_cond:
+            state = self._conn_states.get(conn)
+            if state is None:
+                return
+            if state.in_use > 0:
+                state.in_use -= 1
+            if state.in_use == 0 and state.close_requested and not state.closed:
+                state.closed = True
+                state.closing = True
+                self._active_conns.discard(conn)
+                should_close = True
+            elif state.in_use == 0:
+                self._conns_cond.notify_all()
+        if should_close:
+            self._detach_local_refs(conn)
+            try:
+                conn.close()
+            except (sqlite3.Error, OSError) as exc:
+                logger.debug("Error closing deferred chat history connection: %s", exc)
+            finally:
+                with self._conns_cond:
+                    self._conn_states.pop(conn, None)
+                    self._conns_cond.notify_all()
 
     # ------------------------------------------------------------------
     # Transaction helpers
@@ -547,9 +726,11 @@ class SQLiteChatHistoryStore:
         max_retries = 8
         backoff = 0.05
         for attempt in range(max_retries):
-            conn = self._get_connection()
-            cursor = conn.cursor()
+            conn, leased = self._acquire_tx_conn()
+            cursor: sqlite3.Cursor | None = None
+            retry_sleep: float | None = None
             try:
+                cursor = conn.cursor()
                 # Open ONE transaction spanning the callback's reads AND writes
                 # so a concurrent writer cannot slip between them and get
                 # clobbered by the write-back (C-2). With WAL + a deferred BEGIN,
@@ -567,10 +748,10 @@ class SQLiteChatHistoryStore:
                     pass
                 err_msg = str(exc).lower()
                 if ("locked" in err_msg or "busy" in err_msg) and attempt < max_retries - 1:
-                    time.sleep(backoff)
+                    retry_sleep = backoff
                     backoff *= 2
-                    continue
-                raise
+                else:
+                    raise
             except Exception:
                 try:
                     conn.rollback()
@@ -588,10 +769,15 @@ class SQLiteChatHistoryStore:
                         conn.rollback()
                 except sqlite3.Error:
                     pass
-                try:
-                    cursor.close()
-                except Exception:
-                    pass
+                if cursor is not None:
+                    try:
+                        cursor.close()
+                    except Exception:
+                        pass
+                if leased:
+                    self._release_tx_conn(conn)
+            if retry_sleep is not None:
+                time.sleep(retry_sleep)
 
     # ------------------------------------------------------------------
     # Append-only helper (M-4)

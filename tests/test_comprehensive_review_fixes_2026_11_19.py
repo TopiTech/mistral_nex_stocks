@@ -460,8 +460,10 @@ def test_async_chat_persists_assistant_reply_even_without_second_poll():
             )
     finally:
         block_event.set()
-        real_executor.shutdown(wait=False)
-        app_state.execution.executor = orig_executor
+        try:
+            real_executor.shutdown(wait=True)
+        finally:
+            app_state.execution.executor = orig_executor
         with ra.chat_fetch_lock:
             ra.chat_fetch_inflight.clear()
             ra.chat_result_cache.clear()

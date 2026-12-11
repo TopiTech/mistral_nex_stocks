@@ -626,8 +626,11 @@ def test_chat_job_stores_none_on_error_and_survives_history_db_failure():
             assert json.loads(resp2.data)["reply"] == "Clean Sync Reply"
             assert call_count >= 2
     finally:
-        real_executor.shutdown(wait=False)
-        app_state.execution.executor = orig_executor
+        err_gate.set()
+        try:
+            real_executor.shutdown(wait=True)
+        finally:
+            app_state.execution.executor = orig_executor
         with ra.chat_fetch_lock:
             ra.chat_fetch_inflight.clear()
             ra.chat_result_cache.clear()
@@ -729,8 +732,10 @@ def test_analyze_v2_sanitizes_provider_error_secrets():
             assert "Bearer secret" not in serialized
     finally:
         analyze_gate.set()
-        real_executor.shutdown(wait=False)
-        app_state.execution.executor = orig_executor
+        try:
+            real_executor.shutdown(wait=True)
+        finally:
+            app_state.execution.executor = orig_executor
         with ra.analyze_fetch_lock:
             ra.analyze_fetch_inflight.clear()
             ra.analyze_result_cache.clear()
@@ -1230,8 +1235,10 @@ def test_analyze_v2_tolerates_none_from_get_stock_info_cached():
             assert body2.get("fetching") is not True
     finally:
         analyze_gate.set()
-        real_executor.shutdown(wait=False)
-        app_state.execution.executor = orig_executor
+        try:
+            real_executor.shutdown(wait=True)
+        finally:
+            app_state.execution.executor = orig_executor
         with ra.analyze_fetch_lock:
             ra.analyze_fetch_inflight.clear()
             ra.analyze_result_cache.clear()

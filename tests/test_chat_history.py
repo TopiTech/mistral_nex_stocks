@@ -352,3 +352,129 @@ def test_sqlite_chat_history_reset_for_testing(temp_db):
 
     assert getattr(store1._local, "conn", None) is None
     assert getattr(store2._local, "conn", None) is None
+
+
+def test_close_all_defers_closing_active_transaction_connection(temp_db):
+    """close_all() must not close a connection while another thread is inside a transaction."""
+    import sqlite3
+    import threading
+    import time
+
+    store = SQLiteChatHistoryStore()
+    entered_tx = threading.Event()
+    allow_exit = threading.Event()
+    worker_conn_holder: list[sqlite3.Connection] = []
+    worker_errors: list[BaseException] = []
+    closer_errors: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            def _tx(conn, cursor):
+                worker_conn_holder.append(conn)
+                entered_tx.set()
+                assert allow_exit.wait(timeout=5.0)
+                # Connection must still be alive and usable after close_all() requested retirement.
+                assert cursor.execute("SELECT 1").fetchone()[0] == 1
+                return True
+
+            assert store._execute_in_transaction(_tx) is True
+        except BaseException as exc:
+            worker_errors.append(exc)
+
+    def _closer() -> None:
+        try:
+            store.close_all(wait_timeout=5.0)
+        except BaseException as exc:
+            closer_errors.append(exc)
+
+    worker = threading.Thread(target=_worker)
+    worker.start()
+    try:
+        assert entered_tx.wait(timeout=5.0)
+        worker_conn = worker_conn_holder[0]
+
+        closer = threading.Thread(target=_closer)
+        closer.start()
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with store._conns_lock:
+                state = store._conn_states.get(worker_conn)
+                if state is not None and state.close_requested:
+                    break
+            time.sleep(0.005)
+        else:
+            raise AssertionError("close_all() did not mark active connection for deferred close")
+
+        # close_all() must still be waiting and must not have closed the connection yet.
+        assert closer.is_alive()
+        assert worker_conn not in store._active_conns
+
+        allow_exit.set()
+        worker.join(timeout=5.0)
+        closer.join(timeout=5.0)
+        assert not worker.is_alive()
+        assert not closer.is_alive()
+    finally:
+        allow_exit.set()
+        worker.join(timeout=1.0)
+
+    assert worker_errors == []
+    assert closer_errors == []
+    assert store._active_conns == set()
+    assert store._conn_states == {}
+    with pytest.raises(sqlite3.ProgrammingError):
+        worker_conn_holder[0].execute("SELECT 1")
+
+
+def test_concurrent_queries_and_close_all_never_crash_or_leak(temp_db):
+    """Repeated concurrent reads/writes and close_all() must remain thread-safe."""
+    import threading
+
+    store = SQLiteChatHistoryStore()
+    store["seed"] = [{"role": "user", "content": "hello"}]
+    stop = threading.Event()
+    errors: list[BaseException] = []
+
+    def _writer() -> None:
+        try:
+            for idx in range(30):
+                if stop.is_set():
+                    break
+                store.append_message_if_not_duplicate(
+                    "seed",
+                    {"role": "assistant", "content": f"reply-{idx}"},
+                )
+        except BaseException as exc:
+            errors.append(exc)
+
+    def _reader() -> None:
+        try:
+            for _ in range(30):
+                if stop.is_set():
+                    break
+                msgs = store.get("seed")
+                assert msgs is not None and len(msgs) >= 1
+        except BaseException as exc:
+            errors.append(exc)
+
+    t_w = threading.Thread(target=_writer)
+    t_r = threading.Thread(target=_reader)
+    t_w.start()
+    t_r.start()
+    try:
+        for _ in range(30):
+            store.close_all(wait_timeout=1.0)
+        t_w.join(timeout=10.0)
+        t_r.join(timeout=10.0)
+        assert not t_w.is_alive()
+        assert not t_r.is_alive()
+    finally:
+        stop.set()
+        t_w.join(timeout=1.0)
+        t_r.join(timeout=1.0)
+        store.close_all(wait_timeout=1.0)
+
+    assert errors == []
+    assert store._active_conns == set()
+    assert store._conn_states == {}

@@ -346,7 +346,7 @@ class APIChatImprovedTestCase(APIIntegrationTestCase):
         block_event = threading.Event()
 
         def slow_chat(*args, **kwargs):
-            block_event.wait()
+            block_event.wait(timeout=5)
             return self._make_chat_response("Slow Response")
 
         mock_chat.side_effect = slow_chat
@@ -391,14 +391,13 @@ class APIChatImprovedTestCase(APIIntegrationTestCase):
                     data2 = json.loads(response2.data)
                     self.assertTrue(data2.get("fetching"))
         finally:
-            # Always release the background thread and shut down the executor
-            # to prevent worker thread deadlocks if any assertion fails.
+            # Always release the background thread and wait for executor teardown
+            # so worker threads never outlive the test into state reset.
             block_event.set()
             try:
-                real_executor.shutdown(wait=False, cancel_futures=True)
-            except Exception:
-                pass
-            app_state.execution.executor = original_executor
+                real_executor.shutdown(wait=True, cancel_futures=True)
+            finally:
+                app_state.execution.executor = original_executor
 
         # Verify chat history contains user messages (and duplicate is deduplicated)
         chat_key = self._chat_key("us", test_symbol)
@@ -470,7 +469,7 @@ class APIChatImprovedTestCase(APIIntegrationTestCase):
 
         # Patch chat_history close method directly
         original_close = app_state.ai.chat_history.close
-        mock_close = MagicMock()
+        mock_close = MagicMock(side_effect=original_close)
         app_state.ai.chat_history.close = mock_close
 
         try:
@@ -596,7 +595,7 @@ class APIChatImprovedTestCase(APIIntegrationTestCase):
         app_state.execution.executor = real_executor
 
         original_close = app_state.ai.chat_history.close
-        mock_close = MagicMock()
+        mock_close = MagicMock(side_effect=original_close)
         app_state.ai.chat_history.close = mock_close
 
         try:
@@ -624,9 +623,11 @@ class APIChatImprovedTestCase(APIIntegrationTestCase):
                 mock_close.assert_called()
         finally:
             block_event.set()
-            app_state.ai.chat_history.close = original_close
-            app_state.execution.executor = original_executor
-            real_executor.shutdown(wait=False)
+            try:
+                real_executor.shutdown(wait=True, cancel_futures=True)
+            finally:
+                app_state.ai.chat_history.close = original_close
+                app_state.execution.executor = original_executor
 
     def test_api_chat_history_setup_failure_releases_inflight(self):
         """A history-store failure must not leave the token permanently in-flight."""

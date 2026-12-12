@@ -53,11 +53,6 @@ def _finite_numeric_value(value: object) -> float | None:
     return None
 
 
-def _is_oversized_positive_int(value: object) -> bool:
-    """Return True when *value* is a positive non-bool int that overflows IEEE-754 float."""
-    return isinstance(value, int) and not is_bool_like(value) and value > 0
-
-
 def _producer_symbol(payload: object) -> str | None:
     """Return a validated symbol from a producer payload, or ``None``.
 
@@ -245,12 +240,19 @@ class RealtimeMarketEngine:
             or is_jp_stock_code(bare_code)
         )
         decimals = 2 if is_jpy else 4
-        raw_price_input = payload.get("price")
         has_price_key = "price" in payload
-        price = _finite_numeric_value(raw_price_input)
+        price = _finite_numeric_value(payload.get("price"))
         ch_val = _finite_numeric_value(payload.get("change"))
-        oversized_price = price is None and _is_oversized_positive_int(raw_price_input)
-        if has_price_key and not oversized_price and (price is None or price <= 0):
+        # A price that cannot be represented as a finite positive float (bool,
+        # NaN/Inf, an int above IEEE-754's range such as ``10**400``, a string
+        # or a container) is invalid producer data, exactly like a negative or
+        # zero price. It must be dropped here: publishing it would put a value
+        # the stored ``TickerPayload`` contract cannot hold into the market
+        # store, and ``json.dumps`` would emit a huge numeric literal that the
+        # browser parses as ``Infinity``. An earlier guard let such integers
+        # through only to avoid the ``OverflowError`` from ``float(10**400)``;
+        # rejecting them at the boundary fixes the cause instead.
+        if has_price_key and (price is None or price <= 0):
             return
         if not has_price_key and ch_val is None:
             return
@@ -346,13 +348,12 @@ class RealtimeMarketEngine:
         )
         decimals = 2 if is_jp else 4
 
-        raw_price_input = payload.get("price")
-        raw_price = _finite_numeric_value(raw_price_input)
-        oversized_price = raw_price is None and _is_oversized_positive_int(raw_price_input)
-        if not oversized_price and (raw_price is None or raw_price <= 0):
+        raw_price = _finite_numeric_value(payload.get("price"))
+        # Same contract as _handle_producer_update: an unrepresentable price
+        # (e.g. ``10**400``) is invalid data, not a quote to publish.
+        if raw_price is None or raw_price <= 0:
             return
-        if raw_price is not None:
-            payload["price"] = round(raw_price, decimals)
+        payload["price"] = round(raw_price, decimals)
 
         raw_ch = _finite_numeric_value(payload.get("change"))
         raw_chp = _finite_numeric_value(payload.get("change_percent"))

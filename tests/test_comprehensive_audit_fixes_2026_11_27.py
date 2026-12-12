@@ -261,8 +261,14 @@ def test_openai_service_blocks_3xx_redirects_and_tags_provider() -> None:
             app_state.market.circuit_states["openai_compatible"] = CircuitState()
 
 
-def test_realtime_engine_handles_oversized_int_payload_without_overflow() -> None:
-    """RealtimeMarketEngine ticker & PTS ingestion must not raise OverflowError on huge integers."""
+def test_realtime_engine_rejects_oversized_int_payload_without_overflow() -> None:
+    """Huge integer prices are invalid and must be dropped, not stored or raised.
+
+    ``float(10**400)`` raises OverflowError, so the payload cannot satisfy the
+    finite-float price contract. Rejecting it at the ingestion boundary keeps
+    the store JSON-safe (a published 401-digit literal is parsed as Infinity by
+    browsers) and matches the handling of every other invalid price.
+    """
     from services.realtime.engine import RealtimeMarketEngine
 
     engine = RealtimeMarketEngine()
@@ -277,9 +283,13 @@ def test_realtime_engine_handles_oversized_int_payload_without_overflow() -> Non
         engine._handle_pts_update(
             {"symbol": "7203.T", "price": huge, "change": huge, "change_percent": huge}
         )
+        # A valid quote for the same symbols still lands: only the invalid
+        # value is rejected, the producer path itself is not wedged.
+        engine._handle_producer_update({"symbol": "AAPL", "price": 101.0})
+        engine._handle_pts_update({"symbol": "7203.T", "price": 2800.0})
     with engine.store_lock:
-        assert "AAPL" in engine.market_store
-        assert "7203.T" in engine.pts_store
+        assert engine.market_store["AAPL"]["price"] == 101.0
+        assert engine.pts_store["7203.T"]["price"] == 2800.0
 
 
 # ---------------------------------------------------------------------------

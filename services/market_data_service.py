@@ -117,6 +117,9 @@ def _build_market_row(
         normalize_optional_number(source.get("close")),
         normalize_optional_number(source.get("regularMarketPrice")),
         normalize_optional_number(source.get("currentPrice")),
+        normalize_optional_number(source.get("regularMarketPreviousClose")),
+        normalize_optional_number(source.get("previousClose")),
+        normalize_optional_number(source.get("navPrice")),
     )
     price = price_val if price_val is not None else 0.0
 

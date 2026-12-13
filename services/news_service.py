@@ -5,6 +5,7 @@ import threading
 from collections.abc import Callable
 from concurrent.futures import wait
 from datetime import UTC, datetime
+from typing import Any
 
 from constants import (
     CACHE_DURATION_NEWS,
@@ -30,6 +31,7 @@ from services.search_service import (
     collect_market_trending_titles,
 )
 from utils.caching import (
+    CACHE_FETCHING,
     _set_cached_value,
     get_cached,
     get_cached_context_with_negative_cache,
@@ -208,10 +210,10 @@ class NewsService:
                 try:
                     result = fut.result()
                     if target == "us_context":
-                        us_context = result or ""
+                        us_context = result if isinstance(result, str) else ""
                         retrieve_status["us"] = "success" if us_context else "empty"
                     elif target == "jp_context":
-                        jp_context = result or ""
+                        jp_context = result if isinstance(result, str) else ""
                         retrieve_status["jp"] = "success" if jp_context else "empty"
                     elif target == "us_trends":
                         us_trends = result if isinstance(result, list) else []
@@ -478,12 +480,20 @@ class NewsService:
                     duration=CACHE_DURATION_NEWS,
                 )
         else:
-            news_bundle = get_cached(
+            raw_bundle: Any = get_cached(
                 llm_cache_key,
                 _generate_news_bundle,
                 duration=CACHE_DURATION_NEWS,
                 valid_func=_is_valid_news_bundle,
             )
+            if raw_bundle is CACHE_FETCHING or not isinstance(raw_bundle, dict):
+                if raw_bundle is CACHE_FETCHING:
+                    logger.debug(
+                        "News bundle cache returned CACHE_FETCHING; degrading to empty bundle."
+                    )
+                news_bundle = {"us": "", "jp": "", "trends": ""}
+            else:
+                news_bundle = raw_bundle
 
         if not isinstance(news_bundle, dict):
             news_bundle = {"us": "", "jp": "", "trends": ""}

@@ -1666,6 +1666,18 @@ function _teardownStockWrapper(
   if (currentDrawerActiveWrapper === wrapper) {
     closeStockDetailDrawer();
   }
+  const fsModal =
+    typeof document !== "undefined"
+      ? document.getElementById("chart-fullscreen-modal")
+      : null;
+  if (
+    fsModal &&
+    !fsModal.classList.contains("hidden") &&
+    fsModal._activeWrapper === wrapper &&
+    typeof closeFsChartModal === "function"
+  ) {
+    closeFsChartModal();
+  }
   wrapper._chartAbortController?.abort();
   wrapper._chartAbortController = null;
   wrapper.__detailsReqController?.abort();
@@ -2134,8 +2146,19 @@ function drawPortfolioSummaryChart(holdings) {
         if (isNaN(dObj.getTime())) return;
         const dateStr = buildLocalDateKey(dObj);
         if (!dateStr) return;
+        const rawPx = d.price ?? d.c;
+        if (
+          rawPx === null ||
+          rawPx === undefined ||
+          typeof rawPx === "boolean" ||
+          (typeof rawPx === "string" && rawPx.trim() === "")
+        ) {
+          return;
+        }
+        const px = Number(rawPx);
+        if (!Number.isFinite(px) || px <= 0) return;
         allDates.add(dateStr);
-        dayMap.set(dateStr, d.price ?? d.c ?? 0);
+        dayMap.set(dateStr, px);
       });
     }
     stockHistoryMap.set(stockKey, {
@@ -2159,9 +2182,10 @@ function drawPortfolioSummaryChart(holdings) {
       lastPfChartSignature = "";
     }
     const staleCanvas =
-      typeof document !== "undefined"
-        ? document.getElementById("portfolio-summary-chart")
-        : null;
+      DOM.get("pf-summary-canvas") ||
+      (typeof document !== "undefined"
+        ? document.getElementById("pf-summary-canvas")
+        : null);
     const staleCtx = staleCanvas?.getContext?.("2d");
     if (staleCtx && staleCanvas) {
       staleCtx.clearRect(0, 0, staleCanvas.width, staleCanvas.height);
@@ -2356,10 +2380,27 @@ function updatePortfolioHeader(
     return;
   }
 
-  const numUsdJpy = Number(usdJpyRate);
+  const numUsdJpy =
+    usdJpyRate !== null &&
+    usdJpyRate !== undefined &&
+    typeof usdJpyRate !== "boolean" &&
+    String(usdJpyRate).trim() !== ""
+      ? Number(usdJpyRate)
+      : NaN;
   const currentFxRate =
     Number.isFinite(numUsdJpy) && numUsdJpy > 1.0 ? numUsdJpy : 150.0;
-  const usdJpyChange = toFiniteNumber(state.indices?.USDJPY?.change, 0);
+  const fixedFxChange =
+    typeof portfolioFixedExchangeRate !== "undefined" &&
+    portfolioFixedExchangeRate !== null &&
+    typeof portfolioFixedExchangeChange !== "undefined" &&
+    portfolioFixedExchangeChange !== null &&
+    Number.isFinite(portfolioFixedExchangeChange)
+      ? portfolioFixedExchangeChange
+      : null;
+  const usdJpyChange =
+    fixedFxChange !== null
+      ? fixedFxChange
+      : toFiniteNumber(state.indices?.USDJPY?.change, 0);
   const rawPrevFx = currentFxRate - usdJpyChange;
   const prevFxRate = rawPrevFx > 0 ? rawPrevFx : currentFxRate;
 
@@ -3436,10 +3477,13 @@ async function sendAiDrawerMessage() {
     messagesEl.scrollTop = messagesEl.scrollHeight;
   } catch (err) {
     if (
-      generation !== aiDrawerSendGeneration ||
       err?.name === "AbortError" ||
-      requestController.signal.aborted
+      requestController.signal.aborted ||
+      generation !== aiDrawerSendGeneration
     ) {
+      if (loadingMsg?.parentNode) {
+        loadingMsg.remove();
+      }
       return;
     }
     loadingMsg.textContent = `エラー: ${err.message || "接続エラーが発生しました。"}`;
@@ -4819,18 +4863,22 @@ function openFullscreenChart(wrapper) {
   }
 
   const applyFsViewMode = (mode) => {
-    activeFsViewMode = mode;
-    setChartPref(stockKey, "fs_view_mode", mode);
+    const canUseTv =
+      mode === "tradingview" &&
+      Boolean(window.TradingViewManager && tvContainer);
+    const effectiveMode = canUseTv ? "tradingview" : "builtin";
+    activeFsViewMode = effectiveMode;
+    setChartPref(stockKey, "fs_view_mode", effectiveMode);
 
     if (viewToggle) {
       viewToggle.querySelectorAll("[data-fs-view]").forEach((btn) => {
-        const isActive = btn.dataset.fsView === mode;
+        const isActive = btn.dataset.fsView === effectiveMode;
         btn.classList.toggle("active", isActive);
         btn.setAttribute("aria-pressed", String(isActive));
       });
     }
 
-    if (mode === "tradingview" && window.TradingViewManager && tvContainer) {
+    if (canUseTv) {
       bumpFsToolbarReqId();
       if (canvas) destroyChart(canvas);
       if (canvasWrapper) canvasWrapper.classList.add("hidden");
@@ -5010,11 +5058,19 @@ function closeFsChartModal() {
     }
     if (
       modal._previousFocus &&
-      typeof modal._previousFocus.focus === "function"
+      typeof modal._previousFocus.focus === "function" &&
+      modal._previousFocus.isConnected !== false
     ) {
       modal._previousFocus.focus();
-      modal._previousFocus = null;
+    } else if (typeof document !== "undefined") {
+      const fallback = document.querySelector?.(
+        "#searchInput, .main-header a, .main-header button, main a, main button",
+      );
+      if (fallback && typeof fallback.focus === "function") {
+        fallback.focus();
+      }
     }
+    modal._previousFocus = null;
   }
 }
 

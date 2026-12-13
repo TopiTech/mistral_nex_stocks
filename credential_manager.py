@@ -743,11 +743,13 @@ def get_api_credential_state() -> dict[str, Any]:
     if isinstance(configured_model, str) and configured_model.strip():
         model_name = configured_model.strip()
     else:
+        from constants import DEFAULT_CONFIG_MISTRAL_MODEL
+
         default_model = config_store.DEFAULT_CONFIG.get("mistral_model")
         model_name = (
             default_model.strip()
             if isinstance(default_model, str) and default_model.strip()
-            else "mistral-medium-3.5"
+            else DEFAULT_CONFIG_MISTRAL_MODEL
         )
 
     from config_utils import resolve_model_target
@@ -846,10 +848,12 @@ def get_model_name() -> str:
         cleaned = configured_model.strip()
         if cleaned:
             return cleaned
+    from constants import DEFAULT_CONFIG_MISTRAL_MODEL
+
     default_model = config_store.DEFAULT_CONFIG.get("mistral_model")
     if isinstance(default_model, str) and default_model.strip():
         return default_model.strip()
-    return "mistral-medium-3.5"
+    return DEFAULT_CONFIG_MISTRAL_MODEL
 
 
 def set_model_name(model_name: str) -> bool:

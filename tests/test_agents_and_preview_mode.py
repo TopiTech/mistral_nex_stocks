@@ -227,7 +227,7 @@ def test_agents_api_completion_routing(mock_load_agent):
     save_api_credentials(
         mistral_api_key="01234567890123456789012345678901",
         api_mode="agents",
-        agent_id="ag_sample_test",
+        agent_id="00000000-0000-0000-0000-000000000001",
     )
 
     async def _mock_run(*args, **kwargs):
@@ -246,7 +246,7 @@ def test_agents_api_completion_routing(mock_load_agent):
     )
     assert res["choices"][0]["message"]["content"] == "Agent response text"
     mock_load_agent.assert_called_once_with(
-        "ag_sample_test", api_key="01234567890123456789012345678901"
+        "00000000-0000-0000-0000-000000000001", api_key="01234567890123456789012345678901"
     )
     mock_agent.run.assert_called_once()
 
@@ -262,7 +262,7 @@ def test_agents_api_streaming_routing(mock_load_agent):
     save_api_credentials(
         mistral_api_key="01234567890123456789012345678901",
         api_mode="agents",
-        agent_id="ag_stream_test",
+        agent_id="00000000-0000-0000-0000-000000000002",
     )
 
     async def _mock_run(*args, **kwargs):
@@ -419,7 +419,7 @@ def test_agents_api_structured_output_json_schema(mock_load_agent):
     save_api_credentials(
         mistral_api_key="01234567890123456789012345678901",
         api_mode="agents",
-        agent_id="ag_sample_structured",
+        agent_id="00000000-0000-0000-0000-000000000003",
     )
 
     async def _mock_run(*args, **kwargs):
@@ -451,7 +451,7 @@ def test_agents_api_structured_output_json_schema(mock_load_agent):
         use_cache=False,
     )
     mock_load_agent.assert_called_once_with(
-        "ag_sample_structured", api_key="01234567890123456789012345678901"
+        "00000000-0000-0000-0000-000000000003", api_key="01234567890123456789012345678901"
     )
     mock_agent.run.assert_called_once()
     kwargs = mock_agent.run.call_args[1]

@@ -172,6 +172,14 @@ function clearLegacyApiKeyStorage() {
 }
 
 const toFiniteNumber = (value, fallback = 0) => {
+  if (
+    value === null ||
+    value === undefined ||
+    typeof value === "boolean" ||
+    (typeof value === "string" && value.trim() === "")
+  ) {
+    return fallback;
+  }
   const num = Number(value);
   return Number.isFinite(num) ? num : fallback;
 };
@@ -370,11 +378,20 @@ function closeModal(modalId) {
   modal.setAttribute("aria-hidden", "true");
   modal.setAttribute("inert", "");
   if (wasOpen) unlockBodyScroll();
+  const prevFocus = modal._previousFocus;
   if (
-    modal._previousFocus &&
-    typeof modal._previousFocus.focus === "function"
+    prevFocus &&
+    typeof prevFocus.focus === "function" &&
+    prevFocus.isConnected !== false
   ) {
-    modal._previousFocus.focus();
+    prevFocus.focus();
+  } else if (wasOpen && typeof document !== "undefined") {
+    const fallback = document.querySelector?.(
+      "#searchInput, .main-header a, .main-header button, main a, main button",
+    );
+    if (fallback && typeof fallback.focus === "function") {
+      fallback.focus();
+    }
   }
   modal._previousFocus = null;
 }

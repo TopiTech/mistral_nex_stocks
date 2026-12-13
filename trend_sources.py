@@ -20,9 +20,11 @@ _REAL_TIME_SLEEP = time.sleep
 from collections.abc import Iterable
 from concurrent.futures import Future, wait
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any, ClassVar, Protocol, runtime_checkable
 from urllib.parse import quote_plus, urljoin, urlsplit
 
+import httpx
 import requests
 
 from constants import (
@@ -33,6 +35,7 @@ from constants import (
     TREND_SYMBOL_QUERY_LIMIT,
 )
 from utils.http_utils import close_response_quietly
+from utils.networking import create_pinned_outbound_httpx_transport
 from utils.threading import DaemonThreadPoolExecutor
 
 try:
@@ -152,9 +155,14 @@ def _close_google_trends_client(client: Any) -> None:
                     pass
 
 
-def _invalidate_google_trends_client(market_key: str) -> None:
+def _pop_google_trends_client(market_key: str) -> Any:
+    """Pop cached Google Trends client for *market_key* under lock; caller closes it outside locks."""
     with _GOOGLE_TRENDS_CLIENT_LOCK:
-        client = _GOOGLE_TRENDS_CLIENTS.pop(market_key, None)
+        return _GOOGLE_TRENDS_CLIENTS.pop(market_key, None)
+
+
+def _invalidate_google_trends_client(market_key: str) -> None:
+    client = _pop_google_trends_client(market_key)
     _close_google_trends_client(client)
 
 
@@ -200,8 +208,16 @@ def _google_trends_client(market: str):
         backoff_factor=0.5,
         browser_config=browser_cfg,
     )
+    superseded: Any = None
     with _GOOGLE_TRENDS_CLIENT_LOCK:
-        _GOOGLE_TRENDS_CLIENTS[market_key] = client
+        existing_client = _GOOGLE_TRENDS_CLIENTS.get(market_key)
+        if existing_client is not None:
+            superseded = client
+            client = existing_client
+        else:
+            _GOOGLE_TRENDS_CLIENTS[market_key] = client
+    if superseded is not None:
+        _close_google_trends_client(superseded)
     return client
 
 
@@ -456,7 +472,7 @@ def extract_titles(items: Iterable[dict], limit: int = 15) -> list[str]:
     """アイテムリストからタイトル一覧を抽出"""
     titles: list[str] = []
     for item in dedupe_items(items)[:limit]:
-        title = _safe_text(item.get("title", ""))
+        title = _sanitize_prompt_fragment(item.get("title", ""))[:200]
         if title:
             titles.append(title)
     return titles
@@ -640,6 +656,88 @@ def _cleanup_trend_session() -> None:
 atexit.register(_cleanup_trend_session)
 
 
+class _PinnedTrendResponse:
+    """Lightweight requests-compatible response wrapper backed by pinned httpx bytes."""
+
+    def __init__(
+        self,
+        *,
+        status_code: int,
+        url: str,
+        headers: dict[str, str],
+        content: bytes,
+        encoding: str | None = None,
+    ) -> None:
+        self.status_code = status_code
+        self.url = url
+        self.headers = headers
+        self.content = content
+        self.encoding = encoding or "utf-8"
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"HTTP {self.status_code} error for {self.url}")
+
+    def json(self) -> Any:
+        return json.loads(self.content.decode(self.encoding, errors="replace"))
+
+    @property
+    def text(self) -> str:
+        return self.content.decode(self.encoding, errors="replace")
+
+    def close(self) -> None:
+        return None
+
+
+def _pinned_http_get(
+    url: str,
+    *,
+    headers: dict[str, str],
+    params: dict | None,
+    timeout_pair: tuple[float, float],
+) -> _PinnedTrendResponse:
+    """Issue a bounded non-redirecting HTTP GET via connect-time strict public IP pinning."""
+    with (
+        httpx.Client(
+            transport=create_pinned_outbound_httpx_transport(strict_public_only=True),
+            timeout=httpx.Timeout(
+                connect=timeout_pair[0],
+                read=timeout_pair[1],
+                write=timeout_pair[1],
+                pool=timeout_pair[0],
+            ),
+            follow_redirects=False,
+            trust_env=False,
+        ) as client,
+        client.stream("GET", url, params=params, headers=headers) as hresp,
+    ):
+        status = int(hresp.status_code)
+        resp_headers = dict(hresp.headers.items())
+        if status in (301, 302, 303, 307, 308):
+            return _PinnedTrendResponse(
+                status_code=status,
+                url=str(hresp.url),
+                headers=resp_headers,
+                content=b"",
+                encoding=hresp.encoding,
+            )
+        _check_trend_header_size(SimpleNamespace(headers=resp_headers))
+        buf = bytearray()
+        for chunk in hresp.iter_bytes():
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if len(buf) > _MAX_TREND_RESPONSE_BYTES:
+                raise ValueError("Trend response exceeds size limit")
+        return _PinnedTrendResponse(
+            status_code=status,
+            url=str(hresp.url),
+            headers=resp_headers,
+            content=bytes(buf),
+            encoding=hresp.encoding,
+        )
+
+
 def _trend_get_with_safe_redirects(
     url: str,
     *,
@@ -652,14 +750,23 @@ def _trend_get_with_safe_redirects(
     current_params = params
     timeout_pair = (float(TREND_REQUEST_TIMEOUT[0]), float(TREND_REQUEST_TIMEOUT[1]))
     for _hop in range(_MAX_TREND_REDIRECTS + 1):
-        resp = session.get(
-            current_url,
-            params=current_params,
-            timeout=timeout_pair,
-            headers=headers,
-            stream=True,
-            allow_redirects=False,
-        )
+        resp: Any
+        if is_real_session:
+            resp = _pinned_http_get(
+                current_url,
+                headers=headers,
+                params=current_params,
+                timeout_pair=timeout_pair,
+            )
+        else:
+            resp = session.get(
+                current_url,
+                params=current_params,
+                timeout=timeout_pair,
+                headers=headers,
+                stream=True,
+                allow_redirects=False,
+            )
         status = getattr(resp, "status_code", None)
         if isinstance(status, int) and status in (301, 302, 303, 307, 308):
             resp_headers = getattr(resp, "headers", None)
@@ -728,7 +835,7 @@ def _fetch_rss_feed(rss_url: str):
         response.raise_for_status()
         body_bytes = _read_bounded_trend_bytes(response)
         if body_bytes is not None and (
-            body_bytes or isinstance(response, requests.Response)
+            body_bytes or isinstance(response, (requests.Response, _PinnedTrendResponse))
         ):
             return feedparser.parse(body_bytes)
         resp_text = getattr(response, "text", "")
@@ -897,51 +1004,61 @@ def _trend_queries_for_keyword(keyword: str, market: str, limit: int = 5) -> lis
         else:
             lock_acquired = _GOOGLE_TRENDS_CLIENT_CALL_LOCK.acquire()
 
+        evicted_client: Any = None
         try:
-            if _is_collection_deadline_exceeded():
-                return []
-            pytrends = _google_trends_client(market)
-            suggestions = pytrends.suggestions(keyword) or []
-            out: list[str] = []
             try:
-                for entry in suggestions:
-                    title = _safe_text(entry.get("title"))
-                    if title and title not in out:
-                        out.append(title)
-                    if len(out) >= limit:
-                        return out
-
                 if _is_collection_deadline_exceeded():
-                    return out[:limit]
-
+                    return []
+                pytrends = _google_trends_client(market)
+                suggestions = pytrends.suggestions(keyword) or []
+                out: list[str] = []
                 try:
-                    market_key = _market_key(market)
-                    geo = "JP" if market_key == "jp" else "US"
-                    pytrends.build_payload([keyword], geo=geo, timeframe="today 12-m")
-                    related = pytrends.related_queries() or {}
-                    related_data: dict[str, Any] = related.get(keyword) or next(
-                        iter(related.values()), {}
-                    )
-                    for key in ("top", "rising"):
-                        df = related_data.get(key)
-                        if df is None or getattr(df, "empty", True):
-                            continue
-                        for value in df.iloc[:, 0].tolist():
-                            text = _safe_text(value)
-                            if text and text not in out:
-                                out.append(text)
-                            if len(out) >= limit:
-                                return out
-                except (AttributeError, KeyError, TypeError, ValueError):
-                    pass
+                    for entry in suggestions:
+                        title = _sanitize_prompt_fragment(entry.get("title"))[:200]
+                        if title and title not in out:
+                            out.append(title)
+                        if len(out) >= limit:
+                            return out
 
-                return out[:limit]
+                    if _is_collection_deadline_exceeded():
+                        return out[:limit]
+
+                    try:
+                        market_key = _market_key(market)
+                        geo = "JP" if market_key == "jp" else "US"
+                        pytrends.build_payload([keyword], geo=geo, timeframe="today 12-m")
+                        related = pytrends.related_queries() or {}
+                        related_data: dict[str, Any] = related.get(keyword) or next(
+                            iter(related.values()), {}
+                        )
+                        for key in ("top", "rising"):
+                            df = related_data.get(key)
+                            if df is None or getattr(df, "empty", True):
+                                continue
+                            for value in df.iloc[:, 0].tolist():
+                                text = _sanitize_prompt_fragment(value)[:200]
+                                if text and text not in out:
+                                    out.append(text)
+                                if len(out) >= limit:
+                                    return out
+                    except (AttributeError, KeyError, TypeError, ValueError):
+                        pass
+
+                    return out[:limit]
+                finally:
+                    with _GOOGLE_TRENDS_LOCK:
+                        _GOOGLE_TRENDS_LAST_CALL = max(_GOOGLE_TRENDS_LAST_CALL, time.time())
+            except Exception:
+                # Pop failing client while still holding CALL_LOCK so waiting threads
+                # cannot acquire a broken session before replacement; close outside locks.
+                evicted_client = _pop_google_trends_client(_market_key(market))
+                raise
             finally:
-                with _GOOGLE_TRENDS_LOCK:
-                    _GOOGLE_TRENDS_LAST_CALL = max(_GOOGLE_TRENDS_LAST_CALL, time.time())
+                if lock_acquired:
+                    _GOOGLE_TRENDS_CLIENT_CALL_LOCK.release()
         finally:
-            if lock_acquired:
-                _GOOGLE_TRENDS_CLIENT_CALL_LOCK.release()
+            if evicted_client is not None:
+                _close_google_trends_client(evicted_client)
     except Exception as exc:
         is_expected = isinstance(
             exc,
@@ -959,10 +1076,6 @@ def _trend_queries_for_keyword(keyword: str, market: str, limit: int = 5) -> lis
         if is_expected:
             with _GOOGLE_TRENDS_LOCK:
                 _GOOGLE_TRENDS_LAST_CALL = max(_GOOGLE_TRENDS_LAST_CALL, time.time())
-            # M12: a failed client (e.g. 429, rotated cookies) must not stay
-            # cached — the next keyword rebuilds it instead of hammering a
-            # broken session.
-            _invalidate_google_trends_client(_market_key(market))
             logger.debug("Google Trends keyword lookup failed for %s: %s", keyword, exc)
             return []
         raise

@@ -15,9 +15,26 @@
       const initialSymbol = urlParams.get("symbol")
         ? urlParams.get("symbol").trim().toUpperCase()
         : "";
-      const initialMarket = (urlParams.get("market") || "us")
+      const rawMarketParam = (urlParams.get("market") || "")
         .trim()
         .toLowerCase();
+      let initialMarket = rawMarketParam;
+      if (!initialMarket && initialSymbol) {
+        const inferred =
+          typeof global.ObservatoryDataAdapter?.inferMarketFromSymbol ===
+          "function"
+            ? global.ObservatoryDataAdapter.inferMarketFromSymbol(initialSymbol)
+            : /\.T$/i.test(initialSymbol) ||
+                /^[0-9][A-Z0-9]{3}$/i.test(initialSymbol)
+              ? "jp"
+              : initialSymbol.startsWith("^") || initialSymbol.includes("=X")
+                ? "idx"
+                : "us";
+        initialMarket = inferred === "idx" ? "all" : inferred;
+      }
+      if (!initialMarket) {
+        initialMarket = "us";
+      }
 
       // Check prefers-reduced-motion
       const prefersReduced =

@@ -92,9 +92,27 @@
     }
 
     suspend() {
+      const hadInFlightAi = Boolean(this._abortController);
       if (this._abortController) {
         this._abortController.abort();
         this._abortController = null;
+      }
+      if (hadInFlightAi) {
+        if (this.els.aiCompareBtn) {
+          const currentSymbols = this.state?.state?.connectedSymbols || [];
+          const stocksMap = this.state?.state?.stocks;
+          const activeCount = currentSymbols.filter(
+            (sym) =>
+              stocksMap &&
+              typeof stocksMap.has === "function" &&
+              stocksMap.has(sym),
+          ).length;
+          this.els.aiCompareBtn.disabled = activeCount < 2;
+        }
+        if (this.els.aiResultContainer?.querySelector(".ai-loading-state")) {
+          this.els.aiResultContainer.textContent = "";
+          this.els.aiResultContainer.classList.add("hidden");
+        }
       }
     }
 
@@ -321,16 +339,24 @@
       let hasValidData = false;
       let legendX = 8;
       const extractPointPrice = (pt) => {
-        if (pt !== null && pt !== undefined && typeof pt === "object") {
-          const candidate =
-            pt.close !== undefined
+        const candidate =
+          pt !== null && pt !== undefined && typeof pt === "object"
+            ? pt.close !== undefined
               ? pt.close
               : pt.price !== undefined
                 ? pt.price
-                : pt.c;
-          return Number(candidate);
+                : pt.c
+            : pt;
+        if (
+          candidate === null ||
+          candidate === undefined ||
+          typeof candidate === "boolean" ||
+          (typeof candidate === "string" && candidate.trim() === "")
+        ) {
+          return NaN;
         }
-        return Number(pt);
+        const n = Number(candidate);
+        return Number.isFinite(n) && n > 0 ? n : NaN;
       };
 
       stockObjs.forEach((st, idx) => {

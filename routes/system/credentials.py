@@ -18,6 +18,7 @@ import httpx
 from flask import current_app, g, request
 
 import routes.api_system
+from ai_state import AIState
 from constants import AGENT_ID_RE
 from error_codes import ErrorCode
 from mistral_compat import HAS_AGENTS_SDK, load_sdk_agent, mistral_agents
@@ -46,6 +47,22 @@ from utils.text_utils import (
     _parse_optional_json_request,
     _token_fingerprint,
 )
+
+
+def _invalidate_ai_caches_on_credential_change() -> None:
+    """Clear shared AI result caches when credentials, model, or provider mode change."""
+    try:
+        from routes.api_analysis import invalidate_news_caches
+
+        invalidate_news_caches()
+    except Exception:
+        pass
+    try:
+        from routes.stocks.ai_portfolio import invalidate_all_ai_portfolio_caches
+
+        invalidate_all_ai_portfolio_caches()
+    except Exception:
+        pass
 
 
 def _build_safe_credentials_response() -> dict[str, Any]:
@@ -204,6 +221,7 @@ def api_credentials():
                     "reason": "設定ファイルを一時的に読み込めないため資格情報を削除できません。再試行してください。"
                 },
             )
+        _invalidate_ai_caches_on_credential_change()
         safe_state = _build_safe_credentials_response()
         if failed_keys:
             current_app.logger.warning(
@@ -363,6 +381,7 @@ def api_credentials():
                 openai_model=target_openai_model,
                 openai_embeddings_model=target_openai_emb_model,
             )
+            _invalidate_ai_caches_on_credential_change()
     except RuntimeError as exc:
         current_app.logger.warning(
             "Credentials save failed id=%s reason=secure_storage_failure",
@@ -851,9 +870,4 @@ def api_credentials_verify():
                 except Exception:
                     evicted = None
             target_close = evicted if evicted is not None else client
-            close_fn = getattr(target_close, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except Exception:
-                    pass
+            AIState._close_client_safely(target_close, "verify_mistral")

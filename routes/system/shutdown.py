@@ -11,12 +11,13 @@ import os
 import signal
 import threading
 import time
+from pathlib import Path
 
 from flask import current_app, g, request
 
+import config_store
 import routes.api_system
 from app_state import app_state
-from config_store import APP_DATA_DIR
 from constants import BASE_DIR
 from error_codes import ErrorCode
 from route_helpers import rate_limit
@@ -25,6 +26,17 @@ from utils.env_helpers import _env_bool
 from utils.networking import _is_allowed_shutdown_origin
 from utils.stock_payload import error_response, ok_response
 from utils.text_utils import _parse_json_request
+
+_INITIAL_APP_DATA_DIR = config_store.APP_DATA_DIR
+APP_DATA_DIR = _INITIAL_APP_DATA_DIR
+
+
+def _get_pid_file_candidates() -> tuple[Path, Path]:
+    """Return runtime and legacy PID file paths for cleanup during shutdown."""
+    runtime_app_data_dir = Path(
+        APP_DATA_DIR if APP_DATA_DIR != _INITIAL_APP_DATA_DIR else config_store.APP_DATA_DIR
+    )
+    return (runtime_app_data_dir / ".backend.pid", BASE_DIR / ".backend.pid")
 
 
 def _terminate_current_process(logger: logging.Logger) -> None:
@@ -198,7 +210,7 @@ def api_shutdown():
         # Remove PID file before exiting. R1: prefer the runtime-state copy
         # and also clean up a legacy project-root file written by older
         # versions so the source tree stops accumulating stale lock state.
-        for pid_file in (APP_DATA_DIR / ".backend.pid", BASE_DIR / ".backend.pid"):
+        for pid_file in _get_pid_file_candidates():
             try:
                 if not pid_file.exists():
                     continue

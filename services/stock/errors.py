@@ -30,6 +30,39 @@ except ImportError:
     class YFTickerMissingError(Exception):  # type: ignore[no-redef]
         pass
 
+
+YFException: type[Exception]
+YFDataException: type[Exception]
+YFInvalidPeriodError: type[Exception]
+try:
+    from yfinance.exceptions import (
+        YFDataException as _YFDataException,
+    )
+    from yfinance.exceptions import (
+        YFException as _YFException,
+    )
+    from yfinance.exceptions import (
+        YFInvalidPeriodError as _YFInvalidPeriodError,
+    )
+
+    YFException = _YFException
+    YFDataException = _YFDataException
+    YFInvalidPeriodError = _YFInvalidPeriodError
+except ImportError:
+
+    class _FallbackYFException(Exception):
+        pass
+
+    class _FallbackYFDataException(_FallbackYFException):
+        pass
+
+    class _FallbackYFInvalidPeriodError(_FallbackYFException):
+        pass
+
+    YFException = _FallbackYFException
+    YFDataException = _FallbackYFDataException
+    YFInvalidPeriodError = _FallbackYFInvalidPeriodError
+
 from utils.http_utils import parse_retry_after
 
 logger = logging.getLogger("services.stock_provider")
@@ -173,6 +206,12 @@ def _handle_yf_rate_limit(exc: Exception, m_state: Any, context: str = "") -> fl
     ``m_state.mark_yf_429(...)`` のブロックを一箇所に集約するためのヘルパ。
     呼び出し側は戻り値（バックオフ秒）を参照して return/break 等の制御を行う。
     """
+    if m_state is None or not hasattr(m_state, "mark_yf_429"):
+        logger.warning(
+            "yfinance rate limit detected%s (no market state available)",
+            f" ({context})" if context else "",
+        )
+        return 0.0
     backoff = m_state.mark_yf_429(retry_after=parse_retry_after(exc))
     logger.warning(
         "yfinance rate limit detected%s; backing off %.0fs",

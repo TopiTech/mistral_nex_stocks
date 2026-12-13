@@ -121,6 +121,7 @@ export default [
         normalizeSymbolForMarketClient: "readonly",
         sleep: "readonly",
         fetchInitialStocks: "readonly",
+        loadPortfolioSnapshot: "readonly",
         loadTrending: "readonly",
         connectSSE: "readonly",
         sseApiClient: "readonly",
@@ -162,6 +163,7 @@ export default [
         resolvePortfolioChartAnimationControl: "readonly",
         // Fixed on tab switch in chart.js (runtime assignment, not a constant):
         portfolioFixedExchangeRate: "writable",
+        portfolioFixedExchangeChange: "writable",
         buildLocalDateKey: "readonly",
         getSortOrder: "readonly",
         // SSE 差分ゲート/描画側で共有する描画ハッシュ(utils.js)

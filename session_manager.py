@@ -1176,13 +1176,13 @@ class YFinanceSessionManager:
             self._adaptive_interval_sec = 0.0 if is_testing else YFINANCE_REQ_MIN_INTERVAL_BASE
             self._last_block_ts = 0.0
             self._consecutive_401_count = 0
+            self._last_401_ts = 0.0
+            self._session_epoch += 1
         for sess in sessions_to_close:
             try:
                 sess.close()
             except Exception as exc:
                 logger.debug("Failed to close yfinance session: %s", exc)
-            self._last_401_ts = 0.0
-            self._session_epoch += 1
 
 
 yf_session_manager = YFinanceSessionManager()

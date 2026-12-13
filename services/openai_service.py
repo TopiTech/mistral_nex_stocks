@@ -1281,6 +1281,20 @@ _ORIG_HTTPX_METHODS = {
 }
 
 
+def _decoded_response_headers(raw_headers: Any) -> httpx.Headers:
+    """Strip transport/compression headers after httpx iter_bytes() decompression."""
+    if raw_headers is None:
+        return httpx.Headers()
+    skip = {"content-encoding", "content-length", "transfer-encoding"}
+    if hasattr(raw_headers, "multi_items"):
+        items = raw_headers.multi_items()
+    elif hasattr(raw_headers, "items"):
+        items = raw_headers.items()
+    else:
+        return httpx.Headers()
+    return httpx.Headers([(k, v) for k, v in items if str(k).lower() not in skip])
+
+
 def _bounded_httpx_request(
     client: Any,
     method: str,
@@ -1338,7 +1352,7 @@ def _bounded_httpx_request(
                 chunks.append(bytes(raw_chunk))
             return httpx.Response(
                 status_code=stream_resp.status_code,
-                headers=stream_resp.headers,
+                headers=_decoded_response_headers(stream_resp.headers),
                 content=b"".join(chunks),
                 request=stream_resp.request,
             )

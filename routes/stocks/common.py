@@ -176,9 +176,17 @@ def _json_safe(value: Any) -> Any:
     if type(value).__name__ in ("bool_", "bool"):
         return bool(value)
     if isinstance(value, numbers.Integral):
-        return int(value)
+        try:
+            if math.isfinite(float(value)):
+                return int(value)
+        except (TypeError, ValueError, OverflowError):
+            pass
+        return None
     if isinstance(value, numbers.Real):
-        numeric = float(value)
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
         return numeric if math.isfinite(numeric) else None
     if isinstance(value, (str, type(None))):
         return value

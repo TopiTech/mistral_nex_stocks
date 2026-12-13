@@ -866,22 +866,8 @@ def build_stock_payload(
         else:  # market == "idx"
             currency = info.get("currency") or _default_index_currency(symbol)
 
-        # Fetch next earnings date (skip index tickers to avoid 404s)
+        # Retain schema field `next_earnings` without querying dead `cal_*` cache keys.
         next_earnings = None
-        if not symbol.startswith("^") and market != "idx":
-            try:
-                cal_cache_key = f"cal_{symbol}"
-                from utils.caching import _get_cached_value
-
-                cal = _get_cached_value(cal_cache_key, 3600)
-                if isinstance(cal, dict):
-                    e_dates = cal.get("Earnings Date")
-                    if isinstance(e_dates, list) and e_dates:
-                        next_earnings = e_dates[0]
-                    elif isinstance(e_dates, str):
-                        next_earnings = e_dates
-            except Exception as exc:
-                logger.debug("Failed to fetch calendar for %s: %s", symbol, exc)
 
         snapshot_value = int(snapshot_ts_ms if snapshot_ts_ms is not None else time.time() * 1000)
 

@@ -287,6 +287,37 @@ news_completed_tokens: TTLCache[str, bool] = TTLCache(maxsize=512, ttl=300.0)
 news_uncacheable_results: TTLCache[str, tuple[float, dict[str, Any]]] = TTLCache(
     maxsize=256, ttl=300.0
 )
+news_result_provider_sigs: TTLCache[str, str] = TTLCache(maxsize=256, ttl=NEWS_RESULT_CACHE_TTL)
+
+
+def _current_news_provider_sig(is_preview: bool, is_openai: bool, model_slug: str) -> str:
+    """Build provider/model/mode signature so credential switches never serve stale news."""
+    if is_preview:
+        return "preview"
+    if is_openai:
+        o_url = str(credential_manager.get_openai_base_url() or "").strip()
+        return f"openai:{model_slug}:{o_url}"
+    m_mode = str(credential_manager.get_api_mode() or "chat").strip()
+    m_model = str(credential_manager.get_model_name() or "default").strip()
+    m_agent = str(credential_manager.get_agent_id() or "").strip() if m_mode == "agents" else ""
+    return f"mistral:{m_mode}:{m_model}:{m_agent}"
+
+
+def invalidate_news_caches() -> None:
+    """Clear in-memory news result caches and latest-bundle entries after config changes."""
+    with news_fetch_lock:
+        news_result_cache.clear()
+        news_completed_tokens.clear()
+        news_uncacheable_results.clear()
+        news_result_provider_sigs.clear()
+    with app_state.cache.cache_lock:
+        for cache_bucket in app_state.cache.caches.values():
+            for k in [
+                key
+                for key in list(cache_bucket.keys())
+                if isinstance(key, str) and key.startswith("news_bundle_latest_")
+            ]:
+                cache_bucket.pop(k, None)
 
 # Module-level tracking for in-flight chat completions (mirrors news pattern)
 chat_fetch_lock = threading.Lock()
@@ -472,103 +503,486 @@ def api_chat():
     # a brand-new paid LLM job with a duplicated user message. Reading the
     # cache and claiming the inflight slot atomically eliminates that
     # window. Same restructure as the analyze-v2 path below.
-    result_holder: FetchJob | None = None
-    already_fetching = False
-    token_conflict = False
-    cached_history_persisted = False
-    with chat_fetch_lock:
-        cached = chat_result_cache.get(inflight_key)
-        stored_fingerprint = chat_result_fingerprints.get(inflight_key)
-        if (
-            cached is not None
-            and stored_fingerprint is not None
-            and stored_fingerprint != chat_fingerprint
-        ):
-            # The token was reused for a different symbol/message. The old
-            # cached answer is not a valid idempotent result for this request.
-            chat_result_cache.pop(inflight_key, None)
-            chat_result_fingerprints.pop(inflight_key, None)
-            chat_result_persisted.pop(inflight_key, None)
-            cached = None
-        if (
-            cached is not None
-            and not parsed_chat.stream
-            and isinstance(cached[2], _ChatStreamAbortedError)
-        ):
-            # When an SSE stream aborted and the client falls back to
-            # stream=False with the same request_token, discard the abort
-            # marker so the non-streaming fallback runs cleanly while keeping
-            # _finish_stream's cached abort entry intact for SSE observers.
-            chat_result_cache.pop(inflight_key, None)
-            chat_result_fingerprints.pop(inflight_key, None)
-            chat_result_persisted.pop(inflight_key, None)
-            cached = None
+    def _execute_chat_turn(*, allow_stream_abort_retry: bool) -> Any:
+        result_holder: FetchJob | None = None
+        already_fetching = False
+        token_conflict = False
+        cached_history_persisted = False
+        with chat_fetch_lock:
+            cached = chat_result_cache.get(inflight_key)
+            stored_fingerprint = chat_result_fingerprints.get(inflight_key)
+            if (
+                cached is not None
+                and stored_fingerprint is not None
+                and stored_fingerprint != chat_fingerprint
+            ):
+                # The token was reused for a different symbol/message. The old
+                # cached answer is not a valid idempotent result for this request.
+                chat_result_cache.pop(inflight_key, None)
+                chat_result_fingerprints.pop(inflight_key, None)
+                chat_result_persisted.pop(inflight_key, None)
+                cached = None
+            if (
+                cached is not None
+                and not parsed_chat.stream
+                and isinstance(cached[2], _ChatStreamAbortedError)
+            ):
+                # When an SSE stream aborted and the client falls back to
+                # stream=False with the same request_token, discard the abort
+                # marker so the non-streaming fallback runs cleanly while keeping
+                # _finish_stream's cached abort entry intact for SSE observers.
+                chat_result_cache.pop(inflight_key, None)
+                chat_result_fingerprints.pop(inflight_key, None)
+                chat_result_persisted.pop(inflight_key, None)
+                cached = None
+            if cached is not None:
+                cached_history_persisted = bool(chat_result_persisted.get(inflight_key, False))
+            if cached is None:
+                existing_holder = chat_fetch_inflight.get(inflight_key)
+                if _inflight_fingerprint_conflict(existing_holder, chat_fingerprint):
+                    # Same token, different payload: joining would return the
+                    # other request's answer. Reject without appending the user
+                    # message or starting a duplicate paid job.
+                    token_conflict = True
+                elif existing_holder is not None:
+                    result_holder = existing_holder
+                    already_fetching = True
+                else:
+                    new_result_holder: FetchJob = {
+                        "result": None,
+                        "error": None,
+                        "done": threading.Event(),
+                        "step": "started",
+                        "start_time": time.time(),
+                        "start_mono": time.monotonic(),
+                        "message": "AIチャット処理を開始しました",
+                        "fingerprint": chat_fingerprint,
+                        "history_persisted": False,
+                    }
+                    chat_fetch_inflight[inflight_key] = new_result_holder
+                    result_holder = new_result_holder
+                    already_fetching = False
+        if token_conflict:
+            return error_response(
+                ErrorCode.INVALID_INPUT,
+                details={
+                    "reason": "request_token は別のリクエストで使用中です。新しいトークンで再試行してください。",
+                    "fields": ["request_token"],
+                },
+                status_code=409,
+            )
         if cached is not None:
-            cached_history_persisted = bool(chat_result_persisted.get(inflight_key, False))
-        if cached is None:
-            existing_holder = chat_fetch_inflight.get(inflight_key)
-            if _inflight_fingerprint_conflict(existing_holder, chat_fingerprint):
-                # Same token, different payload: joining would return the
-                # other request's answer. Reject without appending the user
-                # message or starting a duplicate paid job.
-                token_conflict = True
-            elif existing_holder is not None:
-                result_holder = existing_holder
-                already_fetching = True
-            else:
-                new_result_holder: FetchJob = {
-                    "result": None,
-                    "error": None,
-                    "done": threading.Event(),
-                    "step": "started",
-                    "start_time": time.time(),
-                    "start_mono": time.monotonic(),
-                    "message": "AIチャット処理を開始しました",
-                    "fingerprint": chat_fingerprint,
-                    "history_persisted": False,
+            _cached_ts, cached_result, cached_err = cached
+            if cached_err is not None:
+                return _chat_error_response(cached_err, g, operation_token)
+            if cached_result is not None:
+                ai_content = cached_result or _EMPTY_CHAT_REPLY
+                if not cached_history_persisted:
+                    normalized_cached_result = _normalize_for_history(ai_content)
+                    try:
+                        with app_state.ai.chat_history_lock:
+                            app_state.ai.chat_history.append_message_if_not_duplicate(
+                                chat_key,
+                                {"role": "assistant", "content": normalized_cached_result},
+                                normalize=_normalize_for_history,
+                            )
+                        with chat_fetch_lock:
+                            chat_result_persisted[inflight_key] = True
+                    except Exception as hist_exc:
+                        current_app.logger.warning(
+                            "Failed to persist cached chat reply id=%s: %s",
+                            getattr(g, "request_id", "-"),
+                            hist_exc,
+                        )
+                    finally:
+                        try:
+                            app_state.ai.chat_history.close()
+                        except Exception as close_exc:
+                            current_app.logger.debug(
+                                "Failed to close chat_history on cache hit: %s", close_exc
+                            )
+                return ok_response(
+                    {
+                        "reply": ai_content,
+                        "request_token": operation_token,
+                        "disclaimer": ANALYSIS_DISCLAIMER,
+                    }
+                )
+
+            # The job finished without a usable answer (empty LLM completion after
+            # retry, stored as (None, None)). Return the fallback reply instead of
+            # starting a NEW job here: the inflight entry was already popped, so a
+            # re-poll would otherwise append the same user message to history again
+            # and re-invoke Mistral with duplicated content.
+            return ok_response(
+                {
+                    "reply": "(応答を生成できませんでした)",
+                    "request_token": operation_token,
+                    "disclaimer": ANALYSIS_DISCLAIMER,
                 }
-                chat_fetch_inflight[inflight_key] = new_result_holder
-                result_holder = new_result_holder
-                already_fetching = False
-    if token_conflict:
-        return error_response(
-            ErrorCode.INVALID_INPUT,
-            details={
-                "reason": "request_token は別のリクエストで使用中です。新しいトークンで再試行してください。",
-                "fields": ["request_token"],
-            },
-            status_code=409,
-        )
-    if cached is not None:
-        _cached_ts, cached_result, cached_err = cached
-        if cached_err is not None:
-            return _chat_error_response(cached_err, g, operation_token)
-        if cached_result is not None:
-            ai_content = cached_result or _EMPTY_CHAT_REPLY
-            if not cached_history_persisted:
-                normalized_cached_result = _normalize_for_history(ai_content)
+            )
+
+        if result_holder is None:
+            # Every cache-hit branch returned above; a None holder here means a
+            # cache entry raced in between the two locks (impossible after M28's
+            # merge, but fail honestly instead of de-referencing None).
+            return error_response(
+                ErrorCode.INTERNAL_SERVER_ERROR,
+                details={"reason": "チャット処理の状態を確認できませんでした。再試行してください。"},
+                status_code=500,
+            )
+
+        def _rollback_user_message() -> None:
+            _rollback_chat_user_message(chat_key, user_msg)
+
+        def _abort_chat_setup(setup_exc: BaseException) -> None:
+            """Release a request-thread chat claim after local setup fails."""
+            current_app.logger.error(
+                "Failed to prepare chat id=%s symbol=%s error_type=%s",
+                getattr(g, "request_id", "-"),
+                symbol,
+                type(setup_exc).__name__,
+            )
+            if not already_fetching:
+                with chat_fetch_lock:
+                    chat_fetch_inflight.pop(inflight_key, None)
+                if result_holder is not None:
+                    result_holder["error"] = setup_exc
+                    result_holder["done"].set()
+                _rollback_user_message()
+            try:
+                app_state.ai.chat_history.close()
+            except Exception as close_exc:
+                current_app.logger.debug(
+                    "Failed to close chat DB after chat setup failure: %s", close_exc
+                )
+
+        # Prepare the conversation before claiming/starting work.  A history-store
+        # failure used to escape here after the inflight entry was claimed, leaving
+        # the token permanently in ``already_fetching`` state with no job to finish
+        # it.  Treat setup as part of the same lifecycle as submission: release the
+        # claim, fail waiters, roll back a partially appended user turn, close the
+        # thread-local DB handle, then let the global error handler render the 500.
+        messages_snapshot: list[dict[str, Any]] = []
+        if not already_fetching:
+            try:
+                with app_state.ai.chat_history_lock:
+                    # symbol はユーザー入力。_safe_symbol の単一許可文字リスト（M-1）で無害化
+                    # してからプロンプトのプレースホルダへ埋め込む。サニタイズは多層防御の一部で
+                    # あり、可能なら「プロンプトへ埋め込まず構造化データとして渡す」方針を優先する。
+                    safe_symbol = _safe_symbol(symbol)
+                    init_history = [
+                        {
+                            "role": "system",
+                            "content": "あなたは株式銘柄の専門家です。簡潔かつ投資家に有益な回答をしてください。",
+                        },
+                        {
+                            "role": "user",
+                            "content": f"[対象銘柄: {safe_symbol}] この銘柄について質問します。",
+                        },
+                        {
+                            "role": "assistant",
+                            "content": f"{safe_symbol}銘柄についてお答えします。",
+                        },
+                    ]
+                    history = app_state.ai.chat_history.record_turn(
+                        chat_key,
+                        init_messages=init_history,
+                        append={"role": "user", "content": user_msg},
+                        max_msgs=CHAT_HISTORY_MAX_MSGS,
+                    )
+
+                    # B-3: keep the LLM request within a character budget so long
+                    # conversations cannot blow the model context window or inflate cost.
+                    messages_snapshot = _trim_history_to_budget(
+                        list(history), CHAT_CONTEXT_MAX_CHARS
+                    )
+            except Exception as setup_exc:
+                _abort_chat_setup(setup_exc)
+                raise
+
+            # Append current stock data context to the user message for freshness.
+            # The context is wrapped in an XML block with a clear non-instruction
+            # header so the LLM does not interpret it as a directive (H-2 prompt
+            # injection defence). This is injected per-request and not persisted
+            # to history to avoid token bloat.
+            try:
+                fresh_info = get_stock_info_cached(symbol, cache_only=True) or {}
+                raw_price: Any = "N/A"
+                for price_key in (
+                    "price",
+                    "current_price",
+                    "regularMarketPrice",
+                    "currentPrice",
+                    "regularMarketPreviousClose",
+                    "previousClose",
+                ):
+                    candidate_price = fresh_info.get(price_key)
+                    if (
+                        candidate_price is not None
+                        and candidate_price != ""
+                        and not isinstance(candidate_price, bool)
+                    ):
+                        raw_price = candidate_price
+                        break
+                safe_price = _safe_prompt_field(raw_price, max_len=30) or "N/A"
+                fresh_context = (
+                    '\n<context type="market_data">'
+                    f"[Current context: {safe_symbol} latest known price={safe_price}]"
+                    "</context>"
+                )
+                if messages_snapshot and messages_snapshot[-1].get("role") == "user":
+                    last_msg = dict(messages_snapshot[-1])
+                    last_msg["content"] = str(last_msg.get("content", "")) + fresh_context
+                    messages_snapshot[-1] = last_msg
+                else:
+                    messages_snapshot.append({"role": "user", "content": fresh_context})
+            except (ValueError, TypeError, KeyError, RuntimeError):
+                pass  # Non-critical: proceed without fresh context
+            except Exception as setup_exc:
+                # The cache-only lookup is auxiliary, but an unexpected exception must
+                # not strand the inflight claim before the job is submitted.
+                _abort_chat_setup(setup_exc)
+                raise
+
+        # C-2: ストリーミング要求の場合は、executorへオフロードせずにこの
+        # リクエストスレッドからSSEで段階的に配信する。同一トークンの重複
+        # リクエスト（既に実行中）は fetching:True を返し、クライアントは
+        # ポーリング経路へフォールバックする。同時実行数は stream_chat_slots
+        # で上限を設け、超過時は executor キュー満杯時と同じ 503 を返す(R3)。
+        if parsed_chat.stream:
+            if already_fetching:
+                try:
+                    app_state.ai.chat_history.close()
+                except Exception as close_exc:
+                    current_app.logger.debug("Failed to close chat DB: %s", close_exc)
+                return ok_response({"fetching": True})
+            if not stream_chat_slots.acquire(blocking=False):
+                current_app.logger.warning(
+                    "Chat stream concurrency cap reached id=%s",
+                    getattr(g, "request_id", "-"),
+                )
+                with chat_fetch_lock:
+                    chat_fetch_inflight.pop(inflight_key, None)
+                if result_holder is not None:
+                    result_holder["error"] = queue.Full(
+                        "chat stream concurrency cap reached"
+                    )
+                    result_holder["done"].set()
+                if not already_fetching:
+                    _rollback_user_message()
+                try:
+                    app_state.ai.chat_history.close()
+                except Exception as close_exc:
+                    current_app.logger.debug("Failed to close chat DB: %s", close_exc)
+                return error_response(
+                    ErrorCode.TOO_MANY_REQUESTS,
+                    details={
+                        "reason": "ストリーミング処理の同時実行数が上限に達しました。しばらくしてから再試行してください。"
+                    },
+                    status_code=503,
+                )
+            release_once = _ReleaseOnce(stream_chat_slots)
+            try:
+                return _stream_chat_response(
+                    api_key,
+                    messages_snapshot,
+                    operation_token,
+                    chat_key,
+                    inflight_key,
+                    result_holder,
+                    release_once,
+                    on_abort=_rollback_user_message,
+                )
+            except Exception as exc:
+                # スロット解放は _ReleaseOnce により冪等に保護されているため、
+                # 例外時にも安全に 1 回のみ解放される。
+                release_once()
+                # F2 (2026-11-07 review): a setup failure inside _stream_chat_response
+                # (before the SSE Response exists) left the inflight entry claimed
+                # and the user turn un-rolled-back — unlike every sibling failure
+                # path below. Mirror them so a retry of the same token cannot be
+                # wedged in already_fetching=True until the poll timeout.
+                with chat_fetch_lock:
+                    chat_fetch_inflight.pop(inflight_key, None)
+                    chat_result_cache.pop(inflight_key, None)
+                    chat_result_fingerprints.pop(inflight_key, None)
+                    chat_result_persisted.pop(inflight_key, None)
+                if result_holder is not None:
+                    result_holder["error"] = exc
+                    result_holder["done"].set()
+                _rollback_user_message()
+                try:
+                    app_state.ai.chat_history.close()
+                except Exception as close_exc:
+                    current_app.logger.debug("Failed to close chat DB: %s", close_exc)
+                raise
+
+        try:
+            # Mistral API 呼び出しをバックグラウンドexecutorへオフロード。
+            # リクエストスレッドは短い上限(CHAT_PREPARE_WAIT_SEC)で完了を待ち、
+            # それを超える場合のみ fetching:True を返してクライアントにポーリングさせる。
+            # これによりワーカー枯渇(ローカルDoS)を防ぐ（/api/news と同じ戦略）。
+            if not already_fetching:
+
+                def _run_chat_job() -> None:
+                    req_id = getattr(g, "request_id", "-")
+                    current_app.logger.info("api_chat job start id=%s symbol=%s", req_id, symbol)
+                    try:
+                        result_holder["step"] = "calling_llm"
+                        result_holder["message"] = "AIモデルへ問い合わせ中..."
+                        reply_content = _call_mistral_chat_with_retry(
+                            api_key, messages_snapshot, market, symbol
+                        )
+                        result_holder["result"] = reply_content
+                        # Persist the completed assistant turn directly from the
+                        # worker job (matching _stream_chat_response) so disconnecting
+                        # clients after fetching=True never lose the answer from SQLite.
+                        persisted_text = reply_content or _EMPTY_CHAT_REPLY
+                        normalized_reply = _normalize_for_history(persisted_text)
+                        try:
+                            with app_state.ai.chat_history_lock:
+                                app_state.ai.chat_history.append_message_if_not_duplicate(
+                                    chat_key,
+                                    {"role": "assistant", "content": normalized_reply},
+                                    normalize=_normalize_for_history,
+                                )
+                            result_holder["history_persisted"] = True
+                        except Exception as hist_exc:
+                            current_app.logger.warning(
+                                "Failed to persist async chat reply id=%s: %s",
+                                req_id,
+                                hist_exc,
+                            )
+                        result_holder["step"] = "done"
+                        result_holder["message"] = "完了"
+                    except Exception as exc:
+                        current_app.logger.exception(
+                            "Chat background job failed id=%s symbol=%s", req_id, symbol
+                        )
+                        _rollback_user_message()
+                        result_holder["error"] = exc
+                    finally:
+                        # Clean up the thread-local SQLite connection BEFORE signalling
+                        # done, so that the waiting request thread (which may access
+                        # chat_history on its own connection) cannot collide with this
+                        # background thread still holding a handle. (M-2)
+                        try:
+                            app_state.ai.chat_history.close()
+                        except Exception as close_exc:
+                            logger.debug("Failed to close chat DB after chat job: %s", close_exc)
+                        with chat_fetch_lock:
+                            chat_fetch_inflight.pop(inflight_key, None)
+                            cached_result_val = (
+                                result_holder["result"]
+                                if result_holder["error"] is not None
+                                else (result_holder["result"] or _EMPTY_CHAT_REPLY)
+                            )
+                            chat_result_cache[inflight_key] = (
+                                time.time(),
+                                cached_result_val,
+                                result_holder["error"],
+                            )
+                            chat_result_fingerprints[inflight_key] = result_holder.get(
+                                "fingerprint", ""
+                            )
+                            chat_result_persisted[inflight_key] = bool(
+                                result_holder.get("history_persisted", False)
+                            )
+                        result_holder["done"].set()
+
+                try:
+                    _submit_in_app_context(app_state.execution.executor, _run_chat_job)
+                except queue.Full as exc:
+                    current_app.logger.warning(
+                        "Chat job queue is full id=%s: %s", getattr(g, "request_id", "-"), exc
+                    )
+                    with chat_fetch_lock:
+                        chat_fetch_inflight.pop(inflight_key, None)
+                    if not already_fetching:
+                        _rollback_user_message()
+                    if result_holder is not None:
+                        result_holder["error"] = exc
+                        result_holder["done"].set()
+                    return error_response(
+                        ErrorCode.TOO_MANY_REQUESTS,
+                        details={
+                            "reason": "サーバーのチャット処理容量を超えました。しばらくしてから再試行してください。"
+                        },
+                        status_code=503,
+                    )
+                except Exception as exc:
+                    current_app.logger.error("Failed to schedule chat job: %s", exc)
+                    with chat_fetch_lock:
+                        chat_fetch_inflight.pop(inflight_key, None)
+                    if not already_fetching:
+                        _rollback_user_message()
+                    if result_holder is not None:
+                        result_holder["error"] = exc
+                        result_holder["done"].set()
+                    return error_response(ErrorCode.INTERNAL_SERVER_ERROR, status_code=500)
+
+            if result_holder is None:
+                return error_response(ErrorCode.INTERNAL_SERVER_ERROR, status_code=500)
+
+            finished = result_holder["done"].wait(timeout=CHAT_PREPARE_WAIT_SEC)
+            if not finished:
+                elapsed = _fetch_job_elapsed_sec(result_holder)
+                return ok_response({
+                    "fetching": True,
+                    "step": result_holder.get("step", "generating"),
+                    "message": result_holder.get("message", "AI応答を生成中..."),
+                    "elapsed_sec": elapsed,
+                })
+
+            if result_holder["error"] is not None:
+                if (
+                    not parsed_chat.stream
+                    and allow_stream_abort_retry
+                    and isinstance(result_holder["error"], _ChatStreamAbortedError)
+                ):
+                    with chat_fetch_lock:
+                        cached_abort = chat_result_cache.get(inflight_key)
+                        if cached_abort is not None and isinstance(
+                            cached_abort[2], _ChatStreamAbortedError
+                        ):
+                            chat_result_cache.pop(inflight_key, None)
+                            chat_result_fingerprints.pop(inflight_key, None)
+                            chat_result_persisted.pop(inflight_key, None)
+                    return _execute_chat_turn(allow_stream_abort_retry=False)
+                return _chat_error_response(result_holder["error"], g, operation_token)
+
+            ai_content = result_holder["result"]
+            if not ai_content:
+                ai_content = "(応答を生成できませんでした)"
+
+            if not result_holder.get("history_persisted"):
+                # R12 fix: compare normalized content so structured (list) and
+                # string forms of the same response are recognized as duplicates.
+                normalized_ai = _normalize_for_history(ai_content)
                 try:
                     with app_state.ai.chat_history_lock:
                         app_state.ai.chat_history.append_message_if_not_duplicate(
                             chat_key,
-                            {"role": "assistant", "content": normalized_cached_result},
+                            {"role": "assistant", "content": normalized_ai},
                             normalize=_normalize_for_history,
                         )
+                    result_holder["history_persisted"] = True
                     with chat_fetch_lock:
                         chat_result_persisted[inflight_key] = True
                 except Exception as hist_exc:
                     current_app.logger.warning(
-                        "Failed to persist cached chat reply id=%s: %s",
+                        "Failed to persist completed chat reply id=%s: %s",
                         getattr(g, "request_id", "-"),
                         hist_exc,
                     )
-                finally:
-                    try:
-                        app_state.ai.chat_history.close()
-                    except Exception as close_exc:
-                        current_app.logger.debug(
-                            "Failed to close chat_history on cache hit: %s", close_exc
-                        )
+
+            current_app.logger.info(
+                "api_chat success id=%s content_len=%d",
+                getattr(g, "request_id", "-"),
+                len(ai_content),
+            )
+
             return ok_response(
                 {
                     "reply": ai_content,
@@ -576,379 +990,13 @@ def api_chat():
                     "disclaimer": ANALYSIS_DISCLAIMER,
                 }
             )
-
-        # The job finished without a usable answer (empty LLM completion after
-        # retry, stored as (None, None)). Return the fallback reply instead of
-        # starting a NEW job here: the inflight entry was already popped, so a
-        # re-poll would otherwise append the same user message to history again
-        # and re-invoke Mistral with duplicated content.
-        return ok_response(
-            {
-                "reply": "(応答を生成できませんでした)",
-                "request_token": operation_token,
-                "disclaimer": ANALYSIS_DISCLAIMER,
-            }
-        )
-
-    if result_holder is None:
-        # Every cache-hit branch returned above; a None holder here means a
-        # cache entry raced in between the two locks (impossible after M28's
-        # merge, but fail honestly instead of de-referencing None).
-        return error_response(
-            ErrorCode.INTERNAL_SERVER_ERROR,
-            details={"reason": "チャット処理の状態を確認できませんでした。再試行してください。"},
-            status_code=500,
-        )
-
-    def _rollback_user_message() -> None:
-        _rollback_chat_user_message(chat_key, user_msg)
-
-    def _abort_chat_setup(setup_exc: BaseException) -> None:
-        """Release a request-thread chat claim after local setup fails."""
-        current_app.logger.error(
-            "Failed to prepare chat id=%s symbol=%s error_type=%s",
-            getattr(g, "request_id", "-"),
-            symbol,
-            type(setup_exc).__name__,
-        )
-        if not already_fetching:
-            with chat_fetch_lock:
-                chat_fetch_inflight.pop(inflight_key, None)
-            if result_holder is not None:
-                result_holder["error"] = setup_exc
-                result_holder["done"].set()
-            _rollback_user_message()
-        try:
-            app_state.ai.chat_history.close()
-        except Exception as close_exc:
-            current_app.logger.debug(
-                "Failed to close chat DB after chat setup failure: %s", close_exc
-            )
-
-    # Prepare the conversation before claiming/starting work.  A history-store
-    # failure used to escape here after the inflight entry was claimed, leaving
-    # the token permanently in ``already_fetching`` state with no job to finish
-    # it.  Treat setup as part of the same lifecycle as submission: release the
-    # claim, fail waiters, roll back a partially appended user turn, close the
-    # thread-local DB handle, then let the global error handler render the 500.
-    messages_snapshot: list[dict[str, Any]] = []
-    if not already_fetching:
-        try:
-            with app_state.ai.chat_history_lock:
-                # symbol はユーザー入力。_safe_symbol の単一許可文字リスト（M-1）で無害化
-                # してからプロンプトのプレースホルダへ埋め込む。サニタイズは多層防御の一部で
-                # あり、可能なら「プロンプトへ埋め込まず構造化データとして渡す」方針を優先する。
-                safe_symbol = _safe_symbol(symbol)
-                init_history = [
-                    {
-                        "role": "system",
-                        "content": "あなたは株式銘柄の専門家です。簡潔かつ投資家に有益な回答をしてください。",
-                    },
-                    {
-                        "role": "user",
-                        "content": f"[対象銘柄: {safe_symbol}] この銘柄について質問します。",
-                    },
-                    {
-                        "role": "assistant",
-                        "content": f"{safe_symbol}銘柄についてお答えします。",
-                    },
-                ]
-                history = app_state.ai.chat_history.record_turn(
-                    chat_key,
-                    init_messages=init_history,
-                    append={"role": "user", "content": user_msg},
-                    max_msgs=CHAT_HISTORY_MAX_MSGS,
-                )
-
-                # B-3: keep the LLM request within a character budget so long
-                # conversations cannot blow the model context window or inflate cost.
-                messages_snapshot = _trim_history_to_budget(
-                    list(history), CHAT_CONTEXT_MAX_CHARS
-                )
-        except Exception as setup_exc:
-            _abort_chat_setup(setup_exc)
-            raise
-
-        # Append current stock data context to the user message for freshness.
-        # The context is wrapped in an XML block with a clear non-instruction
-        # header so the LLM does not interpret it as a directive (H-2 prompt
-        # injection defence). This is injected per-request and not persisted
-        # to history to avoid token bloat.
-        try:
-            fresh_info = get_stock_info_cached(symbol, cache_only=True) or {}
-            raw_price: Any = "N/A"
-            for price_key in (
-                "price",
-                "current_price",
-                "regularMarketPrice",
-                "currentPrice",
-                "regularMarketPreviousClose",
-                "previousClose",
-            ):
-                candidate_price = fresh_info.get(price_key)
-                if (
-                    candidate_price is not None
-                    and candidate_price != ""
-                    and not isinstance(candidate_price, bool)
-                ):
-                    raw_price = candidate_price
-                    break
-            safe_price = _safe_prompt_field(raw_price, max_len=30) or "N/A"
-            fresh_context = (
-                '\n<context type="market_data">'
-                f"[Current context: {safe_symbol} latest known price={safe_price}]"
-                "</context>"
-            )
-            if messages_snapshot and messages_snapshot[-1].get("role") == "user":
-                last_msg = dict(messages_snapshot[-1])
-                last_msg["content"] = str(last_msg.get("content", "")) + fresh_context
-                messages_snapshot[-1] = last_msg
-            else:
-                messages_snapshot.append({"role": "user", "content": fresh_context})
-        except (ValueError, TypeError, KeyError, RuntimeError):
-            pass  # Non-critical: proceed without fresh context
-        except Exception as setup_exc:
-            # The cache-only lookup is auxiliary, but an unexpected exception must
-            # not strand the inflight claim before the job is submitted.
-            _abort_chat_setup(setup_exc)
-            raise
-
-    # C-2: ストリーミング要求の場合は、executorへオフロードせずにこの
-    # リクエストスレッドからSSEで段階的に配信する。同一トークンの重複
-    # リクエスト（既に実行中）は fetching:True を返し、クライアントは
-    # ポーリング経路へフォールバックする。同時実行数は stream_chat_slots
-    # で上限を設け、超過時は executor キュー満杯時と同じ 503 を返す(R3)。
-    if parsed_chat.stream:
-        if already_fetching:
+        finally:
             try:
                 app_state.ai.chat_history.close()
             except Exception as close_exc:
-                current_app.logger.debug("Failed to close chat DB: %s", close_exc)
-            return ok_response({"fetching": True})
-        if not stream_chat_slots.acquire(blocking=False):
-            current_app.logger.warning(
-                "Chat stream concurrency cap reached id=%s",
-                getattr(g, "request_id", "-"),
-            )
-            with chat_fetch_lock:
-                chat_fetch_inflight.pop(inflight_key, None)
-            if result_holder is not None:
-                result_holder["error"] = queue.Full(
-                    "chat stream concurrency cap reached"
-                )
-                result_holder["done"].set()
-            if not already_fetching:
-                _rollback_user_message()
-            try:
-                app_state.ai.chat_history.close()
-            except Exception as close_exc:
-                current_app.logger.debug("Failed to close chat DB: %s", close_exc)
-            return error_response(
-                ErrorCode.TOO_MANY_REQUESTS,
-                details={
-                    "reason": "ストリーミング処理の同時実行数が上限に達しました。しばらくしてから再試行してください。"
-                },
-                status_code=503,
-            )
-        release_once = _ReleaseOnce(stream_chat_slots)
-        try:
-            return _stream_chat_response(
-                api_key,
-                messages_snapshot,
-                operation_token,
-                chat_key,
-                inflight_key,
-                result_holder,
-                release_once,
-                on_abort=_rollback_user_message,
-            )
-        except Exception as exc:
-            # スロット解放は _ReleaseOnce により冪等に保護されているため、
-            # 例外時にも安全に 1 回のみ解放される。
-            release_once()
-            # F2 (2026-11-07 review): a setup failure inside _stream_chat_response
-            # (before the SSE Response exists) left the inflight entry claimed
-            # and the user turn un-rolled-back — unlike every sibling failure
-            # path below. Mirror them so a retry of the same token cannot be
-            # wedged in already_fetching=True until the poll timeout.
-            with chat_fetch_lock:
-                chat_fetch_inflight.pop(inflight_key, None)
-                chat_result_cache.pop(inflight_key, None)
-                chat_result_fingerprints.pop(inflight_key, None)
-                chat_result_persisted.pop(inflight_key, None)
-            if result_holder is not None:
-                result_holder["error"] = exc
-                result_holder["done"].set()
-            _rollback_user_message()
-            try:
-                app_state.ai.chat_history.close()
-            except Exception as close_exc:
-                current_app.logger.debug("Failed to close chat DB: %s", close_exc)
-            raise
+                current_app.logger.debug("Failed to close chat DB after chat request: %s", close_exc)
 
-    try:
-        # Mistral API 呼び出しをバックグラウンドexecutorへオフロード。
-        # リクエストスレッドは短い上限(CHAT_PREPARE_WAIT_SEC)で完了を待ち、
-        # それを超える場合のみ fetching:True を返してクライアントにポーリングさせる。
-        # これによりワーカー枯渇(ローカルDoS)を防ぐ（/api/news と同じ戦略）。
-        if not already_fetching:
-
-            def _run_chat_job() -> None:
-                req_id = getattr(g, "request_id", "-")
-                current_app.logger.info("api_chat job start id=%s symbol=%s", req_id, symbol)
-                try:
-                    result_holder["step"] = "calling_llm"
-                    result_holder["message"] = "AIモデルへ問い合わせ中..."
-                    reply_content = _call_mistral_chat_with_retry(
-                        api_key, messages_snapshot, market, symbol
-                    )
-                    result_holder["result"] = reply_content
-                    # Persist the completed assistant turn directly from the
-                    # worker job (matching _stream_chat_response) so disconnecting
-                    # clients after fetching=True never lose the answer from SQLite.
-                    persisted_text = reply_content or _EMPTY_CHAT_REPLY
-                    normalized_reply = _normalize_for_history(persisted_text)
-                    try:
-                        with app_state.ai.chat_history_lock:
-                            app_state.ai.chat_history.append_message_if_not_duplicate(
-                                chat_key,
-                                {"role": "assistant", "content": normalized_reply},
-                                normalize=_normalize_for_history,
-                            )
-                        result_holder["history_persisted"] = True
-                    except Exception as hist_exc:
-                        current_app.logger.warning(
-                            "Failed to persist async chat reply id=%s: %s",
-                            req_id,
-                            hist_exc,
-                        )
-                    result_holder["step"] = "done"
-                    result_holder["message"] = "完了"
-                except Exception as exc:
-                    current_app.logger.exception(
-                        "Chat background job failed id=%s symbol=%s", req_id, symbol
-                    )
-                    _rollback_user_message()
-                    result_holder["error"] = exc
-                finally:
-                    # Clean up the thread-local SQLite connection BEFORE signalling
-                    # done, so that the waiting request thread (which may access
-                    # chat_history on its own connection) cannot collide with this
-                    # background thread still holding a handle. (M-2)
-                    try:
-                        app_state.ai.chat_history.close()
-                    except Exception as close_exc:
-                        logger.debug("Failed to close chat DB after chat job: %s", close_exc)
-                    with chat_fetch_lock:
-                        chat_fetch_inflight.pop(inflight_key, None)
-                        cached_result_val = (
-                            result_holder["result"]
-                            if result_holder["error"] is not None
-                            else (result_holder["result"] or _EMPTY_CHAT_REPLY)
-                        )
-                        chat_result_cache[inflight_key] = (
-                            time.time(),
-                            cached_result_val,
-                            result_holder["error"],
-                        )
-                        chat_result_fingerprints[inflight_key] = result_holder.get(
-                            "fingerprint", ""
-                        )
-                        chat_result_persisted[inflight_key] = bool(
-                            result_holder.get("history_persisted", False)
-                        )
-                    result_holder["done"].set()
-
-            try:
-                _submit_in_app_context(app_state.execution.executor, _run_chat_job)
-            except queue.Full as exc:
-                current_app.logger.warning(
-                    "Chat job queue is full id=%s: %s", getattr(g, "request_id", "-"), exc
-                )
-                with chat_fetch_lock:
-                    chat_fetch_inflight.pop(inflight_key, None)
-                if not already_fetching:
-                    _rollback_user_message()
-                if result_holder is not None:
-                    result_holder["error"] = exc
-                    result_holder["done"].set()
-                return error_response(
-                    ErrorCode.TOO_MANY_REQUESTS,
-                    details={
-                        "reason": "サーバーのチャット処理容量を超えました。しばらくしてから再試行してください。"
-                    },
-                    status_code=503,
-                )
-            except Exception as exc:
-                current_app.logger.error("Failed to schedule chat job: %s", exc)
-                with chat_fetch_lock:
-                    chat_fetch_inflight.pop(inflight_key, None)
-                if not already_fetching:
-                    _rollback_user_message()
-                if result_holder is not None:
-                    result_holder["error"] = exc
-                    result_holder["done"].set()
-                return error_response(ErrorCode.INTERNAL_SERVER_ERROR, status_code=500)
-
-        if result_holder is None:
-            return error_response(ErrorCode.INTERNAL_SERVER_ERROR, status_code=500)
-
-        finished = result_holder["done"].wait(timeout=CHAT_PREPARE_WAIT_SEC)
-        if not finished:
-            elapsed = _fetch_job_elapsed_sec(result_holder)
-            return ok_response({
-                "fetching": True,
-                "step": result_holder.get("step", "generating"),
-                "message": result_holder.get("message", "AI応答を生成中..."),
-                "elapsed_sec": elapsed,
-            })
-
-        if result_holder["error"] is not None:
-            return _chat_error_response(result_holder["error"], g, operation_token)
-
-        ai_content = result_holder["result"]
-        if not ai_content:
-            ai_content = "(応答を生成できませんでした)"
-
-        if not result_holder.get("history_persisted"):
-            # R12 fix: compare normalized content so structured (list) and
-            # string forms of the same response are recognized as duplicates.
-            normalized_ai = _normalize_for_history(ai_content)
-            try:
-                with app_state.ai.chat_history_lock:
-                    app_state.ai.chat_history.append_message_if_not_duplicate(
-                        chat_key,
-                        {"role": "assistant", "content": normalized_ai},
-                        normalize=_normalize_for_history,
-                    )
-                result_holder["history_persisted"] = True
-                with chat_fetch_lock:
-                    chat_result_persisted[inflight_key] = True
-            except Exception as hist_exc:
-                current_app.logger.warning(
-                    "Failed to persist completed chat reply id=%s: %s",
-                    getattr(g, "request_id", "-"),
-                    hist_exc,
-                )
-
-        current_app.logger.info(
-            "api_chat success id=%s content_len=%d",
-            getattr(g, "request_id", "-"),
-            len(ai_content),
-        )
-
-        return ok_response(
-            {
-                "reply": ai_content,
-                "request_token": operation_token,
-                "disclaimer": ANALYSIS_DISCLAIMER,
-            }
-        )
-    finally:
-        try:
-            app_state.ai.chat_history.close()
-        except Exception as close_exc:
-            current_app.logger.debug("Failed to close chat DB after chat request: %s", close_exc)
+    return _execute_chat_turn(allow_stream_abort_retry=True)
 
 
 def _trim_history_to_budget(messages: list[dict[str, Any]], max_chars: int) -> list[dict[str, Any]]:
@@ -1379,6 +1427,10 @@ def _chat_error_response(
         else:
             msg = safe_auth_default
         status_code = 401
+    elif isinstance(exc, _ChatStreamAbortedError):
+        current_app.logger.info("api_chat stream aborted id=%s", req_id)
+        msg = "ストリーミング応答が中断されました。再試行してください。"
+        status_code = 503
     elif isinstance(exc, queue.Full):
         # L8 (2026-11-07 review): the submitter of a saturated executor gets
         # TOO_MANY_REQUESTS/503 while a same-token waiter mapping the stored
@@ -1556,6 +1608,7 @@ def api_news():
         if not is_openai
         else f"news_bundle_latest_{strategy}_openai_{model_slug}"
     )
+    current_news_sig = _current_news_provider_sig(is_preview, is_openai, model_slug)
 
     news_token_cache_key = f"{inflight_key}:{news_token}" if news_token else None
 
@@ -1565,9 +1618,15 @@ def api_news():
     latest_bundle = (
         None if is_preview else _get_cached_value(latest_cache_key, duration=86400)
     )
+    saved_latest_sig = (
+        None if is_preview else _get_cached_value(f"{latest_cache_key}_sig", duration=86400)
+    )
+    if isinstance(saved_latest_sig, str) and saved_latest_sig != current_news_sig:
+        latest_bundle = None
     raw_ts = (
         0.0
         if is_preview
+        or (isinstance(saved_latest_sig, str) and saved_latest_sig != current_news_sig)
         else _get_cached_value(f"{latest_cache_key}_ts", duration=86400, default=0.0)
     )
     last_update_ts = 0.0
@@ -1597,6 +1656,7 @@ def api_news():
                         cached_payload,
                         cached_exc,
                     )
+                    news_result_provider_sigs[rc_key] = current_news_sig
                     news_completed_tokens[rc_key] = True
             elif isinstance(raw_result, dict):
                 for rc_key in rc_keys:
@@ -1655,6 +1715,9 @@ def api_news():
                         if not is_preview and _is_cacheable_news_bundle(res):
                             _set_cached_value(latest_cache_key, res, duration=86400)
                             _set_cached_value(f"{latest_cache_key}_ts", time.time(), duration=86400)
+                            _set_cached_value(
+                                f"{latest_cache_key}_sig", current_news_sig, duration=86400
+                            )
                     except Exception as exc:
                         swr_holder["error"] = exc
                         swr_holder["step"] = "error"
@@ -1685,6 +1748,15 @@ def api_news():
     with news_fetch_lock:
         if news_token_cache_key:
             cached_news = news_result_cache.get(news_token_cache_key)
+            cached_news_sig = news_result_provider_sigs.get(news_token_cache_key)
+            if (
+                cached_news is not None
+                and isinstance(cached_news_sig, str)
+                and cached_news_sig != current_news_sig
+            ):
+                news_result_cache.pop(news_token_cache_key, None)
+                news_result_provider_sigs.pop(news_token_cache_key, None)
+                cached_news = None
             if cached_news is None:
                 uncacheable_news = news_uncacheable_results.pop(news_token_cache_key, None)
         if cached_news is None and uncacheable_news is None:
@@ -1756,6 +1828,9 @@ def api_news():
                 if not is_preview and _is_cacheable_news_bundle(res):
                     _set_cached_value(latest_cache_key, res, duration=86400)
                     _set_cached_value(f"{latest_cache_key}_ts", time.time(), duration=86400)
+                    _set_cached_value(
+                        f"{latest_cache_key}_sig", current_news_sig, duration=86400
+                    )
             except Exception as exc:
                 current_app.logger.exception(
                     "News job failed id=%s error_type=%s",
@@ -1913,6 +1988,10 @@ def api_analyze_v2():
     )
 
     operation_token = parsed_v2.request_token
+    sector_override = parsed_v2.sector
+    industry_override = parsed_v2.industry
+    market_cap_override = parsed_v2.market_cap
+    pe_ratio_override = parsed_v2.pe_ratio
     conversation_scope = _get_conversation_scope(data)
     analyze_fingerprint = _request_fingerprint(
         {
@@ -1921,6 +2000,10 @@ def api_analyze_v2():
             "name": name,
             "price": price,
             "chart_data": chart_data,
+            "sector": sector_override,
+            "industry": industry_override,
+            "market_cap": market_cap_override,
+            "pe_ratio": pe_ratio_override,
         }
     )
     inflight_key = f"analyze:{conversation_scope}:{operation_token}"
@@ -2071,19 +2154,19 @@ def api_analyze_v2():
 
                 raw_info = get_stock_info_cached(symbol)
                 info = raw_info if isinstance(raw_info, dict) else {}
-                sector = info.get("sector") or data.get("sector") or ""
-                industry = info.get("industry") or data.get("industry") or ""
+                sector = info.get("sector") or sector_override or ""
+                industry = info.get("industry") or industry_override or ""
                 market_cap = (
                     info.get("marketCap")
                     if info.get("marketCap") is not None
-                    else data.get("market_cap")
+                    else market_cap_override
                 )
                 pe_ratio = (
                     info.get("trailingPE")
                     if info.get("trailingPE") is not None
                     else info.get("forwardPE")
                     if info.get("forwardPE") is not None
-                    else data.get("pe_ratio")
+                    else pe_ratio_override
                 )
                 price_trend = " → ".join([str(d.get("price")) for d in job_chart_data[-6:]])
 

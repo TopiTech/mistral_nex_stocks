@@ -115,15 +115,20 @@ async function loadStocks(retryAttempt = 0) {
       }, STOCKS_LOAD_RETRY_DELAY_MS);
       return;
     }
+    const getDefaultSymbolsForMarket = (marketKey) =>
+      typeof DEFAULT_SYMBOLS !== "undefined" &&
+      Array.isArray(DEFAULT_SYMBOLS?.[marketKey])
+        ? DEFAULT_SYMBOLS[marketKey]
+        : [];
     const stocksObj = data.stocks || data;
     const userUS = (stocksObj.us || []).filter(
-      (s) => !DEFAULT_SYMBOLS.us.includes(s.symbol),
+      (s) => !getDefaultSymbolsForMarket("us").includes(s.symbol),
     );
     const userJP = (stocksObj.jp || []).filter(
-      (s) => !DEFAULT_SYMBOLS.jp.includes(s.symbol),
+      (s) => !getDefaultSymbolsForMarket("jp").includes(s.symbol),
     );
     const userIdx = (stocksObj.idx || []).filter(
-      (s) => !DEFAULT_SYMBOLS.idx.includes(s.symbol),
+      (s) => !getDefaultSymbolsForMarket("idx").includes(s.symbol),
     );
     renderList("us", userUS);
     renderList("jp", userJP);
@@ -240,8 +245,13 @@ async function moveStock(market, symbol, direction) {
     // in flight concurrently, and a pre-await snapshot would make the second
     // save overwrite the first move with the same old order.
     const order = getSortOrder(market);
+    const defaultForMarket =
+      typeof DEFAULT_SYMBOLS !== "undefined" &&
+      Array.isArray(DEFAULT_SYMBOLS?.[market])
+        ? DEFAULT_SYMBOLS[market]
+        : [];
     const userStocks = (stocksObj || []).filter(
-      (s) => !DEFAULT_SYMBOLS[market].includes(s.symbol),
+      (s) => !defaultForMarket.includes(s.symbol),
     );
     const symbols = [...userStocks.map((s) => s.symbol)];
 
@@ -947,7 +957,10 @@ document.addEventListener("DOMContentLoaded", () => {
         logger.error("Save model error:", err);
         showToast(`モデル設定の保存に失敗しました: ${err.message}`, "#ff7d7d");
       } finally {
-        saveModelBtn.disabled = false;
+        const isBlackout = document
+          .getElementById("mistral-model-section")
+          ?.classList.contains("is-blacked-out");
+        saveModelBtn.disabled = Boolean(isBlackout);
         saveModelBtn.textContent = "モデル設定を保存";
       }
     });

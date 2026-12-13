@@ -797,8 +797,7 @@ def api_heatmap() -> Any:
                     status_code=503,
                 )
 
-    if has_usable_disk_cache:
-        assert isinstance(disk_cached, dict)
+    if has_usable_disk_cache and isinstance(disk_cached, dict):
         return ok_response(disk_cached)
 
     return ok_response(

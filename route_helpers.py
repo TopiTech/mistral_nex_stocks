@@ -190,6 +190,34 @@ _rate_limit_last_cleanup: float = time.monotonic()
 # local app but would need a persistent backend (Redis, etc.) for production.
 
 
+def _evict_rate_limit_store_lru(max_entries: int) -> None:
+    """Evict least-recently-active buckets (by latest timestamp [-1]) down to ``max_entries``.
+
+    Sorting by ``[-1]`` ensures idle buckets are evicted before currently active
+    callers, preventing flood traffic from wiping active rate-limit counters (S4-04).
+
+    NOTE: Caller MUST hold _rate_limit_lock.
+    """
+    if len(_rate_limit_store) <= max_entries:
+        return
+    sorted_keys = sorted(
+        _rate_limit_store.keys(),
+        key=lambda k: _rate_limit_store[k][-1] if _rate_limit_store[k] else 0.0,
+    )
+    excess = len(_rate_limit_store) - max_entries
+    for old_key in sorted_keys[:excess]:
+        _rate_limit_store.pop(old_key, None)
+        _rate_limit_window_by_key.pop(old_key, None)
+    # Eviction removed token buckets — rebuild distinct counters to stay accurate.
+    _rate_limit_distinct_token_counts.clear()
+    for key in _rate_limit_store:
+        if ":token:" in key:
+            client_prefix = f"{key.rsplit(':token:', 1)[0]}:distinct"
+            _rate_limit_distinct_token_counts[client_prefix] = (
+                _rate_limit_distinct_token_counts.get(client_prefix, 0) + 1
+            )
+
+
 def _cleanup_rate_limit_store() -> None:
     """Remove expired rate-limit entries to prevent memory leaks.
 
@@ -220,27 +248,8 @@ def _cleanup_rate_limit_store() -> None:
                 _rate_limit_distinct_token_counts.get(client_prefix, 0) + 1
             )
 
-    # When store exceeds capacity, evict oldest entries first
-    # L-6: Sort by the FIRST (oldest) timestamp [0], not the last [-1].
-    # Using [-1] would evict the most-recently-active entries instead of the oldest.
-    if len(_rate_limit_store) > _RATE_LIMIT_MAX_ENTRIES:
-        sorted_keys = sorted(
-            _rate_limit_store.keys(),
-            key=lambda k: _rate_limit_store[k][-1] if _rate_limit_store[k] else 0,
-        )
-        excess = len(_rate_limit_store) - _RATE_LIMIT_MAX_ENTRIES
-        for old_key in sorted_keys[:excess]:
-            del _rate_limit_store[old_key]
-            _rate_limit_window_by_key.pop(old_key, None)
-        # Eviction removed token buckets — rebuild distinct counters to stay accurate.
-        _rate_limit_distinct_token_counts.clear()
-        for key in _rate_limit_store:
-            if ":token:" in key:
-                client_prefix = key.rsplit(":token:", 1)[0]
-                client_prefix = f"{client_prefix}:distinct"
-                _rate_limit_distinct_token_counts[client_prefix] = (
-                    _rate_limit_distinct_token_counts.get(client_prefix, 0) + 1
-                )
+    # When store exceeds capacity, evict least-recently-active entries first (S4-04).
+    _evict_rate_limit_store_lru(_RATE_LIMIT_MAX_ENTRIES)
 
 
 def _is_polling_token_inflight(token: str) -> bool:
@@ -254,13 +263,16 @@ def _is_polling_token_inflight(token: str) -> bool:
     """
     conv: str | None = None
     try:
+        from flask import has_request_context
         from flask import session as _flask_session
 
-        raw_conv = _flask_session.get("mns_analysis_conversation")  # type: ignore[attr-defined]
-        if isinstance(raw_conv, str) and raw_conv:
-            conv = raw_conv
-    except Exception:
-        return True
+        if has_request_context():
+            raw_conv = _flask_session.get("mns_analysis_conversation")  # type: ignore[attr-defined]
+            if isinstance(raw_conv, str) and raw_conv:
+                conv = raw_conv
+    except Exception as exc:
+        logger.warning("Failed to check polling token inflight state: %s", type(exc).__name__)
+        return False
 
     try:
         from routes.api_analysis import (  # local import to avoid cycle
@@ -322,8 +334,9 @@ def _is_polling_token_inflight(token: str) -> bool:
             token_record = ai_portfolio_token_records.get(token)
             if token_record is not None:
                 return not token_record[1]
-    except Exception:
-        return True
+    except Exception as exc:
+        logger.warning("Failed to check polling token inflight state: %s", type(exc).__name__)
+        return False
     # No matching active or finished job entry found for this token;
     # conservatively allow bounded skip (the per-token cap of 120 still
     # prevents unbounded bypass; returning False here would break
@@ -610,24 +623,7 @@ def rate_limit(
                     if key not in _rate_limit_store:
                         # Proactive eviction if store is full to prevent unbounded memory growth under flood
                         if len(_rate_limit_store) >= _RATE_LIMIT_MAX_ENTRIES:
-                            sorted_keys = sorted(
-                                _rate_limit_store.keys(),
-                                key=lambda k: (
-                                    _rate_limit_store[k][-1] if _rate_limit_store[k] else 0.0
-                                ),
-                            )
-                            excess = len(_rate_limit_store) - _RATE_LIMIT_MAX_ENTRIES + 1
-                            for old_key in sorted_keys[:excess]:
-                                _rate_limit_store.pop(old_key, None)
-                                _rate_limit_window_by_key.pop(old_key, None)
-                            _rate_limit_distinct_token_counts.clear()
-                            for k2 in _rate_limit_store:
-                                if ":token:" in k2:
-                                    client_prefix = k2.rsplit(":token:", 1)[0]
-                                    client_prefix = f"{client_prefix}:distinct"
-                                    _rate_limit_distinct_token_counts[client_prefix] = (
-                                        _rate_limit_distinct_token_counts.get(client_prefix, 0) + 1
-                                    )
+                            _evict_rate_limit_store_lru(max(0, _RATE_LIMIT_MAX_ENTRIES - 1))
                         _rate_limit_store[key] = []
 
                     _rate_limit_store[key] = [
@@ -1608,6 +1604,13 @@ def _analyze_v2_error_from_validation(exc: ValidationError) -> tuple[Any, int]:
             details={"reason": "request_token must be a 16-128 character URL-safe token"},
             status_code=400,
         )
+    for opt_field in ("sector", "industry", "market_cap", "pe_ratio"):
+        if opt_field in locs:
+            return error_response(
+                ErrorCode.INVALID_INPUT,
+                details={"reason": f"{opt_field} が不正です", "fields": [opt_field]},
+                status_code=400,
+            )
     return error_response(ErrorCode.MALFORMED_INPUT)
 
 

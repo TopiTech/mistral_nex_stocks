@@ -48,7 +48,6 @@ from bg.sync_worker import (
     _run_scheduled_sync_job,
     _set_sync_generation,
     _start_background_threads,
-    _sync_execution_lock,
     _update_indices_data,
     _warm_payload_cache_from_disk,
     _watchdog_restart_dead_realtime_engine,
@@ -84,6 +83,7 @@ _DYNAMIC_EXPORTS: dict[str, object] = {
     "_LEADER_LOCK_FILE": _bg_leader_mod,
     "_is_sync_leader": _bg_leader_mod,
     "_last_loaded_mtimes": _bg_sync_mod,
+    "_sync_execution_lock": _bg_sync_mod,
     "_sync_generation": _bg_sync_mod,
     "_sync_start_time": _bg_sync_mod,
 }
@@ -121,7 +121,6 @@ __all__ = [
     "_sse_payload_lock",
     "_start_background_threads",
     "_strip_portfolio_fields",
-    "_sync_execution_lock",
     "_try_acquire_atomic_lock",
     "_try_acquire_leader_lock",
     "_update_indices_data",

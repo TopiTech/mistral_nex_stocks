@@ -50,6 +50,7 @@ from config.merge import (  # noqa: F401
     _reset_legacy_merge_flag,
 )
 from config.paths import _ensure_runtime_dir, _get_runtime_data_dir  # noqa: F401
+from constants import DEFAULT_CONFIG_MISTRAL_MODEL
 from crypto_utils import (  # noqa: F401 -- 再エクスポート互換 + patch 対象
     _decode_secret,
     _encode_secret,
@@ -89,7 +90,7 @@ _CONFIG_TRANSIENT_READ_FAILED: bool = False
 
 
 DEFAULT_CONFIG = {
-    "mistral_model": "mistral-medium-3.5",
+    "mistral_model": DEFAULT_CONFIG_MISTRAL_MODEL,
     "api_credentials": {},
     "custom_ai_prompt": "",
     # "chat" = standard Chat Completions API (model chosen in the app),

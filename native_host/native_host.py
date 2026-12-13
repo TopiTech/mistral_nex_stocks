@@ -437,13 +437,18 @@ def _sliding_window_allow(bucket: str, timestamps: list, max_events: int, window
                         fd = -1
                         raise OSError("Rate-limit ledger is not a regular file owned by current user")
             except OSError:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    fd = -1
                 _rate_limit_ledger_disabled = True
                 logger.warning(
                     "Rate-limit ledger unavailable at %s; using the in-process window only",
                     _RATE_LIMIT_LEDGER_PATH,
                     exc_info=True,
                 )
-                fd = -1
         if fd >= 0:
             locked = _ledger_lock(fd)
             if locked:
@@ -1861,6 +1866,7 @@ def main():
                 # Do not format an attacker-controlled megabyte-sized value or
                 # control characters into the native-host log.
                 logger.warning("Expected dict, got %s", type(req).__name__)
+                send_message({"ok": False, "error": "Invalid request format"})
                 continue
 
             action = req.get("action")

@@ -186,8 +186,7 @@ class _CurlCffiSessionProvider(BaseFallbackProvider):
     def _get_client(self) -> tuple[Any, bool]:
         if self.session is not None:
             return self.session, True
-        if not self.requests:
-            return None, False
+        use_stdlib_requests = self.requests is None
         with self._sessions_lock:
             current_epoch = self._session_epoch
             local_sess = getattr(self._local, "session", None)
@@ -203,7 +202,7 @@ class _CurlCffiSessionProvider(BaseFallbackProvider):
                     self._local.session = None
                     self._local.session_epoch = None
                     local_sess = None
-        if local_sess is None:
+        if local_sess is None and not use_stdlib_requests:
             for imp in self._IMPERSONATIONS:
                 created_sess: Any = None
                 try:
@@ -230,9 +229,29 @@ class _CurlCffiSessionProvider(BaseFallbackProvider):
                         pass
                     return self.requests, False
                 break
+        if local_sess is None:
+            created_req = _requests_mod.Session()
+            close_orphan = False
+            with self._sessions_lock:
+                if self._session_epoch != current_epoch:
+                    close_orphan = True
+                else:
+                    try:
+                        self._all_sessions.add(created_req)
+                    except TypeError:
+                        pass
+                    self._local.session = created_req
+                    self._local.session_epoch = current_epoch
+                    local_sess = created_req
+            if close_orphan:
+                try:
+                    created_req.close()
+                except Exception:
+                    pass
+                return (_requests_mod if use_stdlib_requests else self.requests), False
         if local_sess is not None:
             return local_sess, True
-        return self.requests, False
+        return (_requests_mod if use_stdlib_requests else self.requests), False
 
 
 class AlphaVantageProvider(BaseFallbackProvider):
@@ -439,10 +458,30 @@ class YahooWebScraperProvider(_CurlCffiSessionProvider):
         faked as the current price (which would force change=0 and corrupt
         realtime change calculations downstream).
         """
+        sym_escaped = re.escape(symbol.strip())
         m_price = re.search(
-            r'data-field=["\']regularMarketPrice["\'][^>]*value=["\']([^"\']+)["\']',
+            rf'data-symbol=["\']{sym_escaped}["\'][^>]*data-field=["\']regularMarketPrice["\'][^>]*value=["\']([^"\']+)["\']',
             resp_text,
+            flags=re.IGNORECASE,
         )
+        if not m_price:
+            m_price = re.search(
+                rf'data-field=["\']regularMarketPrice["\'][^>]*data-symbol=["\']{sym_escaped}["\'][^>]*value=["\']([^"\']+)["\']',
+                resp_text,
+                flags=re.IGNORECASE,
+            )
+        if not m_price:
+            for tag_match in re.finditer(
+                r'<[^>]*data-field=["\']regularMarketPrice["\'][^>]*value=["\']([^"\']+)["\'][^>]*>',
+                resp_text,
+                flags=re.IGNORECASE,
+            ):
+                tag_str = tag_match.group(0)
+                sym_attr = re.search(r'data-symbol=["\']([^"\']+)["\']', tag_str, flags=re.IGNORECASE)
+                if sym_attr and sym_attr.group(1).strip().upper() != symbol.strip().upper():
+                    continue
+                m_price = tag_match
+                break
         if not m_price:
             m_price = re.search(r'data-testid=["\']qsp-price["\'][^>]*>([^<]+)<', resp_text)
         if not m_price:
@@ -879,6 +918,7 @@ class Nikkei225JPProvider(_CurlCffiSessionProvider):
 
             cache: dict[int, list[str]] = {}
             blocked = False
+            partial_failure = False
             for url in (self.INDEX_MID_URL, self.INDEX_BTM_URL):
                 resp: Any = None
                 try:
@@ -889,6 +929,7 @@ class Nikkei225JPProvider(_CurlCffiSessionProvider):
                     )
                     if self._report_http_block(resp):
                         blocked = True
+                        partial_failure = True
                         break
                     if resp.status_code == 200:
                         text = (
@@ -897,7 +938,10 @@ class Nikkei225JPProvider(_CurlCffiSessionProvider):
                             else resp.content.decode("utf-8", errors="replace")
                         )
                         parse_ajax_index_js(text, cache)
+                    else:
+                        partial_failure = True
                 except Exception as exc:
+                    partial_failure = True
                     logger.debug("Nikkei225JPProvider failed fetching index %s: %s", url, exc)
                 finally:
                     close_response_quietly(resp)
@@ -910,7 +954,8 @@ class Nikkei225JPProvider(_CurlCffiSessionProvider):
                         if is_session
                         else client.get(self.INDEX_NDY_URL, impersonate="chrome120", timeout=6.0)
                     )
-                    self._report_http_block(resp_ndy)
+                    if self._report_http_block(resp_ndy) or resp_ndy.status_code != 200:
+                        partial_failure = True
                     if resp_ndy.status_code == 200:
                         text = (
                             resp_ndy.text
@@ -919,13 +964,23 @@ class Nikkei225JPProvider(_CurlCffiSessionProvider):
                         )
                         parse_ndy_min_js(text, cache)
                 except Exception as exc:
+                    partial_failure = True
                     logger.debug("Nikkei225JPProvider failed fetching NDY min: %s", exc)
                 finally:
                     close_response_quietly(resp_ndy)
 
             if cache:
                 with self._cache_lock:
-                    self._index_cache = cache
+                    if (
+                        partial_failure
+                        and self._index_cache
+                        and (time.time() - self._index_cache_time) <= self._MAX_STALE_ON_ERROR_SEC
+                    ):
+                        merged = dict(self._index_cache)
+                        merged.update(cache)
+                        self._index_cache = merged
+                    else:
+                        self._index_cache = cache
                     self._index_cache_time = time.time()
                     return self._index_cache
 
@@ -1145,23 +1200,29 @@ class CompositeFallbackProvider:
         def _budget_remains() -> bool:
             return time.monotonic() < deadline
 
-        quote = self.alpha_vantage.get_latest_quote(symbol)
-        if quote:
-            quote.setdefault("source", "alphavantage")
-            logger.debug(
-                "[FallbackProvider] Quote success via AlphaVantage for %s: price=%.2f",
-                symbol,
-                quote.get("regularMarketPrice", 0.0),
-            )
-            return quote
+        from utils.normalization import is_jp_stock_code
 
-        # For index / forex symbols, try Nikkei225JP then Yahoo Web
         sym_upper = symbol.upper()
-        if (
+        is_index_or_fx = (
             sym_upper.startswith("^")
             or "=" in sym_upper
             or sym_upper in Nikkei225JPProvider.INDEX_MAP
-        ):
+        )
+        is_jp_symbol = sym_upper.endswith(".T") or is_jp_stock_code(symbol)
+
+        if not is_index_or_fx and not is_jp_symbol:
+            quote = self.alpha_vantage.get_latest_quote(symbol)
+            if quote:
+                quote.setdefault("source", "alphavantage")
+                logger.debug(
+                    "[FallbackProvider] Quote success via AlphaVantage for %s: price=%.2f",
+                    symbol,
+                    quote.get("regularMarketPrice", 0.0),
+                )
+                return quote
+
+        # For index / forex symbols, try Nikkei225JP then Yahoo Web
+        if is_index_or_fx:
             if not _budget_remains():
                 return None
             quote = self.nikkei225jp.get_latest_quote(symbol)
@@ -1186,9 +1247,7 @@ class CompositeFallbackProvider:
                 return quote
             return None
 
-        from utils.normalization import is_jp_stock_code
-
-        if sym_upper.endswith(".T") or is_jp_stock_code(symbol):
+        if is_jp_symbol:
             # 1. Yahoo JP Scraper
             if not _budget_remains():
                 return None

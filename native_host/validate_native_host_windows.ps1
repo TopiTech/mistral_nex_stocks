@@ -33,12 +33,25 @@ $isTemplate = [string]::Equals(
   $templatePath,
   [System.StringComparison]::OrdinalIgnoreCase
 )
+function Get-OptionalProp {
+  param($Obj, [string]$PropName)
+  if ($null -eq $Obj) { return $null }
+  $prop = $Obj.PSObject.Properties[$PropName]
+  if ($null -ne $prop) { return $prop.Value }
+  return $null
+}
+
 $manifest = Get-Content -LiteralPath $resolvedManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-if ($manifest.name -ne 'com.mistral_nex_stocks.host') { throw 'Invalid native host name.' }
-if ($manifest.type -ne 'stdio') { throw 'Native host type must be stdio.' }
-if (-not $manifest.path) { throw 'Native host launcher path is missing.' }
-$hasOrigins = ($manifest.PSObject.Properties.Match('allowed_origins').Count -gt 0)
-$origins = if ($hasOrigins -and $null -ne $manifest.allowed_origins) { @($manifest.allowed_origins) } else { @() }
+if ($null -eq $manifest) { throw 'Native host manifest JSON parsed to null.' }
+$manifestName = Get-OptionalProp $manifest 'name'
+$manifestType = Get-OptionalProp $manifest 'type'
+$manifestExecPath = Get-OptionalProp $manifest 'path'
+$manifestOrigins = Get-OptionalProp $manifest 'allowed_origins'
+
+if (-not ($manifestName -is [string]) -or $manifestName -ne 'com.mistral_nex_stocks.host') { throw 'Invalid native host name.' }
+if (-not ($manifestType -is [string]) -or $manifestType -ne 'stdio') { throw 'Native host type must be stdio.' }
+if (-not ($manifestExecPath -is [string]) -or [string]::IsNullOrWhiteSpace($manifestExecPath)) { throw 'Native host launcher path is missing.' }
+$origins = if ($null -ne $manifestOrigins) { @($manifestOrigins) } else { @() }
 $originCount = ($origins | Measure-Object).Count
 if (-not $isTemplate -and $originCount -eq 0) {
   throw 'Manifest must contain at least one allowed origin.'
@@ -52,7 +65,7 @@ foreach ($origin in $origins) {
   }
 }
 
-$resolvedLauncher = if ([IO.Path]::IsPathRooted($manifest.path)) { $manifest.path } else { Join-Path (Split-Path -Parent $resolvedManifestPath) $manifest.path }
+$resolvedLauncher = if ([IO.Path]::IsPathRooted($manifestExecPath)) { $manifestExecPath } else { Join-Path (Split-Path -Parent $resolvedManifestPath) $manifestExecPath }
 if (Test-Path -LiteralPath $resolvedLauncher -PathType Leaf) {
   Write-Host "[ OK ] Launcher exists: $resolvedLauncher" -ForegroundColor Green
 } elseif ($RequireLauncher) {

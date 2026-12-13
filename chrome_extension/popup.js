@@ -375,8 +375,10 @@ function filterAndRenderStocks() {
 
   const activeElement = document.activeElement;
   let focusedSymbol = null;
+  let focusedSection = null;
   if (activeElement && container.contains(activeElement)) {
     focusedSymbol = activeElement.getAttribute("data-symbol");
+    focusedSection = activeElement.getAttribute("data-section");
   }
   const prevScrollTop = container.scrollTop;
 
@@ -416,9 +418,9 @@ function filterAndRenderStocks() {
 
       for (const { name, symbol, item } of matchingIndices) {
         const pct = item.percent ?? item.change_percent;
-        fragment.appendChild(
-          renderStockItem(symbol, name, item.price, pct, "idx"),
-        );
+        const row = renderStockItem(symbol, name, item.price, pct, "idx");
+        row.setAttribute("data-section", "indices");
+        fragment.appendChild(row);
       }
     }
   }
@@ -448,9 +450,16 @@ function filterAndRenderStocks() {
 
     for (const s of matchingStocks) {
       const pct = s.change_percent ?? s.percent;
-      fragment.appendChild(
-        renderStockItem(s.symbol, s.name, s.price, pct, s.market, s.currency),
+      const row = renderStockItem(
+        s.symbol,
+        s.name,
+        s.price,
+        pct,
+        s.market,
+        s.currency,
       );
+      row.setAttribute("data-section", "stocks");
+      fragment.appendChild(row);
     }
   }
 
@@ -468,13 +477,17 @@ function filterAndRenderStocks() {
 
   container.scrollTop = prevScrollTop;
   if (focusedSymbol) {
-    const escaped =
+    const esc = (val) =>
       window.CSS && typeof CSS.escape === "function"
-        ? CSS.escape(focusedSymbol)
-        : focusedSymbol.replace(/"/g, '\\"');
-    const elementToFocus = container.querySelector(
-      `[data-symbol="${escaped}"]`,
-    );
+        ? CSS.escape(val)
+        : String(val).replace(/"/g, '\\"');
+    const escapedSymbol = esc(focusedSymbol);
+    const selector = focusedSection
+      ? `[data-section="${esc(focusedSection)}"][data-symbol="${escapedSymbol}"]`
+      : `[data-symbol="${escapedSymbol}"]`;
+    const elementToFocus =
+      container.querySelector(selector) ||
+      container.querySelector(`[data-symbol="${escapedSymbol}"]`);
     if (elementToFocus && typeof elementToFocus.focus === "function") {
       elementToFocus.focus({ preventScroll: true });
     }
@@ -671,20 +684,31 @@ async function refresh() {
 }
 
 async function withBusy(btn, fn, busyText = null) {
+  const options =
+    arguments.length > 3 && arguments[3] && typeof arguments[3] === "object"
+      ? arguments[3]
+      : {};
+  const refreshAfter = options.refreshAfter !== false;
+  const refreshOnError = options.refreshOnError !== false;
   const prev = btn.textContent;
   btn.disabled = true;
   if (busyText) {
     btn.textContent = busyText;
   }
+  let succeeded = false;
   try {
-    return await fn();
+    const result = await fn();
+    succeeded = true;
+    return result;
   } finally {
     btn.disabled = false;
     btn.textContent = prev;
-    try {
-      await refresh();
-    } catch (_) {
-      // 復旧時のrefreshエラーは呼び出し元の結果を上書きしないよう抑制
+    if (refreshAfter && (succeeded || refreshOnError)) {
+      try {
+        await refresh();
+      } catch (_) {
+        // 復旧時のrefreshエラーは呼び出し元の結果を上書きしないよう抑制
+      }
     }
   }
 }
@@ -766,7 +790,9 @@ document.addEventListener("DOMContentLoaded", () => {
     debounce(filterAndRenderStocks, 150),
   );
 
-  bindAsyncButton("refreshBtn", () => withBusy($("refreshBtn"), refresh));
+  bindAsyncButton("refreshBtn", () =>
+    withBusy($("refreshBtn"), refresh, null, { refreshAfter: false }),
+  );
 
   bindAsyncButton("startBtn", () =>
     withBusy(
@@ -795,6 +821,7 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       },
       "⏳ 停止中...",
+      { refreshOnError: false },
     ),
   );
 

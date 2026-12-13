@@ -137,9 +137,8 @@ class RealtimeMarketEngine:
     def _notify_all_clients(self) -> None:
         """Wake up all active SSE client threads on incoming price updates."""
         with self.store_lock:
-            evts = list(self._client_events.values())
-        for evt in evts:
-            evt.set()
+            for evt in self._client_events.values():
+                evt.set()
 
     def _activate_registration(self, symbol: str, market: str) -> tuple[str, str, object, int]:
         token = object()
@@ -488,13 +487,26 @@ class RealtimeMarketEngine:
         finally:
             self.unregister_client(cid)
 
+    @staticmethod
+    def _jp_alias_keys(symbol: str) -> tuple[str, ...]:
+        bare = symbol.upper().removesuffix(".T")
+        return tuple(dict.fromkeys((symbol, f"{bare}.T", bare)))
+
+    def _has_registration_locked(self, market: str, symbol: str) -> bool:
+        if (market, symbol) in self._registration_tokens:
+            return True
+        if market == "jp":
+            return any(
+                (market, alias) in self._registration_tokens
+                for alias in self._jp_alias_keys(symbol)
+            )
+        return False
+
     def wait_for_updates(self, client_id: str, timeout: float = 0.5) -> bool:
         """Wait for delta updates on the specified client's event handle."""
         with self.store_lock:
             evt = self._client_events.get(client_id)
-            if evt is None:
-                pass
-            elif evt.is_set():
+            if evt is not None and evt.is_set():
                 evt.clear()
                 return True
 
@@ -507,7 +519,8 @@ class RealtimeMarketEngine:
         signaled = evt.wait(timeout)
         if signaled:
             with self.store_lock:
-                if client_id in self._client_events:
+                current_evt = self._client_events.get(client_id)
+                if current_evt is evt:
                     evt.clear()
                     return True
                 return False
@@ -525,7 +538,7 @@ class RealtimeMarketEngine:
             # submitting another 4-provider fetch chain. Outside the PTS
             # session that grew the unbounded executor queue every cycle.
             with self.store_lock:
-                if ("jp", sym) in self._registration_tokens:
+                if self._has_registration_locked("jp", sym):
                     continue
                 registration = self._activate_registration(sym, "jp")
             self.yahoojp_scraper.add_symbol(sym)
@@ -555,7 +568,7 @@ class RealtimeMarketEngine:
     def register_symbol(self, symbol: str, market: str) -> None:
         """Register a single symbol for realtime updates (incremental)."""
         with self.store_lock:
-            if (market, symbol) in self._registration_tokens:
+            if self._has_registration_locked(market, symbol):
                 return
             registration = self._activate_registration(symbol, market)
         if market in ("us", "idx"):

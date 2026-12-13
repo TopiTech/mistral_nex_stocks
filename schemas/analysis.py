@@ -21,6 +21,7 @@ from schemas.stocks import (
     StockMarket,
 )
 from utils.normalization import (
+    is_bool_like,
     is_valid_symbol,
     normalize_market,
     normalize_symbol,
@@ -53,6 +54,26 @@ class AIChatRequest(BaseModel):
     conversation_scope: str | None = Field(
         default=None, description="Client conversation scope token"
     )
+    sector: str | None = Field(
+        default=None, max_length=120, description="Optional stock sector override"
+    )
+    industry: str | None = Field(
+        default=None, max_length=120, description="Optional stock industry override"
+    )
+    market_cap: float | None = Field(
+        default=None, ge=0.0, description="Optional market capitalization override"
+    )
+    pe_ratio: float | None = Field(
+        default=None, description="Optional price-to-earnings ratio override"
+    )
+
+    @field_validator("market_cap", "pe_ratio", mode="before")
+    @classmethod
+    def reject_boolean_metrics(cls, value: Any) -> Any:
+        """Reject boolean values passed for optional numeric fundamentals."""
+        if is_bool_like(value):
+            raise ValueError("metric_must_be_number")
+        return value
     # L9 (2026-11-07 review): the streaming-vs-polling decision used to be
     # read from the raw body (``data.get("stream") is True``), so a truthy
     # non-boolean spelling ("true"/1) silently degraded to the polling job
@@ -160,6 +181,26 @@ class AIAnalyzeV2Request(BaseModel):
     conversation_scope: str | None = Field(
         default=None, description="Client conversation scope token"
     )
+    sector: str | None = Field(
+        default=None, max_length=120, description="Optional stock sector override"
+    )
+    industry: str | None = Field(
+        default=None, max_length=120, description="Optional stock industry override"
+    )
+    market_cap: float | None = Field(
+        default=None, ge=0.0, description="Optional market capitalization override"
+    )
+    pe_ratio: float | None = Field(
+        default=None, description="Optional price-to-earnings ratio override"
+    )
+
+    @field_validator("market_cap", "pe_ratio", mode="before")
+    @classmethod
+    def reject_boolean_metrics(cls, value: Any) -> Any:
+        """Reject boolean values passed for optional numeric fundamentals."""
+        if is_bool_like(value):
+            raise ValueError("metric_must_be_number")
+        return value
 
     @model_validator(mode="before")
     @classmethod

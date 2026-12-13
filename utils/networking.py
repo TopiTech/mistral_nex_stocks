@@ -668,7 +668,17 @@ _SocketOption: typing.TypeAlias = (
 )
 
 
-def _resolve_safe_outbound_ips(host: str, port: int | None = None) -> list[str]:
+def _is_non_global_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if not addr.is_global:
+        return True
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return not addr.ipv4_mapped.is_global
+    return False
+
+
+def _resolve_safe_outbound_ips(
+    host: str, port: int | None = None, *, strict_public_only: bool = False
+) -> list[str]:
     """Resolve *host* and return validated non-blocked IPs, failing closed."""
     if not host:
         raise ValueError("Outbound host is empty")
@@ -685,7 +695,7 @@ def _resolve_safe_outbound_ips(host: str, port: int | None = None) -> list[str]:
         literal_addr = None
 
     if literal_addr is not None:
-        if _is_blocked_ip(literal_addr):
+        if _is_blocked_ip(literal_addr) or (strict_public_only and _is_non_global_ip(literal_addr)):
             raise ValueError(f"Blocked outbound IP address: {literal_addr}")
         return [str(literal_addr)]
 
@@ -712,7 +722,7 @@ def _resolve_safe_outbound_ips(host: str, port: int | None = None) -> list[str]:
             addr = ipaddress.ip_address(raw_ip)
         except ValueError as exc:
             raise ValueError(f"Invalid resolved IP for outbound host {cleaned_host}: {raw_ip!r}") from exc
-        if _is_blocked_ip(addr):
+        if _is_blocked_ip(addr) or (strict_public_only and _is_non_global_ip(addr)):
             raise ValueError(f"Blocked outbound IP address resolved for {cleaned_host}: {addr}")
         ip_text = str(addr)
         if ip_text not in seen:
@@ -727,6 +737,10 @@ def _resolve_safe_outbound_ips(host: str, port: int | None = None) -> list[str]:
 class PinnedOutboundSyncBackend(httpcore.SyncBackend):
     """httpcore sync backend that validates and pins resolved IPs at connect time."""
 
+    def __init__(self, *, strict_public_only: bool = False) -> None:
+        super().__init__()
+        self._strict_public_only = strict_public_only
+
     def connect_tcp(
         self,
         host: str,
@@ -736,7 +750,9 @@ class PinnedOutboundSyncBackend(httpcore.SyncBackend):
         socket_options: Iterable[_SocketOption] | None = None,
     ) -> httpcore.NetworkStream:
         try:
-            validated_ips = _resolve_safe_outbound_ips(host, port)
+            validated_ips = _resolve_safe_outbound_ips(
+                host, port, strict_public_only=self._strict_public_only
+            )
         except ValueError as exc:
             raise httpcore.ConnectError(str(exc)) from exc
 
@@ -776,6 +792,7 @@ class PinnedOutboundHTTPTransport(httpx.HTTPTransport):
         verify: ssl.SSLContext | str | bool = True,
         limits: httpx.Limits | None = None,
         retries: int = 0,
+        strict_public_only: bool = False,
     ) -> None:
         resolved_limits = limits if limits is not None else httpx.Limits()
         super().__init__(
@@ -798,7 +815,7 @@ class PinnedOutboundHTTPTransport(httpx.HTTPTransport):
             http1=True,
             http2=False,
             retries=retries,
-            network_backend=PinnedOutboundSyncBackend(),
+            network_backend=PinnedOutboundSyncBackend(strict_public_only=strict_public_only),
         )
         if isinstance(old_pool, httpcore.ConnectionPool):
             old_pool.close()
@@ -809,9 +826,15 @@ def create_pinned_outbound_httpx_transport(
     verify: ssl.SSLContext | str | bool = True,
     limits: httpx.Limits | None = None,
     retries: int = 0,
+    strict_public_only: bool = False,
 ) -> PinnedOutboundHTTPTransport:
     """Create an httpx transport that enforces connect-time SSRF IP pinning."""
-    return PinnedOutboundHTTPTransport(verify=verify, limits=limits, retries=retries)
+    return PinnedOutboundHTTPTransport(
+        verify=verify,
+        limits=limits,
+        retries=retries,
+        strict_public_only=strict_public_only,
+    )
 
 
 def is_blocked_outbound_host(host: str) -> bool:

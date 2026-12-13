@@ -85,21 +85,21 @@
       aria-labelledby="tab-btn-stocks"
     >
       <div class="section">
-        <div class="section-title">登録銘柄（並び替え＋削除）</div>
+        <h2 class="section-title">登録銘柄（並び替え＋削除）</h2>
         <div class="note">
           ・ドラッグ＆ドロップ（☰）または▲▼ボタンで順番を変更できます<br />
           ・ここでの順番がメイン画面の表示順になります（ユーザー追加銘柄のみ対象）
         </div>
         <div class="market-block">
-          <div class="market-title">🇺🇸 米国市場（追加銘柄）</div>
+          <h3 class="market-title">🇺🇸 米国市場（追加銘柄）</h3>
           <ul id="us-list" class="stock-list"></ul>
         </div>
         <div class="market-block">
-          <div class="market-title">🇯🇵 日本市場（追加銘柄）</div>
+          <h3 class="market-title">🇯🇵 日本市場（追加銘柄）</h3>
           <ul id="jp-list" class="stock-list"></ul>
         </div>
         <div class="market-block">
-          <div class="market-title">📊 インデックス/ETF（追加銘柄）</div>
+          <h3 class="market-title">📊 インデックス/ETF（追加銘柄）</h3>
           <ul id="idx-list" class="stock-list"></ul>
         </div>
       </div>
@@ -107,8 +107,8 @@
       <!-- Danger Zone for Stocks -->
       <div class="section danger-zone-section">
         <div class="danger-zone-header">
-          <span class="danger-icon">⚠️</span>
-          <div class="section-title danger-title">銘柄初期化ゾーン</div>
+          <span class="danger-icon" aria-hidden="true">⚠️</span>
+          <h2 class="section-title danger-title">銘柄初期化ゾーン</h2>
         </div>
         <div class="note">
           すべての追加銘柄を削除し、初期状態（デフォルト銘柄のみ）に戻します。
@@ -128,7 +128,7 @@
       hidden
     >
       <div class="section">
-        <div class="section-title">🖥️ デフォルト表示モード設定</div>
+        <h2 class="section-title">🖥️ デフォルト表示モード設定</h2>
         <div class="note">
           アプリケーション起動時のデフォルト表示形式を選択できます。「Market
           Observatory」を有効にすると、深宇宙3D観測所モードを優先します。
@@ -175,7 +175,7 @@
       </div>
 
       <div class="section">
-        <div class="section-title">🎨 市場騰落カラーテーマ設定</div>
+        <h2 class="section-title">🎨 市場騰落カラーテーマ設定</h2>
         <div class="note">
           株価の騰落率（前日比）の表示色を切り替えます。日本市場で慣れ親しんだ配色（赤＝上昇、緑＝下落）にも対応します。
         </div>
@@ -260,28 +260,21 @@
         </div>
 
         <div class="mistral-model-content"{% if app_config.ai_provider == 'openai_compatible' %} inert{% endif %}>
-          <div class="section-title">🧠 Mistral AI モデル設定</div>
+          <h2 class="section-title">🧠 Mistral AI モデル設定</h2>
           <div class="note">
             銘柄分析や市場ニュース要約で使用するMistral
             AIモデルを選択できます。<br />
-            <span style="color: var(--primary, #3b82f6)">[無料Tier]</span>
+            <span class="tier-badge-free">[無料Tier]</span>
             <strong>Mistral Small 4</strong> / <strong>Ministral 3 (8B/3B/14B)</strong> (1
             RPSレート制限・完全対応)<br />
-            <span style="color: #a78bfa">[有料プラン]</span>
+            <span class="tier-badge-paid">[有料プラン]</span>
             <strong>Mistral Large 4</strong> / <strong>Mistral Medium 3.5</strong> /
             <strong>Mistral Large 3</strong> (最新MoE・深層推論・マルチモーダル対応)
           </div>
           <div class="model-selection-grid" id="model-selection-grid">
             <div class="model-loading">モデル一覧を読み込み中...</div>
           </div>
-          <div
-            style="
-              margin-top: 14px;
-              display: flex;
-              align-items: center;
-              gap: 12px;
-            "
-          >
+          <div class="settings-action-row settings-action-row-lg">
             <button
               class="save-prompt-btn"
               type="button"
@@ -301,14 +294,13 @@
       </div>
 
       <div class="section">
-        <div class="section-title">🤖 AI分析 カスタムプロンプト</div>
+        <h2 class="section-title">🤖 AI分析 カスタムプロンプト</h2>
         <div class="note">
           AIに分析を依頼する際の追加指示を設定できます。（例：「専門用語を避けて初心者向けに」「テクニカル指標を重視して」など）
         </div>
         <label
           for="custom-prompt-input"
-          class="filter-label"
-          style="display: block; margin-bottom: 6px"
+          class="filter-label field-label-block"
           >カスタムプロンプト内容</label
         >
         <textarea
@@ -321,14 +313,7 @@
         <div id="custom-prompt-counter" class="form-hint" aria-live="polite">
           0 / 5000文字
         </div>
-        <div
-          style="
-            margin-top: 12px;
-            display: flex;
-            align-items: center;
-            gap: 12px;
-          "
-        >
+        <div class="settings-action-row">
           <button class="save-prompt-btn" type="button" id="save-prompt-btn">
             保存
           </button>
@@ -346,7 +331,7 @@
       hidden
     >
       <div class="section">
-        <div class="section-title">API接続・認証設定</div>
+        <h2 class="section-title">API接続・認証設定</h2>
         <div class="note">
           Mistral AI（通常API / Agents
           API）、外部検索（Tavily）、フォールバック株価（Alpha
@@ -364,7 +349,7 @@
             <span class="provider-toggle-card">
               <span class="provider-card-header">
                 <span class="provider-title">⚡ Mistral AI</span>
-                <span class="model-rec-tag" style="margin: 0"
+                <span class="model-rec-tag model-rec-tag-flush"
                   >最適化済・推奨</span
                 >
               </span>
@@ -406,7 +391,7 @@
 
         <div class="api-connection-status-card" id="api-connection-status-card">
           <div>
-            <span style="opacity: 0.75; font-size: 0.8rem; display: block"
+            <span class="connection-mode-caption"
               >現在の接続方式</span
             >
             <strong id="current-api-mode-label">{% if app_config.ai_provider == 'openai_compatible' %}OpenAI互換 (Beta): {{ app_config.openai_model or "gpt-4o-mini" }}{% elif app_config.api_mode == 'agents' %}Agents API (Mistral Agent連携){% elif app_config.preview_mode %}プレビューモード (APIキー未設定){% else %}通常 API (Chat Completions){% endif %}</strong>
@@ -434,8 +419,7 @@
           >
             <label
               for="agent-id-settings-input"
-              class="filter-label"
-              style="display: block; margin-bottom: 4px"
+              class="filter-label field-label-block-tight"
             >
               Agent ID (任意: デプロイ済みAgent連携時のみ)
             </label>
@@ -447,20 +431,13 @@
               autocomplete="off"
               spellcheck="false"
             />
-            <div class="note" style="margin-top: 4px; margin-bottom: 0">
+            <div class="note note-compact">
               ※Agents SDKでは入力不要です。Mistral Consoleで作成した特定Agentに固定したい場合のみ指定してください。
             </div>
           </div>
 
-          <div class="api-key-field" style="margin-bottom: 14px">
-            <div
-              style="
-                display: flex;
-                justify-content: space-between;
-                align-items: center;
-                margin-bottom: 4px;
-              "
-            >
+          <div class="api-key-field api-key-field-spaced">
+            <div class="api-key-header-row">
               <label for="mistral-api-key-input" class="filter-label"
                 >Mistral AI APIキー</label
               >
@@ -504,10 +481,8 @@
           id="openai-settings-group"
           style="{% if app_config.ai_provider != 'openai_compatible' %}display: none;{% endif %}"
         >
-          <div style="margin-bottom: 8px">
-            <span
-              class="filter-label"
-              style="display: block; margin-bottom: 6px"
+          <div class="preset-group-header">
+            <span class="filter-label field-label-block"
               >クイック・プリセット (ワンクリック入力)</span
             >
             <div class="preset-buttons-container">
@@ -545,11 +520,10 @@
             </div>
           </div>
 
-          <div class="api-key-field" style="margin-bottom: 14px">
+          <div class="api-key-field api-key-field-spaced">
             <label
               for="openai-base-url-input"
-              class="filter-label"
-              style="display: block; margin-bottom: 4px"
+              class="filter-label field-label-block-tight"
             >
               Base URL (OpenAI互換エンドポイント)
             </label>
@@ -561,21 +535,14 @@
               autocomplete="off"
               spellcheck="false"
             />
-            <div class="note" style="margin-top: 4px; margin-bottom: 0">
+            <div class="note note-compact">
               ※末尾の <code>/v1</code> まで含めて指定してください（例:
               <code>http://localhost:11434/v1</code>）。
             </div>
           </div>
 
-          <div class="api-key-field" style="margin-bottom: 14px">
-            <div
-              style="
-                display: flex;
-                justify-content: space-between;
-                align-items: center;
-                margin-bottom: 4px;
-              "
-            >
+          <div class="api-key-field api-key-field-spaced">
+            <div class="api-key-header-row">
               <label for="openai-api-key-input" class="filter-label"
                 >OpenAI APIキー</label
               >
@@ -613,11 +580,10 @@
             ></div>
           </div>
 
-          <div class="api-key-field" style="margin-bottom: 14px">
+          <div class="api-key-field api-key-field-spaced">
             <label
               for="openai-model-input"
-              class="filter-label"
-              style="display: block; margin-bottom: 4px"
+              class="filter-label field-label-block-tight"
             >
               推論モデル名 (Model ID)
             </label>
@@ -638,11 +604,10 @@
             </div>
           </div>
 
-          <div class="api-key-field" style="margin-bottom: 14px">
+          <div class="api-key-field api-key-field-spaced">
             <label
               for="openai-embeddings-model-input"
-              class="filter-label"
-              style="display: block; margin-bottom: 4px"
+              class="filter-label field-label-block-tight"
             >
               埋め込みモデル名 (Embeddings Model・任意)
             </label>
@@ -654,17 +619,16 @@
               autocomplete="off"
               spellcheck="false"
             />
-            <div class="note" style="margin-top: 4px; margin-bottom: 0">
+            <div class="note note-compact">
               ※埋め込み非対応サーバーの場合は空欄でも構いません（安全にフォールバックします）。
             </div>
           </div>
         </div>
 
-        <div class="api-key-field" style="margin-bottom: 14px">
+        <div class="api-key-field api-key-field-spaced">
           <label
             for="tavily-api-key-input"
-            class="filter-label"
-            style="display: block; margin-bottom: 4px"
+            class="filter-label field-label-block-tight"
             >Tavily Search APIキー (Web検索・任意)</label
           >
           <div class="password-wrapper">
@@ -687,14 +651,13 @@
           </div>
         </div>
 
-        <div class="api-key-field" style="margin-bottom: 14px">
+        <div class="api-key-field api-key-field-spaced">
           <label
             for="alphavantage-api-key-input"
-            class="filter-label"
-            style="display: block; margin-bottom: 4px"
+            class="filter-label field-label-block-tight"
             >Alpha Vantage APIキー (株価フォールバック・任意)</label
           >
-          <div class="note" style="margin-bottom: 6px">
+          <div class="note note-bottom-compact">
             yfinanceがエラーを返した際に、Alpha
             Vantage公式APIをフォールバックとして使用できます（安定性が向上します）。
           </div>
@@ -718,14 +681,7 @@
           </div>
         </div>
 
-        <div
-          style="
-            margin-top: 16px;
-            display: flex;
-            align-items: center;
-            gap: 12px;
-          "
-        >
+        <div class="settings-action-row settings-action-row-xl">
           <button class="save-prompt-btn" type="button" id="save-alpha-btn">
             APIキーを保存
           </button>
@@ -736,8 +692,8 @@
       <!-- Danger Zone for Auth -->
       <div class="section danger-zone-section">
         <div class="danger-zone-header">
-          <span class="danger-icon">🔒</span>
-          <div class="section-title danger-title">認証・ログアウト</div>
+          <span class="danger-icon" aria-hidden="true">🔒</span>
+          <h2 class="section-title danger-title">認証・ログアウト</h2>
         </div>
         <div class="note">
           保存されているMistral等のAPIキーを削除し、初期セットアップ画面へ戻ります。
@@ -754,19 +710,19 @@
 <nav class="mobile-bottom-nav" aria-label="モバイルナビゲーション">
   <div class="mobile-bottom-nav-inner">
     <a href="/main" class="mobile-nav-item">
-      <span class="nav-icon">📊</span>
+      <span class="nav-icon" aria-hidden="true">📊</span>
       <span>ボード</span>
     </a>
     <a href="/heatmap" class="mobile-nav-item">
-      <span class="nav-icon">🌍</span>
+      <span class="nav-icon" aria-hidden="true">🌍</span>
       <span>マップ</span>
     </a>
     <a href="/screener" class="mobile-nav-item">
-      <span class="nav-icon">🔍</span>
+      <span class="nav-icon" aria-hidden="true">🔍</span>
       <span>スクリーナー</span>
     </a>
     <a href="/settings" class="mobile-nav-item active" aria-current="page">
-      <span class="nav-icon">⚙</span>
+      <span class="nav-icon" aria-hidden="true">⚙</span>
       <span>設定</span>
     </a>
   </div>

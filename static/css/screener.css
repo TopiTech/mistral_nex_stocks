@@ -61,6 +61,9 @@
   padding-top: 12px;
   border-top: 1px solid rgba(255, 255, 255, 0.08);
 }
+.screener-chips-container.hidden {
+  display: none;
+}
 .screener-chip {
   display: inline-flex;
   align-items: center;

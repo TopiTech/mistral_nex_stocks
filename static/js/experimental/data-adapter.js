@@ -95,8 +95,11 @@
     ) {
       return normalizedFallback;
     }
-    if (/\.T$/i.test(symbol)) return "jp";
-    if (symbol.startsWith("^") || symbol.includes("=X")) return "idx";
+    const cleanSym = String(symbol || "").trim();
+    if (/\.T$/i.test(cleanSym) || /^[0-9][A-Z0-9]{3}$/i.test(cleanSym)) {
+      return "jp";
+    }
+    if (cleanSym.startsWith("^") || cleanSym.includes("=X")) return "idx";
     return "us";
   }
 
@@ -428,6 +431,7 @@
     normalizeStock: normalizeObservatoryStock,
     normalizeHistory: normalizeStockHistory,
     interpolateAtHistory: interpolateStockAtHistoryIndex,
+    inferMarketFromSymbol,
     toFiniteNumberSafe,
     clamp,
     formatPrice,

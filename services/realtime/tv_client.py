@@ -99,6 +99,7 @@ class TradingViewWSClient:
         self._subscriptions_managed = bool(self.symbols)
         self._lifecycle_lock = threading.Lock()
         self._send_lock = threading.Lock()
+        self._subscription_op_lock = threading.Lock()
         self._worker_epoch = 0
         self._last_quotes: dict[str, TickerPayload] = {}
         self._quotes_received_count = 0
@@ -141,47 +142,49 @@ class TradingViewWSClient:
         return results
 
     def add_symbol(self, symbol: str) -> None:
-        with self.lock:
-            self._subscriptions_managed = True
-            if symbol in self.symbols:
-                return
-            self.symbols.add(symbol)
+        with self._subscription_op_lock:
+            with self.lock:
+                self._subscriptions_managed = True
+                if symbol in self.symbols:
+                    return
+                self.symbols.add(symbol)
 
-        ws_to_send = None
-        session_id = None
-        can_send = False
-        if self._lifecycle_lock.acquire(timeout=1.0):
-            try:
-                can_send = self.ws is not None and self.running and self.connected
-                ws_to_send = self.ws
-                session_id = self.session_id
-            finally:
-                self._lifecycle_lock.release()
-        if can_send and ws_to_send:
-            msg = self.format_tv_message("quote_add_symbols", [session_id, symbol])
-            self._safe_send(ws_to_send, msg)
+            ws_to_send = None
+            session_id = None
+            can_send = False
+            if self._lifecycle_lock.acquire(timeout=1.0):
+                try:
+                    can_send = self.ws is not None and self.running and self.connected
+                    ws_to_send = self.ws
+                    session_id = self.session_id
+                finally:
+                    self._lifecycle_lock.release()
+            if can_send and ws_to_send:
+                msg = self.format_tv_message("quote_add_symbols", [session_id, symbol])
+                self._safe_send(ws_to_send, msg)
 
     def remove_symbol(self, symbol: str) -> None:
-        with self.lock:
-            self._subscriptions_managed = True
-            if symbol not in self.symbols:
-                return
-            self.symbols.remove(symbol)
-            self._last_quotes.pop(symbol, None)
+        with self._subscription_op_lock:
+            with self.lock:
+                self._subscriptions_managed = True
+                if symbol not in self.symbols:
+                    return
+                self.symbols.remove(symbol)
+                self._last_quotes.pop(symbol, None)
 
-        ws_to_send = None
-        session_id = None
-        can_send = False
-        if self._lifecycle_lock.acquire(timeout=1.0):
-            try:
-                can_send = self.ws is not None and self.running and self.connected
-                ws_to_send = self.ws
-                session_id = self.session_id
-            finally:
-                self._lifecycle_lock.release()
-        if can_send and ws_to_send:
-            msg = self.format_tv_message("quote_remove_symbols", [session_id, symbol])
-            self._safe_send(ws_to_send, msg)
+            ws_to_send = None
+            session_id = None
+            can_send = False
+            if self._lifecycle_lock.acquire(timeout=1.0):
+                try:
+                    can_send = self.ws is not None and self.running and self.connected
+                    ws_to_send = self.ws
+                    session_id = self.session_id
+                finally:
+                    self._lifecycle_lock.release()
+            if can_send and ws_to_send:
+                msg = self.format_tv_message("quote_remove_symbols", [session_id, symbol])
+                self._safe_send(ws_to_send, msg)
 
     def _on_message(self, ws: Any, message: Any) -> None:
         if isinstance(message, (bytes, bytearray)):
@@ -462,15 +465,16 @@ class TradingViewWSClient:
                         for sym in sym_list:
                             if not self._is_worker_current(epoch):
                                 break
-                            with self.lock:
-                                if sym not in self.symbols:
-                                    continue
-                            self._safe_send(
-                                ws,
-                                self.format_tv_message(
-                                    "quote_add_symbols", [current_session_id, sym]
-                                ),
-                            )
+                            with self._subscription_op_lock:
+                                with self.lock:
+                                    if sym not in self.symbols:
+                                        continue
+                                self._safe_send(
+                                    ws,
+                                    self.format_tv_message(
+                                        "quote_add_symbols", [current_session_id, sym]
+                                    ),
+                                )
 
                     ws_app.on_open = _on_open
                     with self._lifecycle_lock:

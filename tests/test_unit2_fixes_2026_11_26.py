@@ -231,7 +231,9 @@ def test_u2_5_concurrent_force_rebalance_propagates_fallback_warning_and_timeout
             patch.object(aps, "AI_PORTFOLIO_STORAGE_FILE", storage_file),
             patch.object(aps, "_find_saved_ai_portfolio", return_value=existing_portfolio),
             patch.object(aps, "collect_symbol_research_context", side_effect=_slow_research),
-            patch.object(aps, "get_mistral_api_key", return_value=""),
+            patch("credential_manager.is_openai_provider", return_value=False),
+            patch.object(aps, "get_mistral_api_key", return_value="test-mistral-key"),
+            patch.object(aps, "call_mistral_chat", return_value=None),
             patch.object(aps, "get_tavily_api_key", return_value=""),
             patch.object(aps, "get_langsearch_api_key", return_value=""),
         ):
@@ -332,7 +334,7 @@ def test_u2_7_and_u2_8_scraper_bounded_stop_no_duplicate_start_and_session_epoch
     with patch.object(scr_mod, "_create_cffi_session", side_effect=_create_during_close):
         sess = scr_mod._get_or_create_weak_session(tl, lock, all_sessions, epoch_ref)
 
-    assert isinstance(sess, _OrphanSession)
+    assert sess is None
     assert closed_orphans == ["closed"]
     assert getattr(tl, "session", None) is None
     assert len(all_sessions) == 0

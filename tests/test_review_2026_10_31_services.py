@@ -695,7 +695,8 @@ def test_svc13_budget_exhausted_skips_later_hops():
         time.sleep(0.08)
 
     composite.alpha_vantage.get_latest_quote = MagicMock(side_effect=_slow_miss)
-    composite.yahoo_jp.get_latest_quote = MagicMock(return_value=None)
+    composite.yahoo_web.get_latest_quote = MagicMock(return_value=None)
+    composite.yahoo_jp.get_latest_quote = MagicMock(side_effect=_slow_miss)
     composite.nikkei225jp.get_latest_quote = MagicMock(return_value=None)
     composite.minkabu.get_latest_quote = MagicMock(return_value=None)
 
@@ -705,12 +706,20 @@ def test_svc13_budget_exhausted_skips_later_hops():
     elapsed = time.monotonic() - started
 
     assert result is None
-    # First hop always runs; every later hop is skipped once the budget is gone.
-    composite.alpha_vantage.get_latest_quote.assert_called_once()
-    composite.yahoo_jp.get_latest_quote.assert_not_called()
+    # For JP symbols, Yahoo JP is the first hop (AlphaVantage is skipped for .T);
+    # later JP hops must be skipped once the budget is gone.
+    composite.alpha_vantage.get_latest_quote.assert_not_called()
+    composite.yahoo_jp.get_latest_quote.assert_called_once()
     composite.nikkei225jp.get_latest_quote.assert_not_called()
     composite.minkabu.get_latest_quote.assert_not_called()
     assert elapsed < 2.0
+
+    # For US symbols, AlphaVantage runs as the first hop and budget exhaustion skips yahoo_web.
+    with patch("services.fallback_provider._COMPOSITE_QUOTE_BUDGET_SEC", 0.05):
+        us_result = composite.get_latest_quote("AAPL")
+    assert us_result is None
+    composite.alpha_vantage.get_latest_quote.assert_called_once_with("AAPL")
+    composite.yahoo_web.get_latest_quote.assert_not_called()
 
 
 def test_svc13_hops_run_in_priority_order_within_budget():

@@ -142,7 +142,10 @@ def test_u2_01_agent_sdk_error_marks_429_preserves_status_and_sanitizes_log(
             patch("services.ai_service.is_preview_api_key", return_value=False),
             patch("services.ai_service.is_openai_provider", return_value=False),
             patch("services.ai_service.is_agents_mode", return_value=True),
-            patch("services.ai_service.get_agent_id", return_value="ag_123"),
+            patch(
+                "services.ai_service.get_agent_id",
+                return_value="00000000-0000-0000-0000-000000000123",
+            ),
             patch("services.ai_service.HAS_AGENTS_SDK", True),
             # The optional agents SDK is not installed on every supported
             # Python (the dependency is 3.12+), so simulate its module too;
@@ -685,7 +688,7 @@ def test_review_stream_mistral_agent_sdk_records_usage() -> None:
     with (
         patch("services.ai_service.HAS_AGENTS_SDK", True),
         patch("services.ai_service.mistral_agents", object()),
-        patch("services.ai_service._resolve_agents_target", return_value=(True, "ag_test_1")),
+        patch("services.ai_service._resolve_agents_target", return_value=(True, "00000000-0000-0000-0000-000000000002")),
         patch("services.ai_service.load_sdk_agent", return_value=mock_agent),
         patch("services.ai_service.is_preview_api_key", return_value=False),
         patch("services.ai_service.is_openai_provider", return_value=False),
@@ -699,7 +702,7 @@ def test_review_stream_mistral_agent_sdk_records_usage() -> None:
             ai_service.stream_mistral_chat("real-key-1234", [{"role": "user", "content": "hi"}])
         )
     assert any(ev.get("type") == "done" for ev in events)
-    assert recorded == [({"prompt_tokens": 42, "completion_tokens": 18}, "agent:ag_test_1")]
+    assert recorded == [({"prompt_tokens": 42, "completion_tokens": 18}, "agent:00000000-0000-0000-0000-000000000002")]
 
 
 def test_review_alphavantage_and_langsearch_close_http_responses() -> None:

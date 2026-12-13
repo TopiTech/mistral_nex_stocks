@@ -345,11 +345,19 @@ class ProcessedStocks:
     us: list[dict[str, Any]] = field(default_factory=list)
     jp: list[dict[str, Any]] = field(default_factory=list)
     idx: list[dict[str, Any]] = field(default_factory=list)
+    fresh_us: list[dict[str, Any]] = field(default_factory=list)
+    fresh_jp: list[dict[str, Any]] = field(default_factory=list)
+    fresh_idx: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def is_empty(self) -> bool:
         """True when no market holds any rows (fresh or preserved)."""
         return not (self.us or self.jp or self.idx)
+
+    @property
+    def has_fresh(self) -> bool:
+        """True when at least one market produced freshly fetched rows."""
+        return bool(self.fresh_us or self.fresh_jp or self.fresh_idx)
 
 
 def _is_stale_sync_generation(
@@ -489,7 +497,14 @@ def _process_fetched_stocks(
                 app_state.market.target_stocks_cache
             )
     announce_real_market_state()
-    return ProcessedStocks(us=new_us, jp=new_jp, idx=new_idx)
+    return ProcessedStocks(
+        us=new_us,
+        jp=new_jp,
+        idx=new_idx,
+        fresh_us=us_res,
+        fresh_jp=jp_res,
+        fresh_idx=idx_res,
+    )
 
 
 def _update_indices_data(

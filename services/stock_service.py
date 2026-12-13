@@ -17,6 +17,17 @@ from constants import (
 )
 from error_codes import ErrorCode, get_error_message
 from route_helpers import cleanup_history_circuit_state
+from services.stock.errors import (
+    YFDataException,
+    YFException,
+    YFInvalidPeriodError,
+    YFTickerMissingError,
+    _is_yfinance_invalid_symbol_error,
+)
+from services.stock.provider import (
+    ensure_yfinance_exceptions_visible,
+    raise_on_price_history_last_error,
+)
 from services.stock.retry import is_retriable_http_error, suppress_yfinance_retry_reset
 from services.stock_provider import is_yfinance_rate_limit_error, with_yfinance_retry
 from utils.caching import (
@@ -71,11 +82,17 @@ def _history_unavailable_payload(
     the client, and a filtered-to-empty series must not be cached as success.
     """
     circuit_key = history_circuit_key(symbol, market)
-    is_transient = app_state.market.is_yf_rate_limited() or app_state.market.is_circuit_open(
-        "yfinance_history", symbol=circuit_key
+    is_rate_limited = app_state.market.is_yf_rate_limited()
+    is_circuit_open = app_state.market.is_circuit_open("yfinance_history", symbol=circuit_key)
+    is_transient = is_rate_limited or is_circuit_open
+    err_code = (
+        int(ErrorCode.API_RATE_LIMITED)
+        if is_rate_limited
+        else (int(ErrorCode.CIRCUIT_BREAKER_OPEN) if is_circuit_open else int(ErrorCode.NO_DATA_AVAILABLE))
     )
     return {
         "error": "データが見つかりませんでした。銘柄が上場廃止されているか、選択した期間のデータが存在しない可能性があります。",
+        "error_code": err_code,
         "symbol": symbol,
         "interval_used": fetch_interval,
         "period_requested": period,
@@ -129,6 +146,7 @@ def _history_with_timeout(period_value, interval_value, symbol, market=None):
         if not t:
             suppress_yfinance_retry_reset()
             return pd.DataFrame()
+        ensure_yfinance_exceptions_visible()
         hist = t.history(
             period=period_value,
             interval=interval_value,
@@ -136,6 +154,8 @@ def _history_with_timeout(period_value, interval_value, symbol, market=None):
             actions=False,
             timeout=YFINANCE_TIMEOUT_SINGLE,
         )
+        if hist is None or (isinstance(hist, pd.DataFrame) and hist.empty):
+            raise_on_price_history_last_error(t, symbol, app_state.market, context="_history_with_timeout")
         app_state.market.report_circuit_result("yfinance_history", success=True, symbol=circuit_key)
         normalized = normalize_history_frame(hist)
         if not normalized.empty:
@@ -152,7 +172,20 @@ def _history_with_timeout(period_value, interval_value, symbol, market=None):
         )
         logger.debug("stock-history timeout symbol=%s err=%s", symbol, timeout_exc)
         raise
+    except YFTickerMissingError as exc:
+        logger.debug("stock-history ticker missing symbol=%s err=%s", symbol, exc)
+        if _is_yfinance_invalid_symbol_error(exc):
+            app_state.market.mark_negative_cached_symbol(symbol, str(exc))
+        suppress_yfinance_retry_reset()
+        return pd.DataFrame()
+    except YFInvalidPeriodError as exc:
+        logger.debug("stock-history invalid period symbol=%s err=%s", symbol, exc)
+        suppress_yfinance_retry_reset()
+        return pd.DataFrame()
+    except YFDataException:
+        raise
     except (
+        YFException,
         ValueError,
         KeyError,
         IndexError,
@@ -258,24 +291,41 @@ def fetch_history_sync_impl(symbol, market, period, interval="auto"):
                 if is_negative or not is_rate_limited:
                     return {
                         "error": "銘柄情報が取得できませんでした。",
+                        "error_code": int(
+                            ErrorCode.SYMBOL_NOT_FOUND if is_negative else ErrorCode.FETCH_FAILED
+                        ),
                         "symbol": symbol,
+                        "interval_used": fetch_interval,
+                        "period_requested": period,
                         "transient": not is_negative,
                     }
 
         attempted_intervals: set[tuple[str, str]] = {(extended_period, fetch_interval)}
         hist = _history_with_timeout(extended_period, fetch_interval, symbol, market)
 
-        # フォールバック 1: 1d/5m または指定足が失敗した場合のフォールバック
-        if hist.empty and fetch_period == "1d" and fetch_interval != "1d":
-            logger.info(
-                "Fallback 1 for %s: %s/%s failed, trying 1d/1d",
-                symbol,
-                fetch_period,
-                fetch_interval,
-            )
-            attempted_intervals.add(("1d", "1d"))
-            hist = _history_with_timeout("1d", "1d", symbol, market)
-            fetch_interval = "1d"
+        # フォールバック 1: 1d/5m または指定足が失敗した場合、日足へフォールバック
+        if hist.empty and fetch_interval != "1d":
+            if fetch_period == "1d":
+                logger.info(
+                    "Fallback 1 for %s: %s/%s failed, trying 1d/1d",
+                    symbol,
+                    fetch_period,
+                    fetch_interval,
+                )
+                attempted_intervals.add(("1d", "1d"))
+                hist = _history_with_timeout("1d", "1d", symbol, market)
+                fetch_interval = "1d"
+            elif fetch_period not in ("5d",) and (fetch_period, "1d") not in attempted_intervals:
+                logger.info(
+                    "Fallback 1 for %s: %s/%s failed, trying %s/1d",
+                    symbol,
+                    fetch_period,
+                    fetch_interval,
+                    fetch_period,
+                )
+                attempted_intervals.add((fetch_period, "1d"))
+                hist = _history_with_timeout(fetch_period, "1d", symbol, market)
+                fetch_interval = "1d"
 
         # フォールバック 2: 空またはデータが少なすぎる場合 → 5d/1d を試す（既試行は除く）
         if (
@@ -466,7 +516,8 @@ def fetch_history_async_task(
                     symbol,
                     period,
                 )
-                res = _history_unavailable_payload(symbol, market, period, interval)
+                resolved_interval = str(res.get("interval_used") or interval)
+                res = _history_unavailable_payload(symbol, market, period, resolved_interval)
             else:
                 res = sanitized
         probe_success = isinstance(res, dict) and "error" not in res

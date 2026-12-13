@@ -1176,3 +1176,75 @@ select {
   outline: 2px solid #3b82f6;
   outline-offset: 2px;
 }
+
+.section-title,
+.market-title {
+  margin-top: 0;
+}
+
+.tier-badge-free {
+  color: var(--primary, #3b82f6);
+}
+
+.tier-badge-paid {
+  color: #a78bfa;
+}
+
+.settings-action-row {
+  margin-top: 12px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.settings-action-row-lg {
+  margin-top: 14px;
+}
+
+.settings-action-row-xl {
+  margin-top: 16px;
+}
+
+.field-label-block {
+  display: block;
+  margin-bottom: 6px;
+}
+
+.field-label-block-tight {
+  display: block;
+  margin-bottom: 4px;
+}
+
+.model-rec-tag-flush {
+  margin: 0;
+}
+
+.connection-mode-caption {
+  opacity: 0.75;
+  font-size: 0.8rem;
+  display: block;
+}
+
+.api-key-field-spaced {
+  margin-bottom: 14px;
+}
+
+.note-compact {
+  margin-top: 4px;
+  margin-bottom: 0;
+}
+
+.note-bottom-compact {
+  margin-bottom: 6px;
+}
+
+.api-key-header-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 4px;
+}
+
+.preset-group-header {
+  margin-bottom: 8px;
+}

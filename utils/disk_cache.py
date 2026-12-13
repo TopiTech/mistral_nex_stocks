@@ -1001,6 +1001,8 @@ class StockDiskCache:
                 except OSError:
                     after = 0
                 removed += max(0, before - after)
+                self._last_cleanup_ts = time.time()
+                self._last_cleanup_mono = time.monotonic()
         except DiskCacheLockTimeout as exc:
             _note_lock_timeout()
             logger.warning(
@@ -1009,8 +1011,6 @@ class StockDiskCache:
                 int(_DEGRADED_RETRY_AFTER_SEC),
             )
             return 0
-        self._last_cleanup_ts = time.time()
-        self._last_cleanup_mono = time.monotonic()
         return removed
 
     def stats(self) -> dict:

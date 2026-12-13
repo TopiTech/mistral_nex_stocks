@@ -21,7 +21,7 @@ from route_helpers import _seconds_until, rate_limit
 from routes.system.blueprint import api_system_bp
 from routes.system.guards import PUBLIC_SAFE_CREDENTIAL_KEYS, _check_system_read_origin_and_locality
 from utils.env_helpers import _env_bool
-from utils.networking import is_allowed_trusted_origin
+from utils.networking import check_admin_token, is_allowed_trusted_origin
 from utils.stock_payload import ok_response
 
 
@@ -47,31 +47,37 @@ def api_health():
         manifest_ok = app_state._extension_manifest_status.get("ok", True)
         manifest_error = app_state._extension_manifest_status.get("error", "")
 
-    health_data = {
+    health_data: dict[str, Any] = {
         "ok": True,
         "ready": bootstrap_ready,
         "bootstrap_skipped": bootstrap_skipped,
         "app": "Mistral NeX Stocks",
-        "model": get_model_name(),
-        "badge": get_model_badge(),
-        "ai_provider": get_ai_provider(),
-        "preview_mode": is_preview_mode(),
         "is_yfinance_rate_limited": yf_limited,
         "yfinance_rate_limit_until": yf_until,
         "extension_manifest_ok": manifest_ok,
         "timestamp": datetime.now(UTC).isoformat(),
     }
 
-    # APIキーの設定状態はローカルリクエストかつOriginが信頼できる場合のみ暴露（リモートモードや未信頼Originでは非開示）
+    # モデル構成やAPIキー設定状態はローカルリクエスト（かつ信頼Origin）または有効Adminトークン保有時のみ開示
     allow_remote = _env_bool("MNS_ALLOW_REMOTE_API")
-    if not allow_remote and routes.api_system._is_local_request(request):
-        origin = request.headers.get("Origin")
-        if not origin or is_allowed_trusted_origin(request):
-            health_data["extension_manifest_error"] = manifest_error
-            raw_cred_state = routes.api_system.get_api_credential_state()
-            health_data.update(
-                {k: raw_cred_state[k] for k in PUBLIC_SAFE_CREDENTIAL_KEYS if k in raw_cred_state}
-            )
+    origin = request.headers.get("Origin")
+    is_local_trusted = (
+        not allow_remote
+        and routes.api_system._is_local_request(request)
+        and (not origin or is_allowed_trusted_origin(request))
+    )
+    provided_admin = request.headers.get("X-MNS-Admin-Token", "").strip()
+    has_valid_admin = bool(provided_admin and check_admin_token(provided_admin))
+    if is_local_trusted or has_valid_admin:
+        health_data["model"] = get_model_name()
+        health_data["badge"] = get_model_badge()
+        health_data["ai_provider"] = get_ai_provider()
+        health_data["preview_mode"] = is_preview_mode()
+        health_data["extension_manifest_error"] = manifest_error
+        raw_cred_state = routes.api_system.get_api_credential_state()
+        health_data.update(
+            {k: raw_cred_state[k] for k in PUBLIC_SAFE_CREDENTIAL_KEYS if k in raw_cred_state}
+        )
 
     return ok_response(health_data)
 

@@ -131,6 +131,7 @@
     }
 
     suspend() {
+      const hadInFlightAi = Boolean(this._abortController);
       if (this._abortController) {
         this._abortController.abort();
         this._abortController = null;
@@ -138,6 +139,20 @@
       if (this._newsAbortController) {
         this._newsAbortController.abort();
         this._newsAbortController = null;
+      }
+      if (hadInFlightAi) {
+        if (this.els.startAiBtn) {
+          this.els.startAiBtn.disabled = false;
+          this.els.startAiBtn.textContent = this._hasAnalysisResult
+            ? "🔄 AI分析を再実行"
+            : "✨ AI深層分析を開始";
+        }
+        if (
+          !this._hasAnalysisResult &&
+          this.els.tier4Container?.querySelector(".ai-loading-box")
+        ) {
+          this.resetTier4Ai();
+        }
       }
     }
 

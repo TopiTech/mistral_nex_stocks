@@ -77,6 +77,8 @@ MISTRAL_REASONING_MODELS_EXTRA = os.environ.get("MNS_MISTRAL_REASONING_MODELS_EX
 # Default & Fallback Model (Small 4 is 100% compatible with both Free and Paid tiers)
 DEFAULT_MISTRAL_MODEL = "mistral-small-2603"
 MISTRAL_FALLBACK_MODEL = "mistral-small-2603"
+# Default model written to initial user config / friendly default preference
+DEFAULT_CONFIG_MISTRAL_MODEL = "mistral-medium-3.5"
 
 # Free vs Paid Model Classifications
 MISTRAL_FREE_TIER_MODELS = frozenset(
@@ -531,6 +533,9 @@ _BASE_ALLOWED_CORS_ORIGINS = {
 # AI portfolios intentionally model equities only; index watchlist entries
 # remain supported by the general stock APIs but are not portfolio holdings.
 AI_PORTFOLIO_MARKETS = frozenset(("us", "jp"))
-# Single source for the copy-to-my / generation item cap. The service module
-# re-exports this name so existing imports keep working.
+# Single source for the copy-to-my / generation item cap and field limits.
+# The service module and schemas re-export/reuse these names cleanly.
 MAX_AI_PORTFOLIO_ITEMS = 20
+MAX_AI_PORTFOLIO_TEXT_LENGTH = 500
+MAX_AI_PORTFOLIO_RATIONALE_LENGTH = 500
+MAX_AI_PORTFOLIO_ID_LENGTH = 256

@@ -1182,16 +1182,33 @@ function setActiveTab(tab) {
   }
 
   if (tab === "portfolio") {
-    // ポートフォリオタブを開いた瞬間の為替レートを固定する (視認性向上のため)
+    // ポートフォリオタブを開いた瞬間の為替レート・前日比を同時に固定する (視認性向上と基準整合のため)
     const rawPrice = state.indices?.USDJPY?.price;
-    const numPrice = Number(rawPrice);
+    const hasPriceInput =
+      rawPrice !== null &&
+      rawPrice !== undefined &&
+      typeof rawPrice !== "boolean" &&
+      String(rawPrice).trim() !== "";
+    const numPrice = hasPriceInput ? Number(rawPrice) : NaN;
     const validStateRate =
-      Number.isFinite(Number(state.exchangeRate)) &&
-      Number(state.exchangeRate) > 1.0
-        ? Number(state.exchangeRate)
+      typeof state.exchangeRate === "number" &&
+      Number.isFinite(state.exchangeRate) &&
+      state.exchangeRate > 1.0
+        ? state.exchangeRate
         : null;
     portfolioFixedExchangeRate =
       Number.isFinite(numPrice) && numPrice > 1.0 ? numPrice : validStateRate;
+    const rawChange = state.indices?.USDJPY?.change;
+    const hasChangeInput =
+      rawChange !== null &&
+      rawChange !== undefined &&
+      typeof rawChange !== "boolean" &&
+      String(rawChange).trim() !== "";
+    const numChange = hasChangeInput ? Number(rawChange) : NaN;
+    portfolioFixedExchangeChange =
+      portfolioFixedExchangeRate !== null && Number.isFinite(numChange)
+        ? numChange
+        : null;
     renderPortfolio();
   }
 

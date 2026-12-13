@@ -401,6 +401,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function showError(message) {
+    clear3DMeshes();
     state.lastErrorMessage = message;
     // 3D表示中は2Dキャンバスは display:none のため、エラーは表示中の
     // コンテナ(3Dキャンバス)へ描画しないとユーザーに伝わらない。
@@ -485,6 +486,7 @@ document.addEventListener("DOMContentLoaded", () => {
       state.rawStocksMarket = null;
       state.lastErrorMessage = null;
       // 新規ロードのみキャンバスをクリアしてローディング表示
+      clear3DMeshes();
       setLoading(true);
       if (els.canvas) els.canvas.textContent = "";
       els.canvas3d
@@ -1215,16 +1217,39 @@ document.addEventListener("DOMContentLoaded", () => {
         obj.remove(child);
       });
     }
-    if (obj.geometry) {
+    if (typeof obj.geometry?.dispose === "function") {
       obj.geometry.dispose();
     }
     if (obj.material) {
       if (Array.isArray(obj.material)) {
-        obj.material.forEach((mat) => mat?.dispose());
-      } else {
+        obj.material.forEach((mat) => {
+          if (typeof mat?.dispose === "function") {
+            mat.dispose();
+          }
+        });
+      } else if (typeof obj.material.dispose === "function") {
         obj.material.dispose();
       }
     }
+  }
+
+  function clear3DMeshes() {
+    if (
+      typeof state.three.hoveredMesh?.material?.emissive?.setHex === "function"
+    ) {
+      state.three.hoveredMesh.material.emissive.setHex(
+        state.three.hoveredMesh.userData?.origEmissive || 0x000000,
+      );
+    }
+    state.three.hoveredMesh = null;
+    state.three.keyboardIndex = -1;
+    if (state.three.stockMeshes && state.three.stockMeshes.length) {
+      state.three.stockMeshes.forEach((mesh) => {
+        state.three.scene?.remove?.(mesh);
+        disposeObject(mesh);
+      });
+    }
+    state.three.stockMeshes = [];
   }
 
   function render3DHeatmap(stocks) {
@@ -1245,15 +1270,7 @@ document.addEventListener("DOMContentLoaded", () => {
       ?.querySelectorAll(".heatmap-error-state")
       .forEach((node) => node.remove());
 
-    if (state.three.stockMeshes) {
-      state.three.stockMeshes.forEach((mesh) => {
-        scene.remove(mesh);
-        disposeObject(mesh);
-      });
-    }
-    state.three.stockMeshes = [];
-    state.three.hoveredMesh = null;
-    state.three.keyboardIndex = -1;
+    clear3DMeshes();
 
     const sectorsMap = new Map();
     let totalSize = 0;
@@ -1481,25 +1498,29 @@ document.addEventListener("DOMContentLoaded", () => {
     state.controller = null;
     state.three.cleanupDomListeners?.();
     state.three.cleanupDomListeners = null;
-    if (state.three.hoveredMesh?.material) {
-      state.three.hoveredMesh.material.emissive.setHex(
-        state.three.hoveredMesh.userData?.origEmissive || 0x000000,
-      );
+    if (typeof clear3DMeshes === "function") {
+      clear3DMeshes();
+    } else {
+      if (state.three.hoveredMesh?.material) {
+        state.three.hoveredMesh.material.emissive.setHex(
+          state.three.hoveredMesh.userData?.origEmissive || 0x000000,
+        );
+      }
+      state.three.hoveredMesh = null;
+      if (state.three.stockMeshes) {
+        state.three.stockMeshes.forEach((mesh) => {
+          state.three.scene?.remove?.(mesh);
+          disposeObject(mesh);
+        });
+        state.three.stockMeshes = [];
+      }
     }
-    state.three.hoveredMesh = null;
     state.three.controls?.dispose?.();
     state.three.controls = null;
     if (state.three.gridHelper) {
       if (state.three.scene) state.three.scene.remove(state.three.gridHelper);
       disposeObject(state.three.gridHelper);
       state.three.gridHelper = null;
-    }
-    if (state.three.stockMeshes) {
-      state.three.stockMeshes.forEach((mesh) => {
-        if (state.three.scene) state.three.scene.remove(mesh);
-        disposeObject(mesh);
-      });
-      state.three.stockMeshes = [];
     }
     if (state.three.renderer) {
       state.three.renderer.dispose();

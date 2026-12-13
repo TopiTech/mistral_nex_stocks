@@ -105,6 +105,14 @@ def _page_render_context() -> tuple[dict, dict, str]:
     )
 
 
+@pages_bp.after_request
+def _set_page_no_store_headers(response):
+    """Prevent shared/browser caches from storing SSR HTML containing CSRF tokens."""
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    response.headers["Pragma"] = "no-cache"
+    return response
+
+
 @pages_bp.route("/")
 @pages_bp.route("/setup")
 def setup():

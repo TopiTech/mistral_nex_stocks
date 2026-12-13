@@ -416,12 +416,26 @@
             }
           }
         });
+        if (typeof window.state.invalidateStockKeyIndex === "function") {
+          window.state.invalidateStockKeyIndex();
+        } else if (typeof window.invalidateStockKeyIndex === "function") {
+          window.invalidateStockKeyIndex();
+        }
       }
 
       const seenWrappers = new Set();
       const seenStockKeys = new Set();
       const teardownWrapper = (wrapper) => {
         if (!wrapper || seenWrappers.has(wrapper)) return;
+        if (
+          marketHint &&
+          wrapper.dataset &&
+          typeof wrapper.dataset.market === "string" &&
+          wrapper.dataset.market &&
+          wrapper.dataset.market !== marketHint
+        ) {
+          return;
+        }
         seenWrappers.add(wrapper);
         const stockKey =
           wrapper.dataset && wrapper.dataset.stockKey
@@ -595,16 +609,33 @@
         const cached = this._getElements(symbol);
 
         // 1. Sync delta with global window.state.stocks & compute change from yfinance previous_close
+        const toStrictFinite = (v) => {
+          if (
+            v === null ||
+            v === undefined ||
+            typeof v === "boolean" ||
+            (typeof v === "string" && v.trim() === "")
+          ) {
+            return NaN;
+          }
+          const n = Number(v);
+          return Number.isFinite(n) ? n : NaN;
+        };
+        const rawIncomingPrevClose = toStrictFinite(data.previous_close);
         const incomingPrevClose =
-          data.previous_close != null &&
-          typeof data.previous_close === "number" &&
-          data.previous_close > 0
-            ? data.previous_close
+          Number.isFinite(rawIncomingPrevClose) && rawIncomingPrevClose > 0
+            ? rawIncomingPrevClose
             : null;
         let yfPrevClose = incomingPrevClose;
         let hasResolvedFromState = false;
-        let resolvedDeltaChange = data.change;
-        let resolvedDeltaPct = data.change_percent;
+        const rawDataChange = toStrictFinite(data.change);
+        const rawDataPct = toStrictFinite(data.change_percent);
+        let resolvedDeltaChange = Number.isFinite(rawDataChange)
+          ? rawDataChange
+          : undefined;
+        let resolvedDeltaPct = Number.isFinite(rawDataPct)
+          ? rawDataPct
+          : undefined;
         let foundStock = null;
         let foundMarket = null;
 
@@ -620,14 +651,12 @@
             // market bucket never leaks into another.
             let itemPrevClose = incomingPrevClose;
             if (!itemPrevClose) {
-              if (
-                sItem.previous_close != null &&
-                Number(sItem.previous_close) > 0
-              ) {
-                itemPrevClose = Number(sItem.previous_close);
-              } else if (sItem.price != null && sItem.change != null) {
-                const p = Number(sItem.price);
-                const c = Number(sItem.change);
+              const statePrevClose = toStrictFinite(sItem.previous_close);
+              if (Number.isFinite(statePrevClose) && statePrevClose > 0) {
+                itemPrevClose = statePrevClose;
+              } else {
+                const p = toStrictFinite(sItem.price);
+                const c = toStrictFinite(sItem.change);
                 if (Number.isFinite(p) && Number.isFinite(c) && p - c > 0) {
                   itemPrevClose = p - c;
                   sItem.previous_close = itemPrevClose;
@@ -635,8 +664,12 @@
               }
             }
 
-            let effectiveChange = data.change;
-            let effectivePct = data.change_percent;
+            let effectiveChange = Number.isFinite(rawDataChange)
+              ? rawDataChange
+              : data.change;
+            let effectivePct = Number.isFinite(rawDataPct)
+              ? rawDataPct
+              : data.change_percent;
             if (itemPrevClose && itemPrevClose > 0 && validPrice !== null) {
               const diff = validPrice - itemPrevClose;
               const itemMarket = sItem.market || m;

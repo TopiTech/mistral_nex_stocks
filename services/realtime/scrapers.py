@@ -101,7 +101,7 @@ def _get_or_create_weak_session(
                     _get_logger().debug(
                         "Closed stale in-flight scraper session after close(): %s", exc
                     )
-                return new_session
+                return None
             session = new_session
             thread_local.session = session
             thread_local.session_epoch = current_epoch
@@ -247,7 +247,7 @@ class SBISecuritiesScraper(_BaseFallbackScraper):
         resp: Any = None
         try:
             sess = self._get_session()
-            if self._session_epoch_ref[0] != call_epoch:
+            if sess is None or self._session_epoch_ref[0] != call_epoch:
                 return None
             resp = sess.get(self.BASE_URL, params=params, timeout=6.0)
             _mark_scraper_blocked_from_status(
@@ -280,6 +280,7 @@ class SBISecuritiesScraper(_BaseFallbackScraper):
             if idx < 0:
                 return None
             window = re.sub(r"<[^>]+>", " ", html[idx : idx + 400])
+            window = window.replace("\u2212", "-").replace("\uff0d", "-")
             if signed:
                 # M15 (2026-11-07 review): Japanese quotes on SBI render a
                 # negative day-change with the ▲/▼ marks, which `[+-]` cannot
@@ -306,7 +307,8 @@ class SBISecuritiesScraper(_BaseFallbackScraper):
             return None
         html = self._fetch_page(symbol)
         if html is None:
-            self._record_fetch_failure(symbol)
+            if not _is_scraper_blocked():
+                self._record_fetch_failure(symbol)
             return None
         price = self._number_after_label(html, "現在値")
         if price is None or price <= 0:
@@ -339,7 +341,7 @@ class SBISecuritiesScraper(_BaseFallbackScraper):
         call_epoch = self._session_epoch_ref[0]
         html = self._fetch_page(symbol)
         if html is None:
-            if self._session_epoch_ref[0] == call_epoch:
+            if self._session_epoch_ref[0] == call_epoch and not _is_scraper_blocked():
                 self._record_fetch_failure(symbol, kind="pts")
             return None
         cleaned_html = re.sub(
@@ -359,12 +361,15 @@ class SBISecuritiesScraper(_BaseFallbackScraper):
             self._record_fetch_failure(symbol, kind="pts")
             return None
         idx = pts_match.start()
-        window = re.sub(r"<[^>]+>", " ", search_slice[idx : idx + 600])
-        # Strip clock times BEFORE price extraction: with a layout like
-        # "PTS 17:05" the primary label match would otherwise adopt the clock
-        # hour (17) as the price — the timestamp stripping used to run only in
-        # the fallback path, where it could never see that match.
-        window = re.sub(r"\d{1,2}:\d{2}", " ", window)
+        raw_window = re.sub(r"<[^>]+>", " ", search_slice[idx : idx + 600])
+        time_match = re.search(r"\b(\d{1,2}:\d{2})\b", raw_window)
+        pts_time = time_match.group(1) if time_match else ""
+        # Strip calendar dates and clock times BEFORE price extraction so
+        # layouts like "PTS 2026/12/13 17:05 2,500" never adopt year/month/hour
+        # digits as the stock price.
+        window = re.sub(r"\d{4}[/-年]\d{1,2}[/-月]\d{1,2}日?", " ", raw_window)
+        window = re.sub(r"\b\d{1,2}/\d{1,2}\b", " ", window)
+        window = re.sub(r"\d{1,2}:\d{2}(?::\d{2})?", " ", window)
         price = self._number_after_label(window, "PTS")
         if price is None or price <= 0:
             # Fallback: first bare number in the (time-stripped) window.
@@ -382,7 +387,7 @@ class SBISecuritiesScraper(_BaseFallbackScraper):
             "source": "sbi_pts",
             "pts": True,
             "pts_trading": False,
-            "pts_time": "",
+            "pts_time": pts_time,
             "updated_at": time.time(),
         }
         logger.debug("[SBI Scraper] PTS quote for %s: price=%.2f", symbol, price)
@@ -457,7 +462,7 @@ class Nikkei225JPScraper(_BaseFallbackScraper):
             refreshed = False
             try:
                 sess = self._get_session()
-                if self._session_epoch_ref[0] != call_epoch:
+                if sess is None or self._session_epoch_ref[0] != call_epoch:
                     return self._stale_adr_cache_on_error(max_age)
                 resp = sess.get(self.ADR_ALL_URL, timeout=6.0)
                 _mark_scraper_blocked_from_status(
@@ -499,9 +504,10 @@ class Nikkei225JPScraper(_BaseFallbackScraper):
             cache: dict[int, list[str]] = {}
             call_epoch = self._session_epoch_ref[0]
             session = self._get_session()
-            if self._session_epoch_ref[0] != call_epoch:
+            if session is None or self._session_epoch_ref[0] != call_epoch:
                 return self._stale_index_cache_on_error(max_age)
             blocked_during_refresh = False
+            partial_failure = False
             for url in (self.INDEX_MID_URL, self.INDEX_BTM_URL):
                 resp: Any = None
                 try:
@@ -511,11 +517,15 @@ class Nikkei225JPScraper(_BaseFallbackScraper):
                     )
                     if resp.status_code in SCRAPER_BLOCK_STATUS_CODES:
                         blocked_during_refresh = True
+                        partial_failure = True
                         break
                     if resp.status_code == 200:
                         text = resp.content.decode("utf-8", errors="replace")
                         parse_ajax_index_js(text, cache)
+                    else:
+                        partial_failure = True
                 except Exception as exc:
+                    partial_failure = True
                     logger.debug(
                         "[Nikkei225JP Scraper] Failed to fetch index url %s: %s", url, exc
                     )
@@ -532,14 +542,26 @@ class Nikkei225JPScraper(_BaseFallbackScraper):
                     if resp_ndy.status_code == 200:
                         text = resp_ndy.content.decode("utf-8", errors="replace")
                         parse_ndy_min_js(text, cache)
+                    else:
+                        partial_failure = True
                 except Exception as exc:
+                    partial_failure = True
                     logger.debug("[Nikkei225JP Scraper] Failed to fetch NDY min: %s", exc)
                 finally:
                     close_response_quietly(resp_ndy)
 
             if cache:
                 with self._cache_lock:
-                    self._index_cache = cache
+                    if (
+                        partial_failure
+                        and self._index_cache
+                        and (time.time() - self._index_cache_time) <= self._MAX_STALE_ON_ERROR_SEC
+                    ):
+                        merged = dict(self._index_cache)
+                        merged.update(cache)
+                        self._index_cache = merged
+                    else:
+                        self._index_cache = cache
                     self._index_cache_time = time.time()
                     return self._index_cache
 
@@ -567,7 +589,7 @@ class Nikkei225JPScraper(_BaseFallbackScraper):
             resp: Any = None
             try:
                 sess = self._get_session()
-                if self._session_epoch_ref[0] != call_epoch:
+                if sess is None or self._session_epoch_ref[0] != call_epoch:
                     return None
                 resp = sess.get(self.ADR_URL, params={"a": clean_code}, timeout=6.0)
                 _mark_scraper_blocked_from_status(
@@ -591,7 +613,8 @@ class Nikkei225JPScraper(_BaseFallbackScraper):
                 close_response_quietly(resp)
 
         if not parts or len(parts) < 11:
-            self._record_fetch_failure(symbol)
+            if not _is_scraper_blocked():
+                self._record_fetch_failure(symbol)
             return None
 
         price = _parse_quote_number(parts[8])
@@ -728,7 +751,7 @@ class MinkabuScraper(_BaseFallbackScraper):
         resp: Any = None
         try:
             sess = self._get_session()
-            if self._session_epoch_ref[0] != call_epoch:
+            if sess is None or self._session_epoch_ref[0] != call_epoch:
                 return None
             resp = sess.get(url, timeout=5.0)
             _mark_scraper_blocked_from_status(
@@ -757,12 +780,14 @@ class MinkabuScraper(_BaseFallbackScraper):
                         logger.debug("[Minkabu Scraper] Quote for %s: price=%.2f", symbol, price)
                         self._record_fetch_success(symbol, kind=kind)
                         return payload
-            self._record_fetch_failure(symbol, kind=kind)
+            if not _is_scraper_blocked():
+                self._record_fetch_failure(symbol, kind=kind)
         except Exception as exc:
             if _is_session_closed_error(exc) or self._session_epoch_ref[0] != call_epoch:
                 return None
             logger.warning("[Minkabu Scraper] Failed fetch for %s: %s", symbol, exc)
-            self._record_fetch_failure(symbol, kind=kind)
+            if not _is_scraper_blocked():
+                self._record_fetch_failure(symbol, kind=kind)
         finally:
             close_response_quietly(resp)
         return None
@@ -875,9 +900,17 @@ class YahooJPRealtimeScraper:
 
     def add_symbol(self, symbol: str) -> object:
         """Register *symbol* and return its current subscription token."""
+        alias = symbol[:-2] if symbol.endswith((".T", ".t")) else f"{symbol}.T"
         token = object()
         with self.lock:
             self._subscriptions_managed = True
+            if symbol in self.symbols or alias in self.symbols:
+                existing_key = symbol if symbol in self.symbols else alias
+                existing_tok = self._symbol_tokens.get(existing_key)
+                if existing_tok is not None:
+                    return existing_tok
+                self._symbol_tokens[existing_key] = token
+                return token
             self.symbols.add(symbol)
             self._symbol_tokens[symbol] = token
         return token
@@ -1069,6 +1102,27 @@ class YahooJPRealtimeScraper:
             return 0.0
         return val if math.isfinite(val) and val > 0 else 0.0
 
+    @staticmethod
+    def _parse_kabutan_signed_number(raw_text: str) -> float:
+        normalized = (
+            (raw_text or "")
+            .replace("▲", "-")
+            .replace("▼", "-")
+            .replace("\u2212", "-")
+            .replace("\uff0d", "-")
+            .replace("+", "")
+            .replace(",", "")
+        )
+        normalized = re.sub(r"([+-])\s+(?=[0-9])", r"\1", normalized)
+        m = re.search(r"([+-]?\d+(?:\.\d+)?)", normalized)
+        if not m:
+            return 0.0
+        try:
+            parsed = float(m.group(1))
+            return parsed if math.isfinite(parsed) else 0.0
+        except ValueError:
+            return 0.0
+
     def _fetch_kabutan_symbol(self, symbol: str) -> TickerPayload | None:
         if _is_scraper_blocked():
             return None
@@ -1076,9 +1130,13 @@ class YahooJPRealtimeScraper:
         if not is_jp_stock_code(clean_code):
             return None
         url = f"https://kabutan.jp/stock/?code={clean_code}"
+        call_epoch = self._session_epoch_ref[0]
         resp: Any = None
         try:
-            resp = self._get_session().get(url, timeout=5.0)
+            sess = self._get_session()
+            if sess is None or self._session_epoch_ref[0] != call_epoch:
+                return None
+            resp = sess.get(url, timeout=5.0)
             _mark_scraper_blocked_from_status(
                 resp.status_code, propagate_to_yfinance=False, response=resp
             )
@@ -1095,37 +1153,9 @@ class YahooJPRealtimeScraper:
                             if dl_el:
                                 dds = dl_el.find_all("dd")
                                 if len(dds) >= 1:
-                                    c_norm = (
-                                        dds[0]
-                                        .text.replace("▲", "-")
-                                        .replace("▼", "-")
-                                        .replace("\u2212", "-")
-                                        .replace("\uff0d", "-")
-                                        .replace("+", "")
-                                    )
-                                    c_clean = re.sub(r"[^\d.\-]", "", c_norm)
-                                    try:
-                                        parsed_change = float(c_clean)
-                                        if math.isfinite(parsed_change):
-                                            change = parsed_change
-                                    except ValueError:
-                                        pass
+                                    change = self._parse_kabutan_signed_number(dds[0].text)
                                 if len(dds) >= 2:
-                                    p_norm = (
-                                        dds[1]
-                                        .text.replace("▲", "-")
-                                        .replace("▼", "-")
-                                        .replace("\u2212", "-")
-                                        .replace("\uff0d", "-")
-                                        .replace("+", "")
-                                    )
-                                    p_clean = re.sub(r"[^\d.\-]", "", p_norm)
-                                    try:
-                                        parsed_pct = float(p_clean)
-                                        if math.isfinite(parsed_pct):
-                                            pct = parsed_pct
-                                    except ValueError:
-                                        pass
+                                    pct = self._parse_kabutan_signed_number(dds[1].text)
                             res_payload: TickerPayload = {
                                 "symbol": f"{clean_code}.T",
                                 "price": price,
@@ -1146,6 +1176,8 @@ class YahooJPRealtimeScraper:
                 except Exception as exc:
                     logger.warning("[Kabutan Scraper] HTML parsing error for %s: %s", symbol, exc)
         except Exception as e:
+            if _is_session_closed_error(e) or self._session_epoch_ref[0] != call_epoch:
+                return None
             logger.debug("[Kabutan Scraper] Fetch error for %s: %s", symbol, e)
         finally:
             close_response_quietly(resp)
@@ -1158,9 +1190,13 @@ class YahooJPRealtimeScraper:
         if not is_jp_stock_code(clean_code):
             return None
         url = f"https://kabutan.jp/stock/?code={clean_code}"
+        call_epoch = self._session_epoch_ref[0]
         resp: Any = None
         try:
-            resp = self._get_session().get(url, timeout=5.0)
+            sess = self._get_session()
+            if sess is None or self._session_epoch_ref[0] != call_epoch:
+                return None
+            resp = sess.get(url, timeout=5.0)
             _mark_scraper_blocked_from_status(
                 resp.status_code, propagate_to_yfinance=False, response=resp
             )
@@ -1191,6 +1227,8 @@ class YahooJPRealtimeScraper:
                 except Exception as exc:
                     logger.warning("[Kabutan PTS Scraper] HTML parsing error for %s: %s", symbol, exc)
         except Exception as e:
+            if _is_session_closed_error(e) or self._session_epoch_ref[0] != call_epoch:
+                return None
             logger.debug("[Kabutan PTS Scraper] Fetch error for %s: %s", symbol, e)
         finally:
             close_response_quietly(resp)
@@ -1210,9 +1248,14 @@ class YahooJPRealtimeScraper:
             return None
 
         url = f"{self.BASE_URL}{clean_code}.T"
+        call_epoch = self._session_epoch_ref[0]
         resp: Any = None
+        aborted = False
         try:
-            resp = self._get_session().get(url, timeout=5.0)
+            sess = self._get_session()
+            if sess is None or self._session_epoch_ref[0] != call_epoch:
+                return None
+            resp = sess.get(url, timeout=5.0)
             _mark_scraper_blocked_from_status(
                 resp.status_code, propagate_to_yfinance=True, response=resp
             )
@@ -1283,10 +1326,14 @@ class YahooJPRealtimeScraper:
                     "[Yahoo JP Scraper] Non-200 response (%s) for %s", resp.status_code, symbol
                 )
         except Exception as e:
-            logger.info("[Yahoo JP Scraper] Failed scrape for %s: %s", symbol, e)
+            if _is_session_closed_error(e) or self._session_epoch_ref[0] != call_epoch:
+                aborted = True
+            else:
+                logger.info("[Yahoo JP Scraper] Failed scrape for %s: %s", symbol, e)
         finally:
             close_response_quietly(resp)
-        self._record_fetch_failure(symbol)
+        if not aborted and not _is_scraper_blocked():
+            self._record_fetch_failure(symbol)
         return None
 
     def fetch_pts_symbol(self, symbol: str) -> TickerPayload | None:
@@ -1303,9 +1350,14 @@ class YahooJPRealtimeScraper:
             return None
 
         url = f"{self.BASE_URL}{clean_code}.T?md=pts"
+        call_epoch = self._session_epoch_ref[0]
         resp: Any = None
+        aborted = False
         try:
-            resp = self._get_session().get(url, timeout=5.0)
+            sess = self._get_session()
+            if sess is None or self._session_epoch_ref[0] != call_epoch:
+                return None
+            resp = sess.get(url, timeout=5.0)
             _mark_scraper_blocked_from_status(
                 resp.status_code, propagate_to_yfinance=True, response=resp
             )
@@ -1354,10 +1406,14 @@ class YahooJPRealtimeScraper:
                     "[Yahoo JP Scraper] PTS non-200 response (%s) for %s", resp.status_code, symbol
                 )
         except Exception as e:
-            logger.info("[Yahoo JP Scraper] Failed PTS scrape for %s: %s", symbol, e)
+            if _is_session_closed_error(e) or self._session_epoch_ref[0] != call_epoch:
+                aborted = True
+            else:
+                logger.info("[Yahoo JP Scraper] Failed PTS scrape for %s: %s", symbol, e)
         finally:
             close_response_quietly(resp)
-        self._record_fetch_failure(symbol, kind="pts")
+        if not aborted and not _is_scraper_blocked():
+            self._record_fetch_failure(symbol, kind="pts")
         return None
 
     def _fetch_regular_with_fallback(

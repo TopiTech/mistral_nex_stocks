@@ -46,4 +46,7 @@ def api_csrf_token():
 
     from flask_wtf.csrf import generate_csrf
 
-    return ok_response({"csrf_token": generate_csrf()})
+    resp = ok_response({"csrf_token": generate_csrf()})
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    resp.headers["Pragma"] = "no-cache"
+    return resp

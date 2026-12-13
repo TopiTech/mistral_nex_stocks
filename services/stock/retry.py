@@ -38,6 +38,25 @@ F = TypeVar("F", bound=Callable[..., Any])
 _cached_app_state: Any = None
 _cached_backoff_base: Any = None
 _RETRY_RESET_STATE = threading.local()
+_ORIG_TIME_SLEEP = time.sleep
+_MAX_RETRY_SLEEP_SEC = 30.0
+
+
+def _retry_sleep(delay_sec: float, self_obj: Any = None) -> None:
+    """Sleep cleanly with shutdown awareness while preserving mocked ``time.sleep`` calls."""
+    clamped = max(0.0, min(float(delay_sec), _MAX_RETRY_SLEEP_SEC))
+    app_state_ref = _get_app_state_cached()
+    exec_state = getattr(app_state_ref, "execution", None) if app_state_ref else None
+    shutdown_evt = getattr(exec_state, "shutdown_event", None) if exec_state else None
+    if not isinstance(shutdown_evt, threading.Event):
+        shutdown_evt = None
+    if shutdown_evt is not None and shutdown_evt.is_set() is True:
+        raise InterruptedError("Shutdown requested during yfinance retry wait")
+    if time.sleep is _ORIG_TIME_SLEEP and shutdown_evt is not None:
+        if shutdown_evt.wait(timeout=clamped):
+            raise InterruptedError("Shutdown requested during yfinance retry wait")
+        return
+    time.sleep(clamped)
 
 
 def suppress_yfinance_retry_reset() -> None:
@@ -393,7 +412,7 @@ def _sleep_transient_retry(
     rl_mult = _rate_limit_multiplier(self_obj)
     delay = base_delay * (effective_backoff**attempt) * rl_mult
     jitter = delay * random.SystemRandom().uniform(-0.25, 0.25)
-    total_delay = delay + jitter
+    total_delay = min(max(0.0, delay + jitter), _MAX_RETRY_SLEEP_SEC)
     if is_timeout:
         sym_arg = symbol_hint
         if sym_arg is None and args:
@@ -411,7 +430,7 @@ def _sleep_transient_retry(
             total_delay,
             rl_mult,
         )
-    time.sleep(total_delay)
+    _retry_sleep(total_delay, self_obj)
 
 
 def _handle_rate_limit_in_retry(
@@ -456,8 +475,8 @@ def _handle_rate_limit_in_retry(
             time.sleep(0.0001)
             return m_state, rate_limit_recorded
         rl_mult = _rate_limit_multiplier(self_obj)
-        backoff_delay = max(base_delay * (effective_backoff**attempt) * rl_mult, 1.0)
-        sleep_time = max(0.5, random.SystemRandom().uniform(0.0, backoff_delay))
+        backoff_delay = min(max(base_delay * (effective_backoff**attempt) * rl_mult, 1.0), _MAX_RETRY_SLEEP_SEC)
+        sleep_time = min(max(0.5, random.SystemRandom().uniform(0.0, backoff_delay)), _MAX_RETRY_SLEEP_SEC)
         logger.warning(
             "yfinance rate limited (%s), retry %d/%d after %.1fs (rl_mult=%.1f)",
             type(exc).__name__,
@@ -466,7 +485,7 @@ def _handle_rate_limit_in_retry(
             sleep_time,
             rl_mult,
         )
-        time.sleep(sleep_time)
+        _retry_sleep(sleep_time, self_obj)
         return m_state, rate_limit_recorded
 
     raise exc

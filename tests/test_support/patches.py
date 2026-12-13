@@ -57,14 +57,9 @@ def apply_storage_and_config_patches(temp_path: Path) -> None:
     config_store.USER_STOCKS_FILE = temp_path / "user_stocks.json"
     config_store.LEGACY_CONFIG_FILE = temp_path / "_legacy" / "config.json"
 
-    # AI portfolio service paths
-    try:
-        import services.ai_portfolio_service as _ai_port_svc
-
-        _ai_port_svc.APP_DATA_DIR = temp_path
-        _ai_port_svc.AI_PORTFOLIO_STORAGE_FILE = temp_path / "ai_portfolios.json"
-    except (ImportError, AttributeError):
-        pass
+    # Note: services.ai_portfolio_service resolves config_store.APP_DATA_DIR
+    # dynamically so callers that restore config_store.APP_DATA_DIR alone do not
+    # leave stale module-level overrides behind.
 
     # Disk cache directories
     app_state.stock_disk_cache = StockDiskCache(

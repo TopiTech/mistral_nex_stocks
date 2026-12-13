@@ -29,7 +29,11 @@ import yfinance as yf
 from constants import CurlRequestsTimeout, RequestsTimeout
 from services.stock import _shim
 from services.stock.errors import (
+    YFDataException,
+    YFException,
+    YFInvalidPeriodError,
     YFRateLimitError,
+    YFTickerMissingError,
     _is_yfinance_invalid_symbol_error,
     _is_yfinance_rate_limit_error,
 )
@@ -57,6 +61,72 @@ from utils.threading import DaemonThreadPoolExecutor
 from utils.tradingview_mapper import get_ticker_exchange, resolve_exchange_prefix
 
 logger = logging.getLogger("services.stock_provider")
+
+_YF_CONFIG_LOCK = threading.Lock()
+_YF_DOWNLOAD_CHUNK_SIZE = 25
+
+
+def ensure_yfinance_exceptions_visible() -> None:
+    """Disable silent yfinance exception hiding once without per-call race or warnings."""
+    with _YF_CONFIG_LOCK:
+        for yf_mod in (yf, getattr(_shim(), "yf", None)):
+            cfg = getattr(yf_mod, "config", None)
+            if cfg is None:
+                continue
+            for section_name in ("debug", "network"):
+                section = getattr(cfg, section_name, None)
+                if section is not None and getattr(section, "hide_exceptions", None) is True:
+                    try:
+                        section.hide_exceptions = False
+                    except (AttributeError, TypeError, RuntimeError):
+                        pass
+
+
+def raise_on_price_history_last_error(
+    ticker: Any, symbol: str, m_state: Any, context: str = ""
+) -> None:
+    """Inspect ``ticker._price_history._last_error`` so soft-swallowed failures surface."""
+    ph = getattr(ticker, "_price_history", None)
+    last_err = getattr(ph, "_last_error", None)
+    if not last_err:
+        return
+    if isinstance(last_err, Exception):
+        err_exc: Exception = last_err
+    else:
+        err_exc = RuntimeError(str(last_err))
+    if _is_yfinance_rate_limit_error(err_exc):
+        raise YFRateLimitError()
+    if is_retriable_http_error(err_exc):
+        raise err_exc
+    err_lower = str(last_err).lower()
+    if "timeout" in err_lower or "timed out" in err_lower:
+        raise TimeoutError(str(last_err))
+    if "connection" in err_lower:
+        raise ConnectionError(str(last_err))
+    if (
+        _is_yfinance_invalid_symbol_error(err_exc)
+        or "delisted" in err_lower
+        or "no timezone found" in err_lower
+    ) and hasattr(m_state, "mark_negative_cached_symbol"):
+        m_state.mark_negative_cached_symbol(symbol, str(last_err))
+    logger.debug("yfinance _last_error for %s (%s): %s", symbol, context or "history", last_err)
+
+
+class _DownloadLogCaptureFilter(logging.Filter):
+    """Capture yfinance download error logs on the invoking thread before suppression filters."""
+
+    def __init__(self, thread_id: int) -> None:
+        super().__init__()
+        self._thread_id = thread_id
+        self.messages: list[str] = []
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno >= logging.ERROR and record.thread == self._thread_id:
+            try:
+                self.messages.append(record.getMessage())
+            except Exception:
+                pass
+        return True
 
 
 def _normalize_major_holders_frame(df: pd.DataFrame) -> dict[str, Any]:
@@ -286,6 +356,7 @@ class YFinanceProvider(BaseStockProvider):
             return pd.DataFrame()
 
         try:
+            ensure_yfinance_exceptions_visible()
             result = t.history(
                 period=period,
                 interval=interval,
@@ -293,6 +364,8 @@ class YFinanceProvider(BaseStockProvider):
                 actions=False,
                 timeout=YFINANCE_TIMEOUT_SINGLE,
             )
+            if result is None or (isinstance(result, pd.DataFrame) and result.empty):
+                raise_on_price_history_last_error(t, symbol, m_state, context="get_history")
             m_state.report_circuit_result("yfinance_history", success=True, symbol=circuit_key)
             try:
                 _shim().yf_session_manager.reset_consecutive_401_count()
@@ -321,7 +394,20 @@ class YFinanceProvider(BaseStockProvider):
             )
             logger.debug("stock-history timeout symbol=%s err=%s", symbol, timeout_exc)
             raise
+        except YFTickerMissingError as exc:
+            logger.debug("yfinance ticker/prices missing for %s: %s", symbol, exc)
+            if _is_yfinance_invalid_symbol_error(exc):
+                m_state.mark_negative_cached_symbol(symbol, str(exc))
+            suppress_yfinance_retry_reset()
+            return pd.DataFrame()
+        except YFInvalidPeriodError as exc:
+            logger.debug("yfinance invalid period for %s: %s", symbol, exc)
+            suppress_yfinance_retry_reset()
+            return pd.DataFrame()
+        except YFDataException:
+            raise
         except (
+            YFException,
             ValueError,
             KeyError,
             IndexError,
@@ -460,6 +546,7 @@ class YFinanceProvider(BaseStockProvider):
                 return df
         except (
             YFRateLimitError,
+            YFException,
             ValueError,
             TypeError,
             KeyError,
@@ -499,15 +586,27 @@ class YFinanceProvider(BaseStockProvider):
             return pd.DataFrame()
 
         price = _finite_float(quote.get("regularMarketPrice"))
-        if price is None:
+        if price is None or price <= 0:
             return df
 
         df = df.copy()
 
-        volume = _finite_float(quote.get("regularMarketVolume", 0), default=0.0)
-        high = _finite_float(quote.get("regularMarketDayHigh"), default=price)
-        low = _finite_float(quote.get("regularMarketDayLow"), default=price)
-        open_p = _finite_float(quote.get("regularMarketOpen"), default=price)
+        volume_raw = _finite_float(quote.get("regularMarketVolume", 0), default=0.0)
+        volume = int(max(0.0, volume_raw)) if volume_raw is not None else 0
+        raw_open = _finite_float(quote.get("regularMarketOpen"), default=None)
+        open_p = raw_open if (raw_open is not None and raw_open > 0) else price
+        raw_high = _finite_float(quote.get("regularMarketDayHigh"), default=None)
+        raw_low = _finite_float(quote.get("regularMarketDayLow"), default=None)
+        high = (
+            max(raw_high, open_p, price)
+            if (raw_high is not None and raw_high > 0)
+            else max(open_p, price)
+        )
+        low = (
+            min(raw_low, open_p, price)
+            if (raw_low is not None and raw_low > 0)
+            else min(open_p, price)
+        )
 
         market_time_sec = _finite_float(quote.get("regularMarketTime"))
 
@@ -559,11 +658,11 @@ class YFinanceProvider(BaseStockProvider):
         )
 
         row_data = {
-            "Open": open_p if open_p is not None else price,
-            "High": high if high is not None else price,
-            "Low": low if low is not None else price,
+            "Open": open_p,
+            "High": high,
+            "Low": low,
             "Close": price,
-            "Volume": int(volume) if volume is not None else 0,
+            "Volume": volume,
         }
 
         for col in df.columns:
@@ -690,19 +789,42 @@ class YFinanceProvider(BaseStockProvider):
         if self._get_market_state().is_yf_rate_limited():
             suppress_yfinance_retry_reset()
             return pd.DataFrame()
+        ensure_yfinance_exceptions_visible()
         sess = _shim().yf_session_manager.get_session()
         batch_workers = min(3, len(cache_miss_symbols))
-        return yf.download(
-            tickers=cache_miss_symbols,
-            period=period,
-            interval="1d",
-            group_by="column",
-            session=sess,
-            threads=batch_workers,
-            auto_adjust=True,
-            progress=False,
-            timeout=timeout,
-        )
+        yf_logger = logging.getLogger("yfinance")
+        log_filter = _DownloadLogCaptureFilter(threading.get_ident())
+        with _YF_CONFIG_LOCK:
+            yf_logger.filters.insert(0, log_filter)
+        try:
+            batch_df = yf.download(
+                tickers=cache_miss_symbols,
+                period=period,
+                interval="1d",
+                group_by="column",
+                session=sess,
+                threads=batch_workers,
+                auto_adjust=True,
+                progress=False,
+                timeout=timeout,
+            )
+        finally:
+            with _YF_CONFIG_LOCK:
+                if log_filter in yf_logger.filters:
+                    yf_logger.filters.remove(log_filter)
+        captured_text = "\n".join(log_filter.messages).lower()
+        if captured_text:
+            if any(
+                kw in captured_text
+                for kw in ("yfratelimiterror", "too many requests", "rate limited", "429")
+            ):
+                raise YFRateLimitError()
+            if (
+                batch_df is None
+                or (isinstance(batch_df, pd.DataFrame) and batch_df.empty)
+            ) and any(kw in captured_text for kw in ("timeout", "timed out", "connection")):
+                raise TimeoutError("yfinance batch download timed out")
+        return batch_df
 
     @staticmethod
     def _concat_symbol_dataframes(dfs: list[pd.DataFrame]) -> pd.DataFrame:
@@ -716,20 +838,40 @@ class YFinanceProvider(BaseStockProvider):
             normalized.append(df_col)
         if len(normalized) == 1:
             return normalized[0]
-        tz_flags = [
-            getattr(df_col.index, "tz", None) is not None
+        has_dt = any(isinstance(df_col.index, pd.DatetimeIndex) for df_col in normalized)
+        has_non_dt = any(not isinstance(df_col.index, pd.DatetimeIndex) for df_col in normalized)
+        if has_dt and has_non_dt:
+            coerced: list[pd.DataFrame] = []
+            for df_col in normalized:
+                if not isinstance(df_col.index, pd.DatetimeIndex):
+                    try:
+                        parsed_idx = pd.to_datetime(df_col.index, errors="raise")
+                        if isinstance(parsed_idx, pd.DatetimeIndex):
+                            df_copy = df_col.copy()
+                            df_copy.index = parsed_idx
+                            coerced.append(df_copy)
+                            continue
+                    except (ValueError, TypeError, OverflowError):
+                        pass
+                coerced.append(df_col)
+            normalized = coerced
+        tz_keys = {
+            str(df_col.index.tz) if df_col.index.tz is not None else None
             for df_col in normalized
             if isinstance(df_col.index, pd.DatetimeIndex)
-        ]
-        if tz_flags and any(tz_flags) and not all(tz_flags):
+        }
+        if len(tz_keys) > 1:
             aligned: list[pd.DataFrame] = []
             for df_col in normalized:
                 idx = df_col.index
                 if isinstance(idx, pd.DatetimeIndex):
                     df_copy = df_col.copy()
-                    df_copy.index = (
+                    utc_idx = (
                         idx.tz_convert("UTC") if idx.tz is not None else idx.tz_localize("UTC")
                     )
+                    df_copy.index = utc_idx
+                    if df_copy.index.has_duplicates:
+                        df_copy = df_copy[~df_copy.index.duplicated(keep="last")]
                     aligned.append(df_copy)
                 else:
                     aligned.append(df_col)
@@ -812,55 +954,66 @@ class YFinanceProvider(BaseStockProvider):
                 "Cache miss for %d symbols; fetching in batch via yf.download",
                 len(cache_miss_symbols),
             )
-            try:
-                batch_downloaded = self._yf_download_with_retry(
-                    cache_miss_symbols, period, YFINANCE_TIMEOUT_BATCH
-                )
-                if (
-                    batch_downloaded is not None
-                    and isinstance(batch_downloaded, pd.DataFrame)
-                    and not batch_downloaded.empty
-                ):
-                    for sym in cache_miss_symbols:
-                        try:
-                            if isinstance(batch_downloaded.columns, pd.MultiIndex):
-                                if sym in batch_downloaded.columns.get_level_values(1):
-                                    sym_df = batch_downloaded.xs(sym, axis=1, level=1)
-                                elif sym in batch_downloaded.columns.get_level_values(0):
-                                    sym_df = batch_downloaded.xs(sym, axis=1, level=0)
+            for chunk_start in range(0, len(cache_miss_symbols), _YF_DOWNLOAD_CHUNK_SIZE):
+                if m_state.is_yf_rate_limited():
+                    break
+                chunk = cache_miss_symbols[chunk_start : chunk_start + _YF_DOWNLOAD_CHUNK_SIZE]
+                try:
+                    batch_downloaded = self._yf_download_with_retry(
+                        chunk, period, YFINANCE_TIMEOUT_BATCH
+                    )
+                    if (
+                        batch_downloaded is not None
+                        and isinstance(batch_downloaded, pd.DataFrame)
+                        and not batch_downloaded.empty
+                    ):
+                        for sym in chunk:
+                            try:
+                                if isinstance(batch_downloaded.columns, pd.MultiIndex):
+                                    sym_upper = sym.upper()
+                                    lvl1 = batch_downloaded.columns.get_level_values(1)
+                                    lvl0 = batch_downloaded.columns.get_level_values(0)
+                                    if sym in lvl1:
+                                        sym_df = batch_downloaded.xs(sym, axis=1, level=1)
+                                    elif sym_upper in lvl1:
+                                        sym_df = batch_downloaded.xs(sym_upper, axis=1, level=1)
+                                    elif sym in lvl0:
+                                        sym_df = batch_downloaded.xs(sym, axis=1, level=0)
+                                    elif sym_upper in lvl0:
+                                        sym_df = batch_downloaded.xs(sym_upper, axis=1, level=0)
+                                    else:
+                                        continue
+                                elif len(chunk) == 1:
+                                    sym_df = batch_downloaded.copy()
                                 else:
                                     continue
-                            elif len(cache_miss_symbols) == 1:
-                                sym_df = batch_downloaded.copy()
-                            else:
-                                continue
-                            sym_df = normalize_history_frame(sym_df)
-                            if not sym_df.empty:
-                                hist_by_symbol[sym] = sym_df
-                                # Cache it
-                                cache_key = history_short_cache_key(sym, period, "1d")
-                                disk_key = history_frame_disk_key(sym, period, "1d")
-                                with m_state.yfinance_short_cache_lock:
-                                    m_state.yfinance_short_cache[cache_key] = sym_df.copy()
-                                try:
-                                    data = {
-                                        "type": "dataframe",
-                                        "json_data": sym_df.to_json(
-                                            orient="split", date_format="iso"
-                                        ),
-                                    }
-                                    app_state.stock_disk_cache.set(disk_key, data)
-                                except Exception:
-                                    logger.debug("Failed to cache history for %s", sym)
-                        except Exception as e:
-                            logger.debug("Failed to extract %s from yf.download: %s", sym, e)
-            except Exception as exc:
-                logger.warning(
-                    "Batch yf.download failed: %s. Falling back to parallel individual fetches.",
-                    exc,
-                )
-                # @with_yfinance_retry owns rate-limit recording for the
-                # decorated batch call; re-marking here would double-count it.
+                                sym_df = normalize_history_frame(sym_df)
+                                if not sym_df.empty:
+                                    hist_by_symbol[sym] = sym_df
+                                    # Cache it
+                                    cache_key = history_short_cache_key(sym, period, "1d")
+                                    disk_key = history_frame_disk_key(sym, period, "1d")
+                                    with m_state.yfinance_short_cache_lock:
+                                        m_state.yfinance_short_cache[cache_key] = sym_df.copy()
+                                    try:
+                                        data = {
+                                            "type": "dataframe",
+                                            "json_data": sym_df.to_json(
+                                                orient="split", date_format="iso"
+                                            ),
+                                        }
+                                        app_state.stock_disk_cache.set(disk_key, data)
+                                    except Exception:
+                                        logger.debug("Failed to cache history for %s", sym)
+                            except Exception as e:
+                                logger.debug("Failed to extract %s from yf.download: %s", sym, e)
+                except Exception as exc:
+                    logger.warning(
+                        "Batch yf.download failed: %s. Falling back to parallel individual fetches.",
+                        exc,
+                    )
+                    # @with_yfinance_retry owns rate-limit recording for the
+                    # decorated batch call; re-marking here would double-count it.
 
             # Fallback for any symbols that still missed
             remaining_miss = [sym for sym in cache_miss_symbols if sym not in hist_by_symbol]
@@ -1254,7 +1407,10 @@ class YFinanceProvider(BaseStockProvider):
                     elif is_bool_like(v):
                         clean_row[key_str] = bool(v)
                     elif isinstance(v, numbers.Integral):
-                        clean_row[key_str] = int(v)
+                        try:
+                            clean_row[key_str] = int(v) if math.isfinite(float(v)) else None
+                        except (OverflowError, ValueError, TypeError, ArithmeticError):
+                            clean_row[key_str] = None
                     elif isinstance(v, (numbers.Real, Decimal)):
                         try:
                             num_val = float(v)
@@ -1359,12 +1515,14 @@ class YFinanceProvider(BaseStockProvider):
 
     @staticmethod
     def _is_finite_value(val: Any) -> bool:
-        if isinstance(val, (float, numbers.Real)) and not is_bool_like(val):
+        if val is None or is_bool_like(val):
+            return False
+        if isinstance(val, (float, numbers.Real, Decimal)):
             try:
                 return math.isfinite(float(val))
-            except (TypeError, ValueError, OverflowError):
+            except (TypeError, ValueError, OverflowError, ArithmeticError):
                 return False
-        return True
+        return False
 
     @classmethod
     def _normalize_calendar_value(cls, val: Any) -> Any:
@@ -1372,11 +1530,31 @@ class YFinanceProvider(BaseStockProvider):
             return {k: cls._normalize_calendar_value(v) for k, v in val.items()}
         if isinstance(val, (list, tuple)):
             return [cls._normalize_calendar_value(item) for item in val]
-        if val is pd.NaT or not cls._is_finite_value(val):
+        if val is None or val is pd.NaT:
             return None
+        if is_bool_like(val):
+            return bool(val)
         if hasattr(val, "isoformat"):
+            try:
+                if bool(pd.isna(val)):
+                    return None
+            except (TypeError, ValueError):
+                pass
             return val.isoformat()
-        return val
+        if isinstance(val, str):
+            return val
+        if isinstance(val, numbers.Integral):
+            try:
+                return int(val) if math.isfinite(float(val)) else None
+            except (TypeError, ValueError, OverflowError):
+                return None
+        if isinstance(val, (float, numbers.Real, Decimal)):
+            try:
+                num_val = float(val)
+                return num_val if math.isfinite(num_val) else None
+            except (TypeError, ValueError, OverflowError, ArithmeticError):
+                return None
+        return None
 
     def get_analyst_targets(self, symbol: str) -> dict:
         """Fetch analyst price targets (mean, median, high, low)."""
@@ -1386,11 +1564,7 @@ class YFinanceProvider(BaseStockProvider):
         try:
             targets = t.get_analyst_price_targets()
             if isinstance(targets, dict):
-                return {
-                    k: v
-                    for k, v in targets.items()
-                    if v is not None and self._is_finite_value(v)
-                }
+                return sanitize_fundamental_dict(targets)
             return {}
         except Exception as exc:
             logger.debug("yfinance analyst_targets failed for %s: %s", symbol, exc)

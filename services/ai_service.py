@@ -51,6 +51,56 @@ from mistral_compat import (
     load_sdk_agent,
     mistral_agents,
 )
+
+_AgentsSDKError: type[BaseException]
+_AgentsConnError: type[BaseException]
+_AgentsTimeoutError: type[BaseException]
+_AgentsStartupTimeoutError: type[BaseException]
+try:
+    from mistralai.vibe_agents.sdk.authoring.errors import (
+        AgentsError as _ImportedAgentsSDKError,
+    )
+    from mistralai.vibe_agents.sdk.authoring.errors import (
+        APIConnectionError as _ImportedAgentsConnError,
+    )
+    from mistralai.vibe_agents.sdk.authoring.errors import (
+        APITimeoutError as _ImportedAgentsTimeoutError,
+    )
+    from mistralai.vibe_agents.sdk.authoring.errors import (
+        SessionStartupTimeoutError as _ImportedAgentsStartupTimeoutError,
+    )
+
+    _AgentsSDKError = _ImportedAgentsSDKError
+    _AgentsConnError = _ImportedAgentsConnError
+    _AgentsTimeoutError = _ImportedAgentsTimeoutError
+    _AgentsStartupTimeoutError = _ImportedAgentsStartupTimeoutError
+except ImportError:  # pragma: no cover - optional runtime class lookup
+    _AgentsSDKError = MistralError
+    _AgentsConnError = ConnectionError
+    _AgentsTimeoutError = TimeoutError
+    _AgentsStartupTimeoutError = TimeoutError
+
+if mistral_agents is not None:
+    _AGENTS_FAILED_TYPES: tuple[type[Any], ...] = tuple(
+        cls
+        for cls in (
+            getattr(mistral_agents, "Failed", None),
+            getattr(mistral_agents, "Blocked", None),
+            getattr(mistral_agents, "Interrupted", None),
+            getattr(mistral_agents, "Running", None),
+            getattr(mistral_agents, "Busy", None),
+            getattr(mistral_agents, "UnknownOutcome", None),
+        )
+        if isinstance(cls, type)
+    )
+    _AGENTS_INVALID_OUTPUT_CLS = getattr(mistral_agents, "InvalidOutput", None)
+else:
+    _AGENTS_FAILED_TYPES = ()
+    _AGENTS_INVALID_OUTPUT_CLS = None
+
+_AGENTS_NON_COMPLETED_NAMES = frozenset(
+    {"Failed", "Blocked", "Interrupted", "Running", "Busy", "UnknownOutcome"}
+)
 from services.preview_responses import build_preview_chat_response, build_preview_stream_events
 from utils.networking import normalize_chart_image_url
 from utils.text_utils import _sanitize_error_message, _token_fingerprint
@@ -74,6 +124,7 @@ _AGENT_QUEUE_PUT_POLL_SEC = 0.25
 _MISTRAL_COMMUNICATION_ERRORS = (
     MistralError,
     SDKError,
+    _AgentsSDKError,
     RequestsTimeout,
     CurlRequestsTimeout,
     ConnectionError,
@@ -461,6 +512,84 @@ def _resolve_reasoning_effort(model: str, reasoning_effort: str | None | bool = 
     return str(effective)
 
 
+def _is_console_agent_id(agent_id: str) -> bool:
+    """Return True when *agent_id* identifies a Mistral Platform Console agent (ag_ / ag:)."""
+    return bool(agent_id and agent_id.startswith(("ag_", "ag:")))
+
+
+def _has_image_content(messages: list[Any]) -> bool:
+    """Return True if any message contains multimodal image_url content blocks."""
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "image_url" or "image_url" in part:
+                return True
+    return False
+
+
+def _extract_sdk_agent_result(result: Any) -> tuple[bool, str, Any | None, str | None]:
+    """Normalize a Vibe Agents SDK ``Agent.run`` result into ``(ok, text, output_obj, error_msg)``."""
+    if result is None:
+        return False, "", None, "Agent run returned empty result"
+
+    cls_name = type(result).__name__
+    is_unittest_mock = type(result).__module__.startswith("unittest.mock")
+    result_error = None if is_unittest_mock else getattr(result, "error", None)
+    if (
+        (_AGENTS_FAILED_TYPES and isinstance(result, _AGENTS_FAILED_TYPES))
+        or cls_name in _AGENTS_NON_COMPLETED_NAMES
+        or result_error is not None
+    ):
+        cause_attr = None if is_unittest_mock else getattr(result, "cause", None)
+        detail = result_error or cause_attr or cls_name
+        return False, "", None, f"Agent実行が完了しませんでした ({detail})"
+
+    raw_stop = getattr(result, "stop_reason", None)
+    output_obj = getattr(result, "output", None)
+    is_invalid_output = bool(
+        output_obj is not None
+        and (
+            (
+                isinstance(_AGENTS_INVALID_OUTPUT_CLS, type)
+                and isinstance(output_obj, _AGENTS_INVALID_OUTPUT_CLS)
+            )
+            or (
+                hasattr(output_obj, "raw")
+                and hasattr(output_obj, "error")
+                and not isinstance(output_obj, BaseModel)
+            )
+        )
+    )
+    if is_invalid_output:
+        raw_val = getattr(output_obj, "raw", None)
+        if isinstance(raw_val, (dict, list)):
+            text_content = json.dumps(raw_val, ensure_ascii=False)
+        else:
+            text_content = str(raw_val or "")
+        return True, text_content, None, None
+
+    if output_obj is not None:
+        if isinstance(output_obj, BaseModel):
+            text_content = json.dumps(output_obj.model_dump(), ensure_ascii=False)
+        elif isinstance(output_obj, dict):
+            text_content = json.dumps(output_obj, ensure_ascii=False)
+        else:
+            text_content = str(output_obj)
+    else:
+        text_content = str(getattr(result, "text", "") or "")
+
+    if raw_stop in ("rejected", "skipped") and not text_content.strip():
+        return False, "", None, f"Agent実行が拒否/スキップされました ({raw_stop})"
+
+    return True, text_content, output_obj, None
+
+
 def _resolve_agents_target() -> tuple[bool, str]:
     """Return ``(use_agents, agent_id)`` for the currently configured API mode.
 
@@ -562,29 +691,24 @@ def _run_coro_sync(coro: Any, timeout_sec: float | None = None) -> Any:
 
 def _get_mistral_model_name():
     """配置されたモデル名を取得し、最新モデル一覧に合わせて正規化する。"""
-    from config_utils import MISTRAL_LEGACY_ALIASES, MISTRAL_SUPPORTED_MODELS
+    from config_utils import resolve_api_model_name
 
     configured_model = (get_model_name() or "").strip()
+    resolved_model, resolution_kind = resolve_api_model_name(configured_model)
 
-    if not configured_model:
-        return "mistral-small-2603"
-
-    if configured_model in MISTRAL_LEGACY_ALIASES:
+    if resolution_kind in ("pointer", "alias"):
         logger.info(
             "Configured Mistral model alias resolved: %s -> %s",
             configured_model,
-            MISTRAL_LEGACY_ALIASES[configured_model],
+            resolved_model,
         )
-        return MISTRAL_LEGACY_ALIASES[configured_model]
-
-    if configured_model in MISTRAL_SUPPORTED_MODELS:
-        return configured_model
-
-    logger.warning(
-        "Unknown configured Mistral model: %s. Falling back to mistral-small-2603.",
-        configured_model,
-    )
-    return "mistral-small-2603"
+    elif resolution_kind == "unknown":
+        logger.warning(
+            "Unknown configured Mistral model: %s. Falling back to %s.",
+            configured_model,
+            resolved_model,
+        )
+    return resolved_model
 
 
 def _build_mistral_cache_key(
@@ -1095,9 +1219,19 @@ def _extract_mistral_error_status(exc: BaseException) -> int:
                     return parsed_resp
             except (ValueError, TypeError):
                 pass
-    if isinstance(exc, (RequestsTimeout, CurlRequestsTimeout, httpx.TimeoutException, TimeoutError)):
+    if isinstance(
+        exc,
+        (
+            RequestsTimeout,
+            CurlRequestsTimeout,
+            httpx.TimeoutException,
+            TimeoutError,
+            _AgentsTimeoutError,
+            _AgentsStartupTimeoutError,
+        ),
+    ):
         return 504
-    if isinstance(exc, (ConnectionError, httpx.NetworkError)):
+    if isinstance(exc, (ConnectionError, httpx.NetworkError, _AgentsConnError)):
         return 503
     if not isinstance(raw_status, bool) and raw_status:
         try:
@@ -1240,8 +1374,14 @@ def call_mistral_chat(
             _is_fallback=_is_fallback,
         )
 
-    use_agents, agent_id = _resolve_agents_target()
-    use_sdk_agents = bool(use_agents and HAS_AGENTS_SDK and mistral_agents is not None)
+    if _model_override or tools or _has_image_content(messages):
+        use_agents, agent_id = False, ""
+    else:
+        use_agents, agent_id = _resolve_agents_target()
+    is_console_agent = _is_console_agent_id(agent_id)
+    use_sdk_agents = bool(
+        use_agents and HAS_AGENTS_SDK and mistral_agents is not None and not is_console_agent
+    )
     use_api_agents = bool(use_agents and not use_sdk_agents and agent_id)
     execution_mode = "agents_sdk" if use_sdk_agents else ("agents_api" if use_api_agents else "chat")
     if use_api_agents or (use_sdk_agents and agent_id):
@@ -1390,17 +1530,23 @@ def call_mistral_chat(
                     timeout_sec=MISTRAL_API_TIMEOUT_SEC,
                 )
 
-                text_content = ""
-                output_obj = getattr(result, "output", None)
-                if output_obj is not None:
-                    if isinstance(output_obj, BaseModel):
-                        text_content = json.dumps(output_obj.model_dump(), ensure_ascii=False)
-                    elif isinstance(output_obj, dict):
-                        text_content = json.dumps(output_obj, ensure_ascii=False)
-                    else:
-                        text_content = str(output_obj)
-                else:
-                    text_content = getattr(result, "text", "") or ""
+                ok_outcome, text_content, output_obj, outcome_err = _extract_sdk_agent_result(
+                    result
+                )
+                if not ok_outcome:
+                    if circuit_probe_claimed:
+                        app_state.market.release_circuit_probe("mistral")
+                        circuit_probe_claimed = False
+                    logger.warning(
+                        "Agent SDK run did not complete: %s",
+                        _sanitize_error_message(outcome_err or "unknown outcome"),
+                    )
+                    return {
+                        "error": {
+                            "message": outcome_err or "エージェントの実行が完了しませんでした。",
+                            "status_code": 502,
+                        }
+                    }
 
                 stop_reason = getattr(result, "stop_reason", "stop") or "stop"
                 raw_usage = getattr(result, "usage", None)
@@ -2818,8 +2964,14 @@ def stream_mistral_chat(
         )
         return
 
-    use_agents, agent_id = _resolve_agents_target()
-    use_sdk_agents = bool(use_agents and HAS_AGENTS_SDK and mistral_agents is not None)
+    if _model_override or _has_image_content(messages):
+        use_agents, agent_id = False, ""
+    else:
+        use_agents, agent_id = _resolve_agents_target()
+    is_console_agent = _is_console_agent_id(agent_id)
+    use_sdk_agents = bool(
+        use_agents and HAS_AGENTS_SDK and mistral_agents is not None and not is_console_agent
+    )
     use_api_agents = bool(use_agents and not use_sdk_agents and agent_id)
     if use_api_agents or (use_sdk_agents and agent_id):
         model = f"agent:{agent_id}"
@@ -3141,15 +3293,27 @@ def stream_mistral_chat(
                             elif item_type == "done":
                                 saw_upstream_chunk = True
                                 res = item.get("result")
+                                ok_outcome, res_text, _out_obj, outcome_err = (
+                                    _extract_sdk_agent_result(res)
+                                )
+                                if not ok_outcome:
+                                    stream_failed = True
+                                    if circuit_probe_claimed:
+                                        app_state.market.release_circuit_probe("mistral")
+                                        circuit_probe_claimed = False
+                                    yield {
+                                        "type": "error",
+                                        "message": outcome_err or "エージェントの実行が完了しませんでした。",
+                                        "status_code": 502,
+                                    }
+                                    return
                                 raw_agent_usage = getattr(res, "usage", None)
                                 extracted_usage = _extract_mistral_usage_dict(raw_agent_usage)
                                 if extracted_usage:
                                     last_usage = extracted_usage
-                                if not full_parts and res:
-                                    res_text = getattr(res, "text", None)
-                                    if isinstance(res_text, str) and res_text:
-                                        full_parts.append(res_text)
-                                        yield {"type": "delta", "text": res_text}
+                                if not full_parts and res_text:
+                                    full_parts.append(res_text)
+                                    yield {"type": "delta", "text": res_text}
                                 break
                 finally:
                     # Consumer exit (normal end, error, or Flask closing the

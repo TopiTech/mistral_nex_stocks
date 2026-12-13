@@ -58,8 +58,10 @@ from constants import (
 )
 from services.stock_provider import YFRateLimitError, YFTickerMissingError
 from utils.market_utils import is_market_open
+from utils.threading import DaemonThreadPoolExecutor
 
 logger = logging.getLogger("bg.sync_worker")
+_active_scheduled_job_token: object | None = None
 
 
 
@@ -170,6 +172,7 @@ def sync_all_stocks_now(force_fetch: bool = False) -> None:
         snapshot_ts_ms = int(time.time() * 1000)
         fetch_batch_fn = _get_app_bg_attr("fetch_stocks_batch", fetch_stocks_batch)
         fetched_items = fetch_batch_fn(items, snapshot_ts_ms=snapshot_ts_ms)
+        has_live_fetched = any(isinstance(item, dict) and item for item in fetched_items)
 
         if _is_stale_sync_generation(sync_generation, allow_zero=True):
             logger.info(
@@ -184,7 +187,7 @@ def sync_all_stocks_now(force_fetch: bool = False) -> None:
         proc_fn = _get_app_bg_attr("_process_fetched_stocks", _process_fetched_stocks)
         result = proc_fn(fetched_items, sync_generation)
 
-        if items and result.is_empty:
+        if items and (result.is_empty or not has_live_fetched):
             logger.warning("Stock sync produced no valid items; preserving previous target cache.")
             if target_empty:
                 inval_fn = _get_app_bg_attr(
@@ -208,7 +211,15 @@ def sync_all_stocks_now(force_fetch: bool = False) -> None:
                 )
                 return
         update_idx_fn = _get_app_bg_attr("_update_indices_data", _update_indices_data)
-        update_idx_fn(result.idx, result.us, result.jp, sync_generation=sync_generation)
+        if getattr(result, "has_fresh", False):
+            update_idx_fn(
+                result.fresh_idx,
+                result.fresh_us,
+                result.fresh_jp,
+                sync_generation=sync_generation,
+            )
+        else:
+            update_idx_fn(result.idx, result.us, result.jp, sync_generation=sync_generation)
         with app_state.cache.sse_data_lock:
             with app_state.market.is_syncing_lock:
                 if sync_generation != 0 and sync_generation != _get_sync_generation():
@@ -294,8 +305,9 @@ def sync_all_stocks_now(force_fetch: bool = False) -> None:
                                 app_state.market.sync_pending = True
 
 
-def _run_scheduled_sync_job() -> None:
+def _run_scheduled_sync_job(job_token: object | None = None) -> None:
     """スケジュールされた同期ジョブを実行"""
+    global _active_scheduled_job_token
     forced = False
     with app_state.market.sync_schedule_lock:
         if getattr(app_state.market, "sync_forced", False):
@@ -305,7 +317,14 @@ def _run_scheduled_sync_job() -> None:
         sync_all_stocks_now(force_fetch=forced)
     finally:
         with app_state.market.sync_schedule_lock:
-            app_state.market.sync_scheduled = False
+            is_owner = (
+                job_token is None
+                or _active_scheduled_job_token is None
+                or _active_scheduled_job_token is job_token
+            )
+            if is_owner:
+                app_state.market.sync_scheduled = False
+                _active_scheduled_job_token = None
             pending = app_state.market.sync_pending
             if pending:
                 app_state.market.sync_pending = False
@@ -332,6 +351,7 @@ def schedule_sync_all_stocks_now(
     facade_globals: dict[str, Any] | None = None,
 ) -> bool:
     """同期ジョブをスケジュール"""
+    global _active_scheduled_job_token
     if facade_globals is None:
         target = _get_app_bg_attr("schedule_sync_all_stocks_now", None)
         if (
@@ -352,25 +372,59 @@ def schedule_sync_all_stocks_now(
         )
         job = facade_globals.get("_run_scheduled_sync_job", _run_scheduled_sync_job)
 
+    stale_recovered = False
+    job_token = object()
     with app_state.market.sync_schedule_lock:
         prev_forced = bool(getattr(app_state.market, "sync_forced", False))
+        prev_token = _active_scheduled_job_token
         if force:
             app_state.market.sync_forced = True
         with app_state.market.is_syncing_lock:
-            if app_state.market.is_syncing and not recover_fn():
-                app_state.market.sync_pending = True
-                return False
+            if app_state.market.is_syncing:
+                if recover_fn():
+                    stale_recovered = True
+                    app_state.market.sync_scheduled = False
+                else:
+                    app_state.market.sync_pending = True
+                    return False
+        if not stale_recovered and _is_wedged_sync_lock(_get_sync_execution_lock()):
+            # Also recover if an earlier stale takeover cleared is_syncing without clearing sync_scheduled.
+            stale_recovered = True
+            app_state.market.sync_scheduled = False
         if app_state.market.sync_scheduled:
             app_state.market.sync_pending = True
             return False
         app_state.market.sync_scheduled = True
+        _active_scheduled_job_token = job_token
+
+    def _run_bound_job() -> None:
+        if job is _run_scheduled_sync_job:
+            _run_scheduled_sync_job(job_token=job_token)
+        else:
+            job()
 
     try:
-        app_state.execution.sync_refresh_executor.submit(job)
+        exec_obj = app_state.execution.sync_refresh_executor
+        if stale_recovered and isinstance(exec_obj, DaemonThreadPoolExecutor):
+            # Stale sync worker is still wedged on max_workers=1 executor; bypass
+            # its blocked queue so recovery runs immediately.
+            recovery_thread = threading.Thread(
+                target=_run_bound_job,
+                daemon=True,
+                name="StockSyncRecovery",
+            )
+            recovery_thread.start()
+            register_fn = getattr(app_state.execution, "register_background_thread", None)
+            if callable(register_fn):
+                register_fn(recovery_thread)
+        else:
+            exec_obj.submit(_run_bound_job)
         return True
     except queue.Full as exc:
         with app_state.market.sync_schedule_lock:
             app_state.market.sync_scheduled = False
+            if _active_scheduled_job_token is job_token:
+                _active_scheduled_job_token = prev_token
             if force and not getattr(app_state.market, "sync_pending", False):
                 app_state.market.sync_forced = prev_forced
         logger.warning("Failed to schedule stock sync (queue full): %s", exc)
@@ -378,6 +432,8 @@ def schedule_sync_all_stocks_now(
     except (RuntimeError, AttributeError, ValueError) as exc:
         with app_state.market.sync_schedule_lock:
             app_state.market.sync_scheduled = False
+            if _active_scheduled_job_token is job_token:
+                _active_scheduled_job_token = prev_token
             if force and not getattr(app_state.market, "sync_pending", False):
                 app_state.market.sync_forced = prev_forced
         logger.warning("Failed to schedule stock sync: %s", exc)

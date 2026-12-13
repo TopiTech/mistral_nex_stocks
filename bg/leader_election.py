@@ -30,7 +30,8 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-APP_DATA_DIR = config_store.APP_DATA_DIR
+_INITIAL_APP_DATA_DIR = config_store.APP_DATA_DIR
+APP_DATA_DIR = _INITIAL_APP_DATA_DIR
 _ATOMIC_LOCK_STALE_SEC: float = 60.0
 
 _LEADER_LOCK_MUTEX = threading.RLock()
@@ -468,13 +469,23 @@ def _verify_leader_ownership() -> None:
             return
 
 
+def _resolve_leader_lock_dir() -> Path:
+    """Resolve the leader lock directory dynamically while honoring test overrides."""
+    raw_app_bg_dir = _get_app_bg_attr("APP_DATA_DIR", None)
+    if raw_app_bg_dir is not None and raw_app_bg_dir != _INITIAL_APP_DATA_DIR:
+        return Path(raw_app_bg_dir)
+    if APP_DATA_DIR != _INITIAL_APP_DATA_DIR:
+        return Path(APP_DATA_DIR)
+    return Path(config_store.APP_DATA_DIR)
+
+
 def _try_acquire_leader_lock() -> bool:
     """Try to acquire a non-blocking lock on the leader lock file."""
     target = _get_app_bg_attr("_try_acquire_leader_lock", None)
     if target is not None and target is not _try_acquire_leader_lock:
         return target()
 
-    base_dir = Path(_get_app_bg_attr("APP_DATA_DIR", APP_DATA_DIR))
+    base_dir = _resolve_leader_lock_dir()
     try:
         base_dir.mkdir(parents=True, exist_ok=True)
     except OSError:

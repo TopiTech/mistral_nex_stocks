@@ -286,6 +286,10 @@ class StateManager {
     _invalidateStockKeyIndex();
   }
 
+  invalidateStockKeyIndex() {
+    _invalidateStockKeyIndex();
+  }
+
   /**
    * Replace one stock object in place and keep the O(1) lookup index coherent.
    *
@@ -316,14 +320,20 @@ class StateManager {
    */
   updateIndices(data) {
     this.indices = data;
-    if (data?.USDJPY) {
-      const price = Number(data.USDJPY.price) || null;
-      if (price !== null && Number.isFinite(price) && price > 0) {
+    const rawPrice = data?.USDJPY?.price;
+    if (
+      rawPrice !== null &&
+      rawPrice !== undefined &&
+      typeof rawPrice !== "boolean" &&
+      String(rawPrice).trim() !== ""
+    ) {
+      const price = Number(rawPrice);
+      if (Number.isFinite(price) && price > 1.0) {
         this.exchangeRate = price;
-      } else if (!this.exchangeRate || this.exchangeRate <= 1.0) {
-        this.exchangeRate = 150.0;
+        return;
       }
-    } else if (!this.exchangeRate || this.exchangeRate <= 1.0) {
+    }
+    if (!this.exchangeRate || this.exchangeRate <= 1.0) {
       this.exchangeRate = 150.0;
     }
   }
@@ -335,6 +345,7 @@ const state = new StateManager();
 // (トップレベルconstは語境界グローバル-bindingでありwindowプロパティには
 // ならない。window.state は未代入のままだと dead reference になる)。
 window.state = state;
+window.invalidateStockKeyIndex = _invalidateStockKeyIndex;
 
 // #region Registry & Cache
 const chartInstances = new WeakMap();
@@ -437,6 +448,7 @@ class PollingManager {
 const pollingManager = new PollingManager();
 
 let portfolioFixedExchangeRate = null;
+let portfolioFixedExchangeChange = null;
 
 // P4修正: ポートフォリオの毎秒フルリビルドをデバウンスで抑制
 let _portfolioRenderTimer = null;

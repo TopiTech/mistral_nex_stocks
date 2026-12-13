@@ -1187,8 +1187,12 @@
   }
 
   function toNumber(value) {
-    if (value === null || value === undefined) return null;
-    const n = Number(String(value).replace(/,/g, ""));
+    if (value === null || value === undefined || typeof value === "boolean") {
+      return null;
+    }
+    const cleaned = String(value).replace(/,/g, "").trim();
+    if (!cleaned) return null;
+    const n = Number(cleaned);
     return Number.isFinite(n) ? n : null;
   }
 
@@ -1837,6 +1841,23 @@
   }
 
   function showLoadingState(loading, messageText = null) {
+    const rebalanceBtn = document.getElementById("ai-pf-rebalance-btn");
+    const saveBtn = document.getElementById("ai-pf-save-btn");
+    const copyBtn = document.getElementById("ai-pf-copy-btn");
+    if (rebalanceBtn) {
+      rebalanceBtn.disabled = Boolean(loading) || !currentAiPortfolio;
+    }
+    if (saveBtn) {
+      saveBtn.disabled = Boolean(loading) || !currentAiPortfolio;
+    }
+    if (copyBtn) {
+      copyBtn.disabled =
+        Boolean(loading) ||
+        !currentAiPortfolio ||
+        !Array.isArray(currentAiPortfolio.items) ||
+        currentAiPortfolio.items.length === 0;
+    }
+
     const container = document.getElementById("ai-portfolio-stocks");
     if (!container) return;
     if (loading) {

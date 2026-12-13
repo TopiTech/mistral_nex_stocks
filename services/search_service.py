@@ -261,10 +261,10 @@ def _collect_hybrid_items(
 
 
 def _extract_trending_titles_from_items(items, count=15):
-    """Extracts unique titles from a list of search result items."""
+    """Extracts unique sanitized titles from a list of search result items."""
     titles = []
     for item in _dedupe_items(items):
-        title = str(item.get("title", "") or "").strip()
+        title = ts._sanitize_prompt_fragment(item.get("title"))[:200]
         if title:
             titles.append(title)
         if len(titles) >= count:

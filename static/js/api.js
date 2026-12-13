@@ -1585,6 +1585,9 @@ if (
     if (typeof fetchInitialStocks === "function") {
       void fetchInitialStocks();
     }
+    if (typeof loadPortfolioSnapshot === "function") {
+      void loadPortfolioSnapshot();
+    }
     if (typeof connectSSE === "function") {
       connectSSE();
     }
@@ -2325,7 +2328,7 @@ async function addStock(symbol, name, market) {
   }
 
   try {
-    const { response: res, data } = await apiFetch(
+    const { data } = await apiFetch(
       "/api/stocks/add",
       {
         method: "POST",
@@ -2334,7 +2337,7 @@ async function addStock(symbol, name, market) {
       },
       { showToast: false },
     );
-    if (!res.ok || data.error) {
+    if (data?.error) {
       const errorDetail =
         data.details?.reason || data.message || data.error || "不明なエラー";
       if (String(errorDetail).includes("既に追加済み")) {
@@ -3247,7 +3250,7 @@ async function requestStockAnalysis(
       err.name = "AbortError";
       throw err;
     }
-    const { response: res, data: fetched } = await apiFetch(
+    const { data: fetched } = await apiFetch(
       "/api/analyze-v2",
       {
         method: "POST",
@@ -3258,10 +3261,6 @@ async function requestStockAnalysis(
       { showToast: false },
     );
     data = fetched || {};
-    if (!res.ok) {
-      const detailMsg = data?.details?.reason ? `: ${data.details.reason}` : "";
-      throw new Error((data.error || `HTTP ${res.status}`) + detailMsg);
-    }
     if (!data.fetching) {
       resOk = true;
       break;

@@ -15,12 +15,17 @@ import threading
 import time
 import uuid
 import weakref
+from pathlib import Path
 from typing import Any
 
-from config_store import APP_DATA_DIR, config_update_lock
+import config_store
+from config_store import config_update_lock
 from constants import (
     AI_PORTFOLIO_MARKETS,
+    MAX_AI_PORTFOLIO_ID_LENGTH,
     MAX_AI_PORTFOLIO_ITEMS,
+    MAX_AI_PORTFOLIO_RATIONALE_LENGTH,
+    MAX_AI_PORTFOLIO_TEXT_LENGTH,
     MAX_STOCK_NAME_LENGTH,
     PORTFOLIO_AVG_PRICE_MAX,
 )
@@ -48,7 +53,19 @@ from utils.validators import (
 
 logger = logging.getLogger(__name__)
 
-AI_PORTFOLIO_STORAGE_FILE = APP_DATA_DIR / "ai_portfolios.json"
+_INITIAL_APP_DATA_DIR = config_store.APP_DATA_DIR
+APP_DATA_DIR = _INITIAL_APP_DATA_DIR
+_INITIAL_AI_PORTFOLIO_STORAGE_FILE = _INITIAL_APP_DATA_DIR / "ai_portfolios.json"
+AI_PORTFOLIO_STORAGE_FILE = _INITIAL_AI_PORTFOLIO_STORAGE_FILE
+
+
+def _get_storage_file() -> Path:
+    """Resolve portfolio storage path dynamically while preserving test overrides."""
+    if AI_PORTFOLIO_STORAGE_FILE != _INITIAL_AI_PORTFOLIO_STORAGE_FILE:
+        return Path(AI_PORTFOLIO_STORAGE_FILE)
+    if APP_DATA_DIR != _INITIAL_APP_DATA_DIR:
+        return Path(APP_DATA_DIR) / "ai_portfolios.json"
+    return Path(config_store.APP_DATA_DIR) / "ai_portfolios.json"
 
 # Base virtual budget: 10,000,000 JPY (1,000万円)
 VIRTUAL_INITIAL_CAPITAL_JPY = 10_000_000.0
@@ -60,10 +77,10 @@ MAX_SAVED_AI_PORTFOLIOS = 20
 # alias used for generation-time truncation below.
 _MAX_ITEMS = MAX_AI_PORTFOLIO_ITEMS
 
-# Length caps for persisted free-text fields.
-_MAX_TEXT_LEN = 500
-_MAX_RATIONALE_LEN = 500
-_MAX_ID_LEN = 64
+# Length caps for persisted free-text fields (SSOT in constants).
+_MAX_TEXT_LEN = MAX_AI_PORTFOLIO_TEXT_LENGTH
+_MAX_RATIONALE_LEN = MAX_AI_PORTFOLIO_RATIONALE_LENGTH
+_MAX_ID_LEN = MAX_AI_PORTFOLIO_ID_LENGTH
 # Public alias so consumers (e.g. routes/api_stocks.py) can enforce the same
 # item cap without importing a private (underscore-prefixed) symbol.
 # (Value lives in constants; see _MAX_ITEMS above.)
@@ -322,12 +339,11 @@ def _write_saved_ai_portfolios(
     encryption is unavailable the write aborts (fail-closed) rather than
     persisting plaintext. Legacy plaintext databases remain readable on load.
     """
-    AI_PORTFOLIO_STORAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    storage_file = _get_storage_file()
+    storage_file.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(portfolios, ensure_ascii=False, indent=2, allow_nan=False)
     envelope = _encrypt_portfolio_payload(payload, master_key=master_key)
-    temp_path = AI_PORTFOLIO_STORAGE_FILE.with_name(
-        f".{AI_PORTFOLIO_STORAGE_FILE.name}.{uuid.uuid4().hex}.tmp"
-    )
+    temp_path = storage_file.with_name(f".{storage_file.name}.{uuid.uuid4().hex}.tmp")
     old_umask = None
     try:
         if _is_windows():
@@ -363,7 +379,7 @@ def _write_saved_ai_portfolios(
 
         for attempt in range(4):
             try:
-                os.replace(temp_path, AI_PORTFOLIO_STORAGE_FILE)
+                os.replace(temp_path, storage_file)
                 break
             except PermissionError:
                 if _is_windows() and attempt < 3:
@@ -373,13 +389,13 @@ def _write_saved_ai_portfolios(
 
         if not _is_windows():
             try:
-                os.chmod(AI_PORTFOLIO_STORAGE_FILE, 0o600)
+                os.chmod(storage_file, 0o600)
             except OSError:
                 pass
             o_dir = getattr(os, "O_DIRECTORY", None)
             if o_dir is not None:
                 try:
-                    dir_fd = os.open(str(AI_PORTFOLIO_STORAGE_FILE.parent), o_dir)
+                    dir_fd = os.open(str(storage_file.parent), o_dir)
                     try:
                         os.fsync(dir_fd)
                     finally:
@@ -422,13 +438,14 @@ def _load_saved_ai_portfolios_strict(*, master_key: str | None = None) -> list[d
     Accepts both the current Fernet-encrypted envelope and legacy plaintext
     lists written before at-rest encryption, keeping old databases readable.
     """
-    if not AI_PORTFOLIO_STORAGE_FILE.exists():
+    storage_file = _get_storage_file()
+    if not storage_file.exists():
         return []
     try:
         data = None
         for attempt in range(4):
             try:
-                with open(AI_PORTFOLIO_STORAGE_FILE, "r", encoding="utf-8") as f:
+                with open(storage_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 break
             except PermissionError:
@@ -439,7 +456,7 @@ def _load_saved_ai_portfolios_strict(*, master_key: str | None = None) -> list[d
             except FileNotFoundError:
                 if attempt < 3:
                     time.sleep(0.015 * (attempt + 1))
-                    if not AI_PORTFOLIO_STORAGE_FILE.exists():
+                    if not storage_file.exists():
                         return []
                     continue
                 raise
@@ -1038,9 +1055,9 @@ def generate_ai_portfolio_by_theme(
                 api_key = get_mistral_api_key()
         from credential_manager import is_preview_api_key
 
-        if is_preview_api_key(api_key):
+        if not api_key or is_preview_api_key(api_key):
             logger.info(
-                "AI portfolio generation skipped external calls in preview mode for theme: %s",
+                "AI portfolio generation skipped external calls (missing key or preview mode) for theme: %s",
                 _safe_log_theme(search_theme),
             )
             res = _fallback_or_preserve_existing(
@@ -1074,17 +1091,6 @@ def generate_ai_portfolio_by_theme(
                 len(search_theme),
                 type(se).__name__,
             )
-
-        if not api_key or is_preview_api_key(api_key):
-            logger.info(
-                "AI API key not configured or in preview mode; returning fallback or preserved portfolio for theme: %s",
-                _safe_log_theme(search_theme),
-            )
-            res = _fallback_or_preserve_existing(
-                "APIキーが未設定またはプレビューモードのため、以前保存したポートフォリオを表示しています。"
-            )
-            _record_ai_generation_outcome(key, result=res)
-            return res
 
         # Format Mistral LLM prompt incorporating web search context
         context_block = (

@@ -20,10 +20,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout PR branch
+        # Prefer a scoped PAT / App token (`DEPENDABOT_SYNC_TOKEN`) so commits pushed
+        # here re-trigger the required `CI` workflow on the updated PR HEAD; a plain
+        # `GITHUB_TOKEN` push never triggers follow-up workflows in GitHub Actions.
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.head_ref }}
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ secrets.DEPENDABOT_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
 
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2

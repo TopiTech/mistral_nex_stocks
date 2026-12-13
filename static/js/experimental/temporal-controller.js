@@ -374,11 +374,15 @@
           candidateMarket === "jp" ||
           candidateMarket === "idx"
             ? candidateMarket
-            : /\.T$/i.test(cleanSymbol)
-              ? "jp"
-              : cleanSymbol.startsWith("^") || cleanSymbol.includes("=X")
-                ? "idx"
-                : "us";
+            : typeof global.ObservatoryDataAdapter?.inferMarketFromSymbol ===
+                "function"
+              ? global.ObservatoryDataAdapter.inferMarketFromSymbol(cleanSymbol)
+              : /\.T$/i.test(cleanSymbol) ||
+                  /^[0-9][A-Z0-9]{3}$/i.test(cleanSymbol)
+                ? "jp"
+                : cleanSymbol.startsWith("^") || cleanSymbol.includes("=X")
+                  ? "idx"
+                  : "us";
         const url = `/api/stock-history?symbol=${encodeURIComponent(cleanSymbol)}&market=${encodeURIComponent(market)}&period=${encodeURIComponent(period)}`;
 
         const res = global.apiFetch

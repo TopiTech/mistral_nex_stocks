@@ -447,7 +447,7 @@ def test_s5_08_and_s5_09_sse_list_deltas_and_agents_thinking_filter() -> None:
         patch.object(ai_service, "is_openai_provider", return_value=False),
         patch.object(ai_service, "HAS_AGENTS_SDK", True),
         patch.object(ai_service, "mistral_agents", SimpleNamespace(TextDelta=None)),
-        patch.object(ai_service, "_resolve_agents_target", return_value=(True, "ag_test")),
+        patch.object(ai_service, "_resolve_agents_target", return_value=(True, "00000000-0000-0000-0000-000000000001")),
         patch.object(ai_service, "load_sdk_agent", return_value=mock_agent),
         patch.object(app_state.market, "is_circuit_open", return_value=False),
         patch.object(app_state.market, "enter_circuit_call", return_value=(True, False, "")),
@@ -495,6 +495,7 @@ def test_s5_12_portfolio_waiter_propagates_storage_error_and_reloads_saved() -> 
         with (
             patch.object(aps, "_load_saved_ai_portfolios_strict", return_value=[]),
             patch.object(aps, "collect_symbol_research_context", side_effect=_sync_search) as mock_search,
+            patch.object(aps, "call_mistral_chat", return_value=None),
             patch.object(
                 aps,
                 "_persist_generated_ai_portfolio",
@@ -505,13 +506,13 @@ def test_s5_12_portfolio_waiter_propagates_storage_error_and_reloads_saved() -> 
 
             def _waiter():
                 try:
-                    aps.generate_ai_portfolio_by_theme("storage_err_theme", force_rebalance=True, api_key="")
+                    aps.generate_ai_portfolio_by_theme("storage_err_theme", force_rebalance=True, api_key="test-mistral-key")
                 except BaseException as exc:
                     waiter_exc.append(exc)
 
             def _leader():
                 try:
-                    aps.generate_ai_portfolio_by_theme("storage_err_theme", force_rebalance=True, api_key="")
+                    aps.generate_ai_portfolio_by_theme("storage_err_theme", force_rebalance=True, api_key="test-mistral-key")
                 except BaseException:
                     pass
 

@@ -14,6 +14,7 @@ from bg._app_bridge import _get_app_bg_attr, _set_app_bg_attr
 from messaging import sse_event_log
 from utils.market_utils import is_market_open as _orig_is_market_open
 from utils.stock_payload import _strip_portfolio_fields
+from utils.text_utils import json_safe_tool_value
 
 logger = logging.getLogger(__name__)
 
@@ -27,12 +28,8 @@ def is_market_open(market: str) -> bool:
 _SSE_KEEPALIVE_FRAME = ": keepalive\n\n"
 FULL_SNAPSHOT_INTERVAL: int = 6
 
-# State tracking for SSE payload caching
-_sse_payload_cache: str = (
-    'data: {"stream_event":"full_snapshot","stocks":{"us":[],"jp":[],"idx":[]},"indices":{},'
-    '"is_yfinance_rate_limited":false,'
-    '"is_us_market_open":false,"is_jp_market_open":false}\n\n'
-)
+# State tracking for SSE payload generation (retain attribute for bridge compat)
+_sse_payload_cache: str = ""
 _sse_payload_generation: int = 0
 _sse_payload_cached_generation: int = -1
 _sse_payload_yf_limited: bool = False
@@ -151,7 +148,7 @@ def _announce_frame(announcer: Any, frame: str, mode: int) -> None:
 
 def _raw_announce_current_market_state() -> None:
     """現在のインメモリキャッシュ状態をシリアライズしてSSE配信する実体関数"""
-    global _sse_payload_cache, _sse_payload_cached_generation
+    global _sse_payload_cached_generation
     global \
         _sse_payload_yf_limited, \
         _sse_payload_us_open, \
@@ -188,7 +185,7 @@ def _raw_announce_current_market_state() -> None:
 
         if send_full_snapshot:
             light_stocks = _build_sse_light_stocks_payload(stocks)
-            payload = json.dumps(
+            safe_snapshot = json_safe_tool_value(
                 {
                     "stream_event": "full_snapshot",
                     "stocks": light_stocks,
@@ -196,7 +193,10 @@ def _raw_announce_current_market_state() -> None:
                     "is_yfinance_rate_limited": yf_limited,
                     "is_us_market_open": us_open,
                     "is_jp_market_open": jp_open,
-                },
+                }
+            )
+            payload = json.dumps(
+                safe_snapshot,
                 ensure_ascii=False,
                 allow_nan=False,
             )
@@ -222,7 +222,7 @@ def _raw_announce_current_market_state() -> None:
             )
             stock_diff = {market: diff[market] for market in ("us", "jp", "idx")}
             if changed_entry_count > 0 or status_changed:
-                payload = json.dumps(
+                safe_diff = json_safe_tool_value(
                     {
                         "stream_event": "diff",
                         "stocks": stock_diff,
@@ -230,7 +230,10 @@ def _raw_announce_current_market_state() -> None:
                         "is_yfinance_rate_limited": yf_limited,
                         "is_us_market_open": us_open,
                         "is_jp_market_open": jp_open,
-                    },
+                    }
+                )
+                payload = json.dumps(
+                    safe_diff,
                     ensure_ascii=False,
                     allow_nan=False,
                 )
@@ -264,12 +267,10 @@ def _raw_announce_current_market_state() -> None:
             _set_app_bg_attr("_sse_prev_stocks", new_prev)
             _sse_prev_indices = new_prev_indices
             _set_app_bg_attr("_sse_prev_indices", new_prev_indices)
-            _sse_payload_cache = frame
             _sse_payload_cached_generation = current_gen
             _sse_payload_yf_limited = yf_limited
             _sse_payload_us_open = us_open
             _sse_payload_jp_open = jp_open
-            _set_app_bg_attr("_sse_payload_cache", frame)
             _set_app_bg_attr("_sse_payload_cached_generation", current_gen)
             _set_app_bg_attr("_sse_payload_yf_limited", yf_limited)
             _set_app_bg_attr("_sse_payload_us_open", us_open)
@@ -303,10 +304,13 @@ def announce_real_market_state() -> None:
     with _sse_mode2_publish_lock:
         with app_state.cache.sse_data_lock:
             target_stocks = copy.deepcopy(app_state.market.target_stocks_cache)
-            indices = copy.deepcopy(app_state.market.current_indices_cache)
+            raw_target_indices = getattr(app_state.market, "target_indices_cache", None)
+            indices = copy.deepcopy(
+                raw_target_indices if raw_target_indices else app_state.market.current_indices_cache
+            )
         yf_limited = app_state.market.is_yf_rate_limited()
         light_stocks = _build_sse_light_stocks_payload(target_stocks)
-        payload = json.dumps(
+        safe_body = json_safe_tool_value(
             {
                 "stream_event": "full_snapshot",
                 "stocks": light_stocks,
@@ -314,7 +318,10 @@ def announce_real_market_state() -> None:
                 "is_yfinance_rate_limited": yf_limited,
                 "is_us_market_open": us_open,
                 "is_jp_market_open": jp_open,
-            },
+            }
+        )
+        payload = json.dumps(
+            safe_body,
             ensure_ascii=False,
             allow_nan=False,
         )

@@ -494,3 +494,7 @@ button:disabled {
 .verify-status.error {
   color: #f43f5e;
 }
+.beta-notice-title {
+  color: #f59e0b;
+  font-size: 0.88rem;
+}

@@ -56,7 +56,6 @@ from bg.sync.state import (  # noqa: F401
     _recover_stale_sync_state_if_needed,
     _set_sync_generation,
     _set_sync_start_time,
-    _sync_execution_lock,
 )
 from route_helpers import ensure_stock_placeholder_in_caches  # noqa: F401 -- patch 対象
 from utils.market_utils import acquire_yfinance_slot  # noqa: F401 -- patch 対象
@@ -66,11 +65,12 @@ from utils.storage import load_user_stocks  # noqa: F401 -- patch 対象
 # nothing at runtime, so `__getattr__` still serves the live values).
 _sync_start_time: float
 _sync_generation: int
+_sync_execution_lock: Any
 
 
 def __getattr__(name: str) -> Any:
-    """Live scalar reads: `sw._sync_generation` must track `bg.sync.state`."""
-    if name in ("_sync_start_time", "_sync_generation"):
+    """Live state reads: facade tracks rotated/updated values in `bg.sync.state`."""
+    if name in ("_sync_start_time", "_sync_generation", "_sync_execution_lock"):
         from bg.sync import state as _state
 
         return getattr(_state, name)

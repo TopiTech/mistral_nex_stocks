@@ -46,6 +46,10 @@ _VALUE_FLAGS = frozenset({
     "-M",
     "--max-columns",
     "--engine",
+    "--ignore-file",
+    "--dfa-size-limit",
+    "--regex-size-limit",
+    "--hostname-bin",
 })
 
 _NON_SEARCH_FLAGS = frozenset({

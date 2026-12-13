@@ -500,6 +500,31 @@ async function loadPortfolioSnapshot() {
           preserveLiveQuotes: true,
         }),
       );
+      const hasLoadedStocks = ["us", "jp", "idx"].some(
+        (m) => Array.isArray(state.stocks?.[m]) && state.stocks[m].length > 0,
+      );
+      if (hasLoadedStocks) {
+        if (typeof renderStocks === "function") {
+          renderStocks("us", state.stocks.us);
+          renderStocks("jp", state.stocks.jp);
+          renderStocks("idx", state.stocks.idx);
+        }
+        if (typeof updateTabCounts === "function") {
+          updateTabCounts();
+        }
+        ["us", "jp", "idx"].forEach((market) => {
+          document
+            .getElementById(`${market}-stocks`)
+            ?.setAttribute("aria-busy", "false");
+        });
+        if (typeof sseState !== "undefined" && sseState) {
+          sseState.skeletonShownAt = 0;
+        }
+        clearInitialSkeletonWatchdog();
+        if (typeof scheduleHistoryPrefetchWarmup === "function") {
+          scheduleHistoryPrefetchWarmup();
+        }
+      }
     } else {
       // Merge only portfolio holding fields onto the current live stock list
       // so concurrent add/delete/SSE updates are never overwritten by a stale

@@ -180,7 +180,7 @@ def is_pts_session(now: datetime | None = None) -> bool:
 
 
 def _parse_quote_number(value: Any, default: float = 0.0) -> float:
-    """Parse a scraped number string (may contain commas, +, %, quotes)."""
+    """Parse a scraped number string (may contain commas, +, ▲/▼, %, quotes)."""
     if value is None or isinstance(value, bool):
         return default
     try:
@@ -188,6 +188,8 @@ def _parse_quote_number(value: Any, default: float = 0.0) -> float:
             str(value)
             .replace("\u2212", "-")
             .replace("\uff0d", "-")
+            .replace("▲", "-")
+            .replace("▼", "-")
             .replace(",", "")
             .replace("+", "")
             .replace("%", "")
@@ -195,6 +197,7 @@ def _parse_quote_number(value: Any, default: float = 0.0) -> float:
             .replace("'", "")
             .strip()
         )
+        cleaned = re.sub(r"^([+-])\s+(?=[0-9])", r"\1", cleaned)
         num = float(cleaned)
         return num if math.isfinite(num) else default
     except (ValueError, TypeError, OverflowError):

@@ -335,9 +335,9 @@ endblock %} {% block meta %}
             class="portfolio-summary-container"
           >
             <div class="pf-summary-header">
-              <h3 class="pf-summary-title">
+              <h2 class="pf-summary-title">
                 💼 ポートフォリオ・ダッシュボード
-              </h3>
+              </h2>
             </div>
             <div class="pf-kpi-grid">
               <div class="pf-kpi-card">
@@ -495,9 +495,9 @@ endblock %} {% block meta %}
             aria-labelledby="ai-saved-portfolios-heading"
           >
             <div class="ai-saved-portfolios-header">
-              <h4 id="ai-saved-portfolios-heading">
+              <h2 id="ai-saved-portfolios-heading">
                 💾 保存済みカスタムテーマ
-              </h4>
+              </h2>
               <span id="ai-saved-portfolios-status" aria-live="polite"></span>
             </div>
             <div
@@ -512,9 +512,9 @@ endblock %} {% block meta %}
           <div class="portfolio-summary-container ai-pf-summary-container">
             <div class="ai-pf-title-bar">
               <div>
-                <h3 id="ai-pf-title" class="pf-summary-title">
+                <h2 id="ai-pf-title" class="pf-summary-title">
                   🤖 AI・テック成長株ポートフォリオ
-                </h3>
+                </h2>
                 <div id="ai-pf-desc" class="ai-pf-desc">
                   AI・半導体・クラウド分野のグローバルリーダー企業で構成された積極成長型ポートフォリオ
                 </div>
@@ -865,7 +865,7 @@ endblock %} {% block meta %}
         <span class="stock-detail-icon">📈</span>
         <div class="stock-detail-titles">
           <div class="drawer-symbol-row">
-            <h3 id="drawer-stock-symbol" class="stock-detail-symbol">--</h3>
+            <h2 id="drawer-stock-symbol" class="stock-detail-symbol">--</h2>
             <span id="drawer-stock-price-badge" class="drawer-price-badge"
               >--</span
             >
@@ -949,7 +949,7 @@ endblock %} {% block meta %}
       <div class="ai-drawer-title-group">
         <span class="ai-drawer-icon">🤖</span>
         <div class="ai-drawer-titles">
-          <h3 id="ai-drawer-symbol" class="ai-drawer-symbol">AAPL</h3>
+          <h2 id="ai-drawer-symbol" class="ai-drawer-symbol">AAPL</h2>
           <span id="ai-drawer-name" class="ai-drawer-name">Apple Inc.</span>
         </div>
       </div>
@@ -1058,23 +1058,23 @@ endblock %} {% block meta %}
 <nav class="mobile-bottom-nav" aria-label="モバイルナビゲーション">
   <div class="mobile-bottom-nav-inner">
     <a href="/main" class="mobile-nav-item active" aria-current="page">
-      <span class="nav-icon">📊</span>
+      <span class="nav-icon" aria-hidden="true">📊</span>
       <span>ボード</span>
     </a>
     <a href="/heatmap" class="mobile-nav-item">
-      <span class="nav-icon">🌍</span>
+      <span class="nav-icon" aria-hidden="true">🌍</span>
       <span>マップ</span>
     </a>
     <a href="/screener" class="mobile-nav-item">
-      <span class="nav-icon">🔍</span>
+      <span class="nav-icon" aria-hidden="true">🔍</span>
       <span>スクリーナー</span>
     </a>
     <button type="button" class="mobile-nav-item" id="mobileAiPortfolioBtn">
-      <span class="nav-icon">🤖</span>
+      <span class="nav-icon" aria-hidden="true">🤖</span>
       <span>AI分析</span>
     </button>
     <a href="/settings" class="mobile-nav-item" id="mobileSettingsBtn">
-      <span class="nav-icon">⚙</span>
+      <span class="nav-icon" aria-hidden="true">⚙</span>
       <span>設定</span>
     </a>
   </div>

@@ -18,6 +18,7 @@ import requests
 from cachetools import TTLCache
 from flask import Blueprint, current_app, g, request
 
+import credential_manager
 from app_state import app_state
 from constants import DEFAULT_USDJPY_RATE, MAX_STOCK_NAME_LENGTH, PORTFOLIO_SHARES_MAX
 from error_codes import ErrorCode
@@ -86,6 +87,7 @@ class FetchJob(TypedDict, total=False):
     start_time: float
     start_mono: float
     message: str
+    tokens: set[str]
 
 
 def _ai_portfolio_job_elapsed_sec(job: FetchJob) -> float:
@@ -145,7 +147,7 @@ def _submit_ai_portfolio_job(
     return None
 
 
-def _clean_copy_stock_name(raw_name: Any, *, max_len: int = 100) -> str:
+def _clean_copy_stock_name(raw_name: Any, *, max_len: int = MAX_STOCK_NAME_LENGTH) -> str:
     """Sanitize an optional caller-supplied stock display name."""
     if not isinstance(raw_name, str):
         return ""
@@ -283,6 +285,35 @@ ai_portfolio_result_cache: TTLCache[str, tuple[float, Any, BaseException | None]
 ai_portfolio_token_records: TTLCache[str, tuple[tuple[str, str, str], bool]] = TTLCache(
     maxsize=256, ttl=AI_PORTFOLIO_RESULT_CACHE_TTL
 )
+ai_portfolio_token_results: TTLCache[str, tuple[float, Any, BaseException | None]] = TTLCache(
+    maxsize=256, ttl=AI_PORTFOLIO_RESULT_CACHE_TTL
+)
+ai_portfolio_result_provider_sigs: TTLCache[str, str] = TTLCache(
+    maxsize=128, ttl=AI_PORTFOLIO_RESULT_CACHE_TTL
+)
+
+
+def _current_ai_portfolio_provider_sig(api_key: str | None) -> str:
+    """Return a provider/model/mode signature scoping cached AI portfolio outputs."""
+    is_preview = bool(api_key and credential_manager.is_preview_api_key(api_key))
+    if is_preview:
+        return "preview"
+    if credential_manager.is_openai_provider():
+        o_model = str(credential_manager.get_openai_model() or "default").strip()
+        o_url = str(credential_manager.get_openai_base_url() or "").strip()
+        return f"openai:{o_model}:{o_url}"
+    m_mode = str(credential_manager.get_api_mode() or "chat").strip()
+    m_model = str(credential_manager.get_model_name() or "default").strip()
+    m_agent = str(credential_manager.get_agent_id() or "").strip() if m_mode == "agents" else ""
+    return f"mistral:{m_mode}:{m_model}:{m_agent}"
+
+
+def invalidate_all_ai_portfolio_caches() -> None:
+    """Clear all cached AI portfolio results (e.g. after credential or model updates)."""
+    with ai_portfolio_fetch_lock:
+        ai_portfolio_result_cache.clear()
+        ai_portfolio_token_results.clear()
+        ai_portfolio_result_provider_sigs.clear()
 
 
 def _extract_ai_request_token(data: dict[str, Any]) -> str | None:
@@ -339,6 +370,12 @@ def _invalidate_ai_portfolio_result_cache(*targets: Any) -> None:
                 keys_to_pop.append(k)
         for k in keys_to_pop:
             ai_portfolio_result_cache.pop(k, None)
+            ai_portfolio_result_provider_sigs.pop(k, None)
+        for tk in list(ai_portfolio_token_results):
+            parts = tk.split(":", 3)
+            key_target = parts[2] if len(parts) >= 3 else ""
+            if key_target in tokens:
+                ai_portfolio_token_results.pop(tk, None)
         for tok in list(ai_portfolio_token_records):
             record = ai_portfolio_token_records.get(tok)
             if record is None:
@@ -404,6 +441,7 @@ def api_generate_ai_portfolio() -> Any:
     req_token = _extract_ai_request_token(data)
     req_fingerprint = ("generate", conversation_scope, theme)
     inflight_key = f"generate:{conversation_scope}:{theme}"
+    current_sig = _current_ai_portfolio_provider_sig(api_key)
     # M28 sibling (2026-11-07 review): cache read + inflight claim in ONE
     # critical section — a poll landing between the job's inflight-pop and
     # cache-write otherwise launched a duplicate paid generation job.
@@ -415,6 +453,11 @@ def api_generate_ai_portfolio() -> Any:
         token_conflict = _claim_ai_portfolio_token_locked(req_token, req_fingerprint)
         if not token_conflict:
             cached = ai_portfolio_result_cache.get(inflight_key)
+            stored_sig = ai_portfolio_result_provider_sigs.get(inflight_key)
+            if cached is not None and stored_sig is not None and stored_sig != current_sig:
+                ai_portfolio_result_cache.pop(inflight_key, None)
+                ai_portfolio_result_provider_sigs.pop(inflight_key, None)
+                cached = None
             if cached is not None:
                 _cached_ts, cached_result, cached_err = cached
             if cached is None and inflight_key in ai_portfolio_fetch_inflight:
@@ -440,6 +483,7 @@ def api_generate_ai_portfolio() -> Any:
         if cached_err is not None:
             with ai_portfolio_fetch_lock:
                 ai_portfolio_result_cache.pop(inflight_key, None)
+                ai_portfolio_result_provider_sigs.pop(inflight_key, None)
                 if req_token is not None:
                     ai_portfolio_token_records[req_token] = (req_fingerprint, True)
             return _ai_portfolio_error_response(cached_err, g)
@@ -447,6 +491,7 @@ def api_generate_ai_portfolio() -> Any:
             return ok_response({"portfolio": cached_result})
         with ai_portfolio_fetch_lock:
             ai_portfolio_result_cache.pop(inflight_key, None)
+            ai_portfolio_result_provider_sigs.pop(inflight_key, None)
             if req_token is not None:
                 ai_portfolio_token_records[req_token] = (req_fingerprint, True)
         return error_response(
@@ -490,6 +535,7 @@ def api_generate_ai_portfolio() -> Any:
                         result_holder["result"],
                         result_holder["error"],
                     )
+                    ai_portfolio_result_provider_sigs[inflight_key] = current_sig
                 result_holder["done"].set()
 
         submit_err = _submit_ai_portfolio_job(
@@ -515,6 +561,7 @@ def api_generate_ai_portfolio() -> Any:
     if result_holder["error"] is not None:
         with ai_portfolio_fetch_lock:
             ai_portfolio_result_cache.pop(inflight_key, None)
+            ai_portfolio_result_provider_sigs.pop(inflight_key, None)
             if req_token is not None:
                 ai_portfolio_token_records[req_token] = (req_fingerprint, True)
         return _ai_portfolio_error_response(result_holder["error"], g)
@@ -522,6 +569,7 @@ def api_generate_ai_portfolio() -> Any:
     if result_holder["result"] is None:
         with ai_portfolio_fetch_lock:
             ai_portfolio_result_cache.pop(inflight_key, None)
+            ai_portfolio_result_provider_sigs.pop(inflight_key, None)
             if req_token is not None:
                 ai_portfolio_token_records[req_token] = (req_fingerprint, True)
         return error_response(
@@ -563,6 +611,7 @@ def api_rebalance_ai_portfolio() -> Any:
     req_token = _extract_ai_request_token(data)
     req_fingerprint = ("rebalance", conversation_scope, theme)
     inflight_key = f"rebalance:{conversation_scope}:{theme}"
+    current_sig = _current_ai_portfolio_provider_sig(api_key)
     # M28 sibling: cache drain + inflight claim in ONE critical section (see
     # the generate path above).
     result_holder: FetchJob | None = None
@@ -572,12 +621,25 @@ def api_rebalance_ai_portfolio() -> Any:
     with ai_portfolio_fetch_lock:
         token_conflict = _claim_ai_portfolio_token_locked(req_token, req_fingerprint)
         if not token_conflict:
-            cached = ai_portfolio_result_cache.pop(inflight_key, None)
+            if req_token is not None:
+                cached = ai_portfolio_token_results.pop(f"{inflight_key}:{req_token}", None)
+            if cached is None:
+                raw_cached = ai_portfolio_result_cache.pop(inflight_key, None)
+                stored_sig = ai_portfolio_result_provider_sigs.pop(inflight_key, None)
+                if raw_cached is not None and (stored_sig is None or stored_sig == current_sig):
+                    cached = raw_cached
             if cached is not None and req_token is not None:
                 ai_portfolio_token_records[req_token] = (req_fingerprint, True)
             if cached is None and inflight_key in ai_portfolio_fetch_inflight:
-                result_holder = ai_portfolio_fetch_inflight[inflight_key]
+                existing_holder = ai_portfolio_fetch_inflight[inflight_key]
+                result_holder = existing_holder
                 already_fetching = True
+                if existing_holder is not None and req_token is not None:
+                    toks = existing_holder.get("tokens")
+                    if isinstance(toks, set):
+                        toks.add(req_token)
+                    else:
+                        existing_holder["tokens"] = {req_token}
             elif cached is None:
                 new_result_holder: FetchJob = {
                     "result": None,
@@ -587,6 +649,7 @@ def api_rebalance_ai_portfolio() -> Any:
                     "start_time": time.time(),
                     "start_mono": time.monotonic(),
                     "message": f"AIポートフォリオ（テーマ: {theme}）をリバランス中...",
+                    "tokens": {req_token} if req_token is not None else set(),
                 }
                 ai_portfolio_fetch_inflight[inflight_key] = new_result_holder
                 result_holder = new_result_holder
@@ -638,18 +701,24 @@ def api_rebalance_ai_portfolio() -> Any:
             finally:
                 with ai_portfolio_fetch_lock:
                     ai_portfolio_fetch_inflight.pop(inflight_key, None)
-                    ai_portfolio_result_cache[inflight_key] = (
-                        time.time(),
+                    entry_ts = time.time()
+                    entry = (
+                        entry_ts,
                         result_holder["result"],
                         result_holder["error"],
                     )
+                    ai_portfolio_result_cache[inflight_key] = entry
+                    ai_portfolio_result_provider_sigs[inflight_key] = current_sig
+                    for tok in list(result_holder.get("tokens") or ()):
+                        ai_portfolio_token_results[f"{inflight_key}:{tok}"] = entry
                     if result_holder["error"] is None and result_holder["result"] is not None:
                         generate_key = f"generate:{conversation_scope}:{theme}"
                         ai_portfolio_result_cache[generate_key] = (
-                            time.time(),
+                            entry_ts,
                             result_holder["result"],
                             None,
                         )
+                        ai_portfolio_result_provider_sigs[generate_key] = current_sig
                 result_holder["done"].set()
 
         submit_err = _submit_ai_portfolio_job(
@@ -674,7 +743,9 @@ def api_rebalance_ai_portfolio() -> Any:
 
     with ai_portfolio_fetch_lock:
         ai_portfolio_result_cache.pop(inflight_key, None)
+        ai_portfolio_result_provider_sigs.pop(inflight_key, None)
         if req_token is not None:
+            ai_portfolio_token_results.pop(f"{inflight_key}:{req_token}", None)
             ai_portfolio_token_records[req_token] = (req_fingerprint, True)
 
     if result_holder["error"] is not None:
@@ -867,7 +938,7 @@ def api_copy_ai_portfolio_to_my() -> Any:
             if item_market not in ("us", "jp"):
                 continue
             item_symbol = normalize_symbol_for_market(raw_item.get("symbol"), item_market)
-            cleaned_name = _clean_copy_stock_name(raw_item.get("name"), max_len=100)
+            cleaned_name = _clean_copy_stock_name(raw_item.get("name"), max_len=MAX_STOCK_NAME_LENGTH)
             if item_symbol and cleaned_name:
                 custom_names[(item_symbol, item_market)] = cleaned_name
 

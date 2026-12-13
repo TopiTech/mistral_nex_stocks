@@ -399,9 +399,17 @@ def json_safe_tool_value(
     if isinstance(value, bool) or type(value).__name__ in ("bool_", "bool"):
         return bool(value)
     if isinstance(value, numbers.Integral):
-        return int(value)
+        try:
+            if math.isfinite(float(value)):
+                return int(value)
+        except (TypeError, ValueError, OverflowError):
+            pass
+        return None
     if isinstance(value, numbers.Real):
-        val_f = float(value)
+        try:
+            val_f = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
         return val_f if math.isfinite(val_f) else None
     if _depth >= _MAX_TOOL_VALUE_DEPTH:
         return "[max-depth]"

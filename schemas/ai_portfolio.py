@@ -10,7 +10,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from constants import (
     AI_PORTFOLIO_MARKETS,
+    MAX_AI_PORTFOLIO_ID_LENGTH,
     MAX_AI_PORTFOLIO_ITEMS,
+    MAX_AI_PORTFOLIO_RATIONALE_LENGTH,
+    MAX_AI_PORTFOLIO_TEXT_LENGTH,
     MAX_STOCK_NAME_LENGTH,
     PORTFOLIO_AVG_PRICE_MAX,
 )
@@ -32,11 +35,11 @@ class AIPortfolioItemSchema(BaseModel):
     market: Literal["us", "jp"] = Field(default="us")
     weight_pct: float = Field(default=0.0, ge=0.0, le=100.0)
     target_price: float | None = Field(default=None, ge=0.0, le=PORTFOLIO_AVG_PRICE_MAX)
-    rationale: str = Field(default="", max_length=1000)
+    rationale: str = Field(default="", max_length=MAX_AI_PORTFOLIO_RATIONALE_LENGTH)
     risk_level: Literal["low", "mid", "high"] = Field(default="mid")
     shares: float | None = Field(default=None, ge=0.0)
     weight: float | None = Field(default=None, ge=0.0, le=1.0)
-    thesis: str = Field(default="", max_length=1000)
+    thesis: str = Field(default="", max_length=MAX_AI_PORTFOLIO_RATIONALE_LENGTH)
     estimated_price_jpy: float | None = Field(default=None, ge=0.0)
 
     @field_validator("symbol")
@@ -190,7 +193,9 @@ class AIPortfolioSaveRequest(BaseModel):
 class AIPortfolioDeleteRequest(BaseModel):
     """Canonical contract for ``DELETE /api/ai-portfolio/custom``."""
 
-    id: str = Field(..., min_length=1, max_length=256, description="Portfolio ID to delete")
+    id: str = Field(
+        ..., min_length=1, max_length=MAX_AI_PORTFOLIO_ID_LENGTH, description="Portfolio ID to delete"
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -389,12 +394,18 @@ class AIPortfolioResponseSchema(BaseModel):
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
-    title: str = Field(min_length=1, max_length=500)
-    description: str = Field(min_length=1, max_length=500)
-    risk_level: str = Field(default="中リスク", min_length=1, max_length=500)
-    expected_return: str = Field(default="8-12%", min_length=1, max_length=500)
-    commentary: str = Field(default="", max_length=500)
-    fallback_warning: str | None = Field(default=None, max_length=500)
+    title: str = Field(min_length=1, max_length=MAX_AI_PORTFOLIO_TEXT_LENGTH)
+    description: str = Field(min_length=1, max_length=MAX_AI_PORTFOLIO_TEXT_LENGTH)
+    risk_level: str = Field(
+        default="中リスク", min_length=1, max_length=MAX_AI_PORTFOLIO_TEXT_LENGTH
+    )
+    expected_return: str = Field(
+        default="8-12%", min_length=1, max_length=MAX_AI_PORTFOLIO_TEXT_LENGTH
+    )
+    commentary: str = Field(default="", max_length=MAX_AI_PORTFOLIO_TEXT_LENGTH)
+    fallback_warning: str | None = Field(
+        default=None, max_length=MAX_AI_PORTFOLIO_TEXT_LENGTH
+    )
     items: list[AIPortfolioItemSchema] = Field(min_length=1, max_length=20)
 
 

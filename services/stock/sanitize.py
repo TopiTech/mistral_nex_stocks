@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import numbers
+from decimal import Decimal
 from typing import Any
 
 import pandas as pd
@@ -93,11 +94,16 @@ def _sanitize_fundamental_value(
         pass
 
     if isinstance(value, numbers.Integral):
+        try:
+            if not math.isfinite(float(value)):
+                return _DROP_FUNDAMENTAL_VALUE
+        except (TypeError, ValueError, OverflowError):
+            return _DROP_FUNDAMENTAL_VALUE
         return int(value)
-    if isinstance(value, numbers.Real):
+    if isinstance(value, (numbers.Real, Decimal)):
         try:
             numeric = float(value)
-        except (TypeError, ValueError, OverflowError):
+        except (TypeError, ValueError, OverflowError, ArithmeticError):
             return _DROP_FUNDAMENTAL_VALUE
         return numeric if math.isfinite(numeric) else _DROP_FUNDAMENTAL_VALUE
 

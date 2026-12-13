@@ -9,6 +9,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, ClassVar, Self
 
+import config_store
 from utils.threading import restrictive_umask_lock
 
 logger = logging.getLogger("backend")
@@ -18,19 +19,37 @@ logger = logging.getLogger("backend")
 # during tests), the DB is scoped to that directory so multiple test sessions never
 # share the same SQLite file.  Falls back to ``APP_DATA_DIR`` from config_store
 # so runtime state stays outside the source tree.
-_chat_db_dir = os.environ.get("MNS_DATA_DIR") or os.environ.get("MNS_APP_DATA_DIR")
-if _chat_db_dir:
-    DB_PATH = Path(_chat_db_dir).expanduser() / "chat_history.db"
+_INITIAL_CHAT_ENV_DIR = (
+    os.environ.get("MNS_DATA_DIR") or os.environ.get("MNS_APP_DATA_DIR") or ""
+).strip()
+_INITIAL_CONFIG_APP_DATA_DIR = Path(config_store.APP_DATA_DIR)
+if _INITIAL_CHAT_ENV_DIR:
+    DB_PATH = Path(_INITIAL_CHAT_ENV_DIR).expanduser() / "chat_history.db"
 else:
-    from config_store import APP_DATA_DIR
+    DB_PATH = Path(config_store.APP_DATA_DIR) / "chat_history.db"
+_INITIAL_DB_PATH = DB_PATH
 
-    DB_PATH = APP_DATA_DIR / "chat_history.db"
 
-# Module-level guard to ensure init_db() runs at most once per process,
+def _get_db_path() -> Path:
+    """Resolve SQLite DB path dynamically while preserving test monkeypatches."""
+    if DB_PATH != _INITIAL_DB_PATH:
+        return Path(DB_PATH)
+    env_dir = (os.environ.get("MNS_DATA_DIR") or os.environ.get("MNS_APP_DATA_DIR") or "").strip()
+    if env_dir != _INITIAL_CHAT_ENV_DIR:
+        if env_dir:
+            return Path(env_dir).expanduser() / "chat_history.db"
+        return Path(config_store.APP_DATA_DIR) / "chat_history.db"
+    if Path(config_store.APP_DATA_DIR) != _INITIAL_CONFIG_APP_DATA_DIR:
+        return Path(config_store.APP_DATA_DIR) / "chat_history.db"
+    return Path(DB_PATH)
+
+
+# Module-level guard to ensure init_db() runs at most once per resolved path,
 # regardless of how many SQLiteChatHistoryStore instances are created.
 # The guard is protected by _db_init_lock to make the check-and-set atomic
 # across threads.
 _db_initialized: bool = False
+_initialized_db_path: Path | None = None
 _db_init_lock = threading.Lock()
 
 _last_ts_lock = threading.Lock()
@@ -141,9 +160,10 @@ def _reset_db_state() -> None:
     call SQLiteChatHistoryStore._reset_for_testing() to reset instance-level
     state.
     """
-    global _db_initialized, _fernet_instance, _fernet_master_key
+    global _db_initialized, _initialized_db_path, _fernet_instance, _fernet_master_key
     with _db_init_lock:
         _db_initialized = False
+        _initialized_db_path = None
     with _fernet_lock:
         _fernet_instance = None
         _fernet_master_key = None
@@ -215,19 +235,21 @@ def init_db() -> None:
     the actual initialization. Subsequent calls (including concurrent ones)
     are no-ops. Runs schema migrations based on PRAGMA user_version.
     """
-    global _db_initialized
-    if _db_initialized:
+    global _db_initialized, _initialized_db_path
+    db_path = _get_db_path()
+    if _db_initialized and _initialized_db_path == db_path:
         return
     with _db_init_lock:
-        if _db_initialized:
+        db_path = _get_db_path()
+        if _db_initialized and _initialized_db_path == db_path:
             return
         try:
             import os as _os
 
-            DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+            db_path.parent.mkdir(parents=True, exist_ok=True)
             if _os.name != "nt":
                 try:
-                    _os.chmod(DB_PATH.parent, 0o700)
+                    _os.chmod(db_path.parent, 0o700)
                 except OSError:
                     pass
             conn: sqlite3.Connection | None = None
@@ -235,11 +257,11 @@ def init_db() -> None:
                 with restrictive_umask_lock():
                     old_umask = _os.umask(0o077)
                     try:
-                        conn = sqlite3.connect(str(DB_PATH), timeout=30.0)
+                        conn = sqlite3.connect(str(db_path), timeout=30.0)
                     finally:
                         _os.umask(old_umask)
             else:
-                conn = sqlite3.connect(str(DB_PATH), timeout=30.0)
+                conn = sqlite3.connect(str(db_path), timeout=30.0)
             if conn is None:
                 raise RuntimeError("Failed to open SQLite connection")
             try:
@@ -251,17 +273,18 @@ def init_db() -> None:
                 conn.close()
             if _os.name != "nt":
                 try:
-                    _os.chmod(DB_PATH, 0o600)
+                    _os.chmod(db_path, 0o600)
                 except OSError:
                     pass
                 for suffix in ("-wal", "-shm"):
-                    sidecar = Path(str(DB_PATH) + suffix)
+                    sidecar = Path(str(db_path) + suffix)
                     if sidecar.exists():
                         try:
                             _os.chmod(sidecar, 0o600)
                         except OSError:
                             pass
             _db_initialized = True
+            _initialized_db_path = db_path
         except Exception as e:
             logger.error("Failed to initialize SQLite chat history database: %s", e)
 
@@ -524,15 +547,17 @@ class SQLiteChatHistoryStore:
             # A transient failure during the one-shot init (locked DB, WAL
             # recovery, disk error) used to leave the process without a schema
             # until restart. Retry lazily before opening the first connection.
-            if not _db_initialized:
+            db_path = _get_db_path()
+            if not _db_initialized or _initialized_db_path != db_path:
                 init_db()
+                db_path = _get_db_path()
             # isolation_level=None gives us manual transaction control so
             # _execute_in_transaction can span BOTH the read and the write of a
             # read-modify-write in one transaction (C-2). Python's legacy implicit
             # transactions do not cover the leading SELECT, which is what allowed a
             # concurrent writer to slip between read and write-back (lost update).
             conn = sqlite3.connect(
-                str(DB_PATH),
+                str(db_path),
                 timeout=30.0,
                 check_same_thread=False,
                 isolation_level=None,

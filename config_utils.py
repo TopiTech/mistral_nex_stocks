@@ -402,6 +402,41 @@ def get_or_create_master_key() -> str:
     return _config_store.get_or_create_master_key()
 
 
+_POINTER_MODEL_ALIASES = frozenset({"mistral-medium-3.5", "mistral-medium-3-5"})
+
+
+def is_mistral_pointer_alias(model_id: str) -> bool:
+    """Return True if *model_id* is an alias tag whose canonical target lives in MISTRAL_LEGACY_ALIASES."""
+    return model_id.endswith("-latest") or model_id in _POINTER_MODEL_ALIASES
+
+
+def resolve_api_model_name(arg: str | None) -> tuple[str, str]:
+    """Resolve *arg* using canonical precedence: pointer tag -> supported verbatim -> legacy alias.
+
+    Returns ``(resolved_model_name, resolution_kind)`` where ``resolution_kind``
+    is one of ``"default"``, ``"pointer"``, ``"supported"``, ``"alias"``, or ``"unknown"``.
+    """
+    from constants import DEFAULT_MISTRAL_MODEL
+
+    raw = arg.strip() if isinstance(arg, str) else ""
+    if not raw:
+        return DEFAULT_MISTRAL_MODEL, "default"
+
+    if is_mistral_pointer_alias(raw):
+        pointing_target = MISTRAL_LEGACY_ALIASES.get(raw)
+        if pointing_target:
+            return pointing_target, "pointer"
+
+    if raw in MISTRAL_SUPPORTED_MODELS:
+        return raw, "supported"
+
+    aliased = MISTRAL_LEGACY_ALIASES.get(raw)
+    if aliased:
+        return aliased, "alias"
+
+    return DEFAULT_MISTRAL_MODEL, "unknown"
+
+
 def resolve_model_target(arg: str):
     """
     ユーザー入力からモデル情報を解決
@@ -436,25 +471,19 @@ def resolve_model_target(arg: str):
     # mistral-medium-2604). They must therefore expand BEFORE the
     # supported-verbatim branch, which would otherwise return the raw tag
     # as the display name.
-    pointing_target = (
-        MISTRAL_LEGACY_ALIASES.get(raw)
-        if (raw.endswith("-latest") or raw in ("mistral-medium-3.5", "mistral-medium-3-5"))
-        else None
-    )
-    if pointing_target:
-        match = next((v for v in MISTRAL_MODELS.values() if v.get("name") == pointing_target), None)
+    resolved_name, kind = resolve_api_model_name(raw)
+    if kind == "pointer":
+        match = next((v for v in MISTRAL_MODELS.values() if v.get("name") == resolved_name), None)
         if match:
             return dict(match)
-        return {"name": pointing_target, "badge": pointing_target}
-    if raw in MISTRAL_SUPPORTED_MODELS:
+        return {"name": resolved_name, "badge": resolved_name}
+    if kind == "supported":
         return {"name": raw, "badge": raw, "label": raw}
-    # Check legacy aliases (e.g. "mistral-small-4" -> "mistral-small-2603")
-    resolved = MISTRAL_LEGACY_ALIASES.get(raw)
-    if resolved:
-        match = next((v for v in MISTRAL_MODELS.values() if v.get("name") == resolved), None)
+    if kind == "alias":
+        match = next((v for v in MISTRAL_MODELS.values() if v.get("name") == resolved_name), None)
         if match:
             return dict(match)
-        return {"name": resolved, "badge": resolved}
+        return {"name": resolved_name, "badge": resolved_name}
     return None
 
 

@@ -26,6 +26,7 @@ from urllib.parse import quote_plus, urljoin, urlsplit
 
 import httpx
 import requests
+from requests.structures import CaseInsensitiveDict
 
 from constants import (
     TREND_REDDIT_SEARCH_QUERY_LIMIT,
@@ -532,11 +533,51 @@ class _ChunkedResponse(Protocol):
     ) -> Iterable[bytes]: ...
 
 
+def _trend_header_value(headers: Any, name: str) -> Any:
+    """Return header *name* from *headers* regardless of mapping case rules.
+
+    HTTP/1.1 header names are case-insensitive (RFC 7230 3.2), but the mapping
+    handed to the callers below is not always normalising: ``requests`` exposes
+    ``CaseInsensitiveDict``, while ``_pinned_http_get`` passes
+    ``dict(httpx.Headers.items())`` — a plain ``dict`` whose keys are all
+    lowercase. A direct ``headers.get("Content-Length")`` therefore returned
+    ``None`` on the live pinned path and the declared-size pre-check never ran.
+    Look the name up without assuming the mapping's own behaviour: try its
+    ``get`` first (works for case-insensitive mappings and mocks), then fall
+    back to a case-insensitive scan of ``items()``.
+    """
+    if headers is None:
+        return None
+    getter = getattr(headers, "get", None)
+    if callable(getter):
+        try:
+            value = getter(name)
+        except (TypeError, ValueError):
+            value = None
+        if value is not None:
+            return value
+    items = getattr(headers, "items", None)
+    if not callable(items):
+        return None
+    try:
+        pairs = items()
+    except (TypeError, ValueError):
+        return None
+    target = name.lower()
+    try:
+        for key, value in pairs:
+            if isinstance(key, str) and key.lower() == target:
+                return value
+    except TypeError:
+        return None
+    return None
+
+
 def _check_trend_header_size(response: Any, max_bytes: int | None = None) -> None:
     """Reject responses whose declared Content-Length exceeds *max_bytes*."""
     limit = _MAX_TREND_RESPONSE_BYTES if max_bytes is None else max_bytes
     headers = getattr(response, "headers", None)
-    cl_raw = headers.get("Content-Length") if headers is not None and hasattr(headers, "get") else None
+    cl_raw = _trend_header_value(headers, "Content-Length")
     if isinstance(cl_raw, (int, str)) and not isinstance(cl_raw, bool):
         try:
             if int(str(cl_raw).strip()) > limit:
@@ -670,7 +711,16 @@ class _PinnedTrendResponse:
     ) -> None:
         self.status_code = status_code
         self.url = url
-        self.headers = headers
+        # ``httpx.Headers`` lowercases every name, and a plain ``dict`` of them
+        # keeps that spelling. ``requests.Response.headers`` (the contract this
+        # wrapper documents) is case-insensitive instead, so callers read
+        # ``.get("Location")`` / ``.get("Content-Length")`` and got ``None``:
+        # every pinned redirect failed with "Trend redirect missing Location
+        # header" although the header was present, and the declared-size
+        # pre-check never ran. Store the same case-insensitive mapping requests
+        # exposes so both lookups work regardless of the wire spelling
+        # (HTTP/1.1 names are case-insensitive per RFC 7230).
+        self.headers = CaseInsensitiveDict(headers)
         self.content = content
         self.encoding = encoding or "utf-8"
 
@@ -785,11 +835,7 @@ def _trend_get_with_safe_redirects(
         status = getattr(resp, "status_code", None)
         if isinstance(status, int) and status in (301, 302, 303, 307, 308):
             resp_headers = getattr(resp, "headers", None)
-            location = (
-                resp_headers.get("Location")
-                if resp_headers is not None and hasattr(resp_headers, "get")
-                else None
-            )
+            location = _trend_header_value(resp_headers, "Location")
             close_response_quietly(resp)
             if not isinstance(location, str) or not location.strip():
                 raise ValueError("Trend redirect missing Location header")

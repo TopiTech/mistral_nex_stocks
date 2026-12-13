@@ -27,6 +27,54 @@
     強い売り: "rec-sell",
   };
 
+  /**
+   * Read a string value from *own* map entries only.
+   *
+   * The recommendation text comes from the AI provider's JSON, so a value such
+   * as "constructor" or "__proto__" would resolve through the prototype chain
+   * to an inherited ``Object.prototype`` member (a function or object). The
+   * truthy result then bypassed the fallback and was interpolated into the
+   * badge's ``class`` attribute ("ai-rec-badge function Object() { [native
+   * code] }"). Owning the lookup keeps external text out of the class list.
+   * @param {Object} map
+   * @param {unknown} key
+   * @returns {string|null}
+   */
+  function ownStringEntry(map, key) {
+    if (typeof key !== "string" || !key) return null;
+    if (!Object.prototype.hasOwnProperty.call(map, key)) return null;
+    const value = map[key];
+    return typeof value === "string" ? value : null;
+  }
+
+  /**
+   * Map a provider recommendation (exact or upper-cased key) to a badge class.
+   * @param {unknown} value
+   * @returns {string|null}
+   */
+  function lookupRecommendationClass(value) {
+    if (typeof value !== "string" || !value) return null;
+    return (
+      ownStringEntry(RECOMMENDATION_CLASS_MAP, value) ||
+      ownStringEntry(RECOMMENDATION_CLASS_MAP, value.toUpperCase())
+    );
+  }
+
+  /**
+   * Reduce arbitrary text to a single CSS class token (``a-z0-9-`` only).
+   * Unmapped provider text previously reached ``className`` verbatim, so
+   * brackets, spaces and punctuation produced invalid class tokens.
+   * @param {unknown} value
+   * @returns {string}
+   */
+  function toCssClassToken(value) {
+    const token = String(value ?? "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+    return token || "hold";
+  }
+
   class AiDiveController {
     constructor(state, elements) {
       this.state = state;
@@ -765,12 +813,10 @@
       recHeader.className = "ai-rec-header";
 
       const recBadge = document.createElement("span");
-      const rawRec = String(data.recommendation || "HOLD").trim();
+      const rawRec = String(data.recommendation || "").trim();
       const rec = rawRec ? rawRec.toUpperCase() : "HOLD";
       const recClass =
-        RECOMMENDATION_CLASS_MAP[rawRec] ||
-        RECOMMENDATION_CLASS_MAP[rec] ||
-        `rec-${rec.toLowerCase().replace(/[\s_]+/g, "-")}`;
+        lookupRecommendationClass(rawRec) || `rec-${toCssClassToken(rec)}`;
       recBadge.className = `ai-rec-badge ${recClass}`;
       recBadge.textContent = rec;
       recHeader.appendChild(recBadge);

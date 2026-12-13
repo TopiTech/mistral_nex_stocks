@@ -18,10 +18,8 @@ from utils.caching import CACHE_FETCHING
 from utils.networking import _resolve_safe_outbound_ips
 
 
-def test_rev14_console_agent_id_routes_to_agents_api_not_sdk_and_catches_sdk_errors() -> None:
-    """REV-14: ag_/ag: IDs route to client.agents API; AgentsError subclasses map to structured error."""
-    from mistralai.vibe_agents.sdk.authoring.errors import SessionStartupTimeoutError
-
+def test_rev14_console_agent_id_routes_to_agents_api_not_sdk() -> None:
+    """REV-14: ag_/ag: IDs route to client.agents API instead of the Agents SDK."""
     fake_client = MagicMock()
     fake_client.agents.complete.return_value = SimpleNamespace(
         model_dump=lambda: {
@@ -52,7 +50,15 @@ def test_rev14_console_agent_id_routes_to_agents_api_not_sdk_and_catches_sdk_err
     fake_client.agents.complete.assert_called_once()
     assert fake_client.agents.complete.call_args.kwargs["agent_id"] == "ag_console_123"
 
-    # AgentsError (SessionStartupTimeoutError) is caught and mapped cleanly to 504 error envelope
+
+def test_rev14_agents_sdk_errors_map_to_structured_envelope() -> None:
+    """REV-14: AgentsError (SessionStartupTimeoutError) maps cleanly to a 504 envelope."""
+    try:
+        from mistralai.vibe_agents.sdk.authoring.errors import SessionStartupTimeoutError
+    except ImportError:  # pragma: no cover - mistralai-agents SDK is Python >= 3.12 only
+        pytest.skip("mistralai.vibe_agents SDK not installed; SDK error mapping not exercised")
+
+    fake_client = MagicMock()
     sdk_agent = MagicMock()
     sdk_agent.run.side_effect = SessionStartupTimeoutError("sess-1", 5.0)
     with (
@@ -109,7 +115,10 @@ def test_rev15_bounded_httpx_request_strips_gzip_encoding_headers() -> None:
 
 def test_rev16_sdk_agent_non_completed_outcomes_and_invalid_output() -> None:
     """REV-16: Failed/Blocked/Interrupted/Busy return error; InvalidOutput unwraps raw."""
-    import mistralai.agents as ma
+    try:
+        import mistralai.agents as ma
+    except ImportError:  # pragma: no cover - mistralai-agents SDK is Python >= 3.12 only
+        pytest.skip("mistralai.agents SDK not installed; outcome mapping not exercised")
 
     # Failed outcome returns error and never treats empty text as success
     failed_obj = ma.Failed(

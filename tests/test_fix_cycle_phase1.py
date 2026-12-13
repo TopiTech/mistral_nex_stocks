@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Self
 from unittest.mock import patch
-
-import yaml
 
 import app_bg
 import config_store
@@ -59,13 +58,26 @@ def test_rev02_dependabot_sync_uses_pat_with_fallback_and_minimal_perms() -> Non
     """REV-02: dependabot-sync workflow stays valid and uses DEPENDABOT_SYNC_TOKEN fallback."""
     wf_path = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "dependabot-sync.yml"
     raw = wf_path.read_text(encoding="utf-8")
-    parsed = yaml.safe_load(raw)
 
+    # PyYAML is not a project/test dependency, so the workflow is asserted
+    # structurally: YAML forbids tab indentation, and the two invariants below
+    # (least-privilege permissions, scoped-PAT checkout) are what REV-02 guards.
+    assert "\t" not in raw
     assert "pull-requests: write" not in raw
-    assert parsed["permissions"]["contents"] == "write"
-    steps = parsed["jobs"]["sync-requirements"]["steps"]
-    checkout_step = steps[0]
-    assert checkout_step["with"]["token"] == "${{ secrets.DEPENDABOT_SYNC_TOKEN || secrets.GITHUB_TOKEN }}"
+    permissions_block = re.search(r"^permissions:\n( {2}\S.*\n)+", raw, re.MULTILINE)
+    assert permissions_block is not None
+    assert permissions_block.group(0) == "permissions:\n  contents: write\n"
+
+    # Every workflow step is a six-space indented list item; checkout is first
+    # and passes the DEPENDABOT_SYNC_TOKEN fallback so the job's push re-triggers
+    # the required CI workflow on the updated PR head.
+    step_blocks = re.split(r"^ {6}- ", raw, flags=re.MULTILINE)[1:]
+    assert step_blocks
+    checkout_step = step_blocks[0]
+    assert "uses: actions/checkout@" in checkout_step
+    assert (
+        "token: ${{ secrets.DEPENDABOT_SYNC_TOKEN || secrets.GITHUB_TOKEN }}" in checkout_step
+    )
 
 
 def test_rev03_runtime_app_data_dir_overrides_follow_config_store(monkeypatch, tmp_path: Path) -> None:

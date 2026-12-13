@@ -696,46 +696,61 @@ def _pinned_http_get(
     params: dict | None,
     timeout_pair: tuple[float, float],
 ) -> _PinnedTrendResponse:
-    """Issue a bounded non-redirecting HTTP GET via connect-time strict public IP pinning."""
-    with (
-        httpx.Client(
-            transport=create_pinned_outbound_httpx_transport(strict_public_only=True),
-            timeout=httpx.Timeout(
-                connect=timeout_pair[0],
-                read=timeout_pair[1],
-                write=timeout_pair[1],
-                pool=timeout_pair[0],
-            ),
-            follow_redirects=False,
-            trust_env=False,
-        ) as client,
-        client.stream("GET", url, params=params, headers=headers) as hresp,
-    ):
-        status = int(hresp.status_code)
-        resp_headers = dict(hresp.headers.items())
-        if status in (301, 302, 303, 307, 308):
+    """Issue a bounded non-redirecting HTTP GET via connect-time strict public IP pinning.
+
+    Transport failures are re-raised as ``requests`` exceptions: every collector in
+    this module (and the shared ``_request_json``/``_fetch_rss_feed`` helpers) is
+    written against the ``requests`` hierarchy, so a raw ``httpx.ConnectTimeout``
+    would slip past those ``except requests.RequestException`` handlers, abort the
+    worker, and be reported as an unhandled background-task traceback whenever the
+    network merely stalls.
+    """
+    try:
+        with (
+            httpx.Client(
+                transport=create_pinned_outbound_httpx_transport(strict_public_only=True),
+                timeout=httpx.Timeout(
+                    connect=timeout_pair[0],
+                    read=timeout_pair[1],
+                    write=timeout_pair[1],
+                    pool=timeout_pair[0],
+                ),
+                follow_redirects=False,
+                trust_env=False,
+            ) as client,
+            client.stream("GET", url, params=params, headers=headers) as hresp,
+        ):
+            status = int(hresp.status_code)
+            resp_headers = dict(hresp.headers.items())
+            if status in (301, 302, 303, 307, 308):
+                return _PinnedTrendResponse(
+                    status_code=status,
+                    url=str(hresp.url),
+                    headers=resp_headers,
+                    content=b"",
+                    encoding=hresp.encoding,
+                )
+            _check_trend_header_size(SimpleNamespace(headers=resp_headers))
+            buf = bytearray()
+            for chunk in hresp.iter_bytes():
+                if not chunk:
+                    continue
+                buf.extend(chunk)
+                if len(buf) > _MAX_TREND_RESPONSE_BYTES:
+                    raise ValueError("Trend response exceeds size limit")
             return _PinnedTrendResponse(
                 status_code=status,
                 url=str(hresp.url),
                 headers=resp_headers,
-                content=b"",
+                content=bytes(buf),
                 encoding=hresp.encoding,
             )
-        _check_trend_header_size(SimpleNamespace(headers=resp_headers))
-        buf = bytearray()
-        for chunk in hresp.iter_bytes():
-            if not chunk:
-                continue
-            buf.extend(chunk)
-            if len(buf) > _MAX_TREND_RESPONSE_BYTES:
-                raise ValueError("Trend response exceeds size limit")
-        return _PinnedTrendResponse(
-            status_code=status,
-            url=str(hresp.url),
-            headers=resp_headers,
-            content=bytes(buf),
-            encoding=hresp.encoding,
-        )
+    except httpx.TimeoutException as exc:
+        raise requests.Timeout(f"{type(exc).__name__}: {exc}") from exc
+    except httpx.TransportError as exc:
+        raise requests.ConnectionError(f"{type(exc).__name__}: {exc}") from exc
+    except httpx.HTTPError as exc:
+        raise requests.RequestException(f"{type(exc).__name__}: {exc}") from exc
 
 
 def _trend_get_with_safe_redirects(

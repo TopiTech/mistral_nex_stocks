@@ -638,6 +638,10 @@ def test_rev31_native_host_fd_cleanup_nondict_ps1_and_guard_flag(tmp_path: Path)
             capture_output=True,
             text=True,
             encoding="utf-8",
+            # Windows PowerShell 5.1 emits its error text in the console code page
+            # (e.g. cp932 on a Japanese system), so decoding must never raise; a
+            # UnicodeDecodeError here leaves stdout=None and fails the test.
+            errors="replace",
             timeout=20,
             check=False,
         )

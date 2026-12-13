@@ -3,6 +3,7 @@
 import logging
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 import requests
 
@@ -45,6 +46,51 @@ def test_collect_gdelt_items_429_breaks_early(caplog):
             items = ts.collect_gdelt_items(["query1", "query2", "query3"], "us")
             assert items == []
             assert not any(record.levelno >= logging.WARNING for record in caplog.records)
+
+
+def _raising_httpx_client() -> MagicMock:
+    """Build an httpx.Client stand-in whose request raises a TLS handshake timeout."""
+    client = MagicMock()
+    client.__enter__.return_value = client
+    client.stream.side_effect = httpx.ConnectTimeout(
+        "_ssl.c:1064: The handshake operation timed out"
+    )
+    return client
+
+
+def test_pinned_http_get_translates_httpx_timeout_to_requests_timeout():
+    """httpx transport failures must surface as requests errors.
+
+    The collectors and the shared _request_json/_fetch_rss_feed helpers only catch
+    ``requests`` exceptions, so a raw httpx.ConnectTimeout escaped them and was
+    reported as an unhandled background-task traceback on every network stall.
+    """
+    with (
+        patch.object(ts, "create_pinned_outbound_httpx_transport", return_value=MagicMock()),
+        patch.object(ts.httpx, "Client", return_value=_raising_httpx_client()),
+        pytest.raises(requests.Timeout),
+    ):
+        ts._pinned_http_get(
+            "https://api.example.com/doc",
+            headers={},
+            params=None,
+            timeout_pair=(1.0, 2.0),
+        )
+
+
+def test_collect_gdelt_items_swallows_pinned_httpx_timeout(caplog):
+    """A stalled pinned TLS handshake degrades to an empty result without warnings."""
+    with (
+        patch.object(ts, "_get_trend_session", return_value=requests.Session()),
+        patch.object(ts, "_validate_public_http_url", side_effect=lambda url, **_kw: url),
+        patch.object(ts, "create_pinned_outbound_httpx_transport", return_value=MagicMock()),
+        patch.object(ts.httpx, "Client", return_value=_raising_httpx_client()),
+        caplog.at_level(logging.WARNING),
+    ):
+        items = ts.collect_gdelt_items(["query1", "query2"], "us")
+
+    assert items == []
+    assert not any(record.levelno >= logging.WARNING for record in caplog.records)
 
 
 def test_session_manager_no_warning_or_refresh_on_shutdown(caplog):

@@ -1,6 +1,7 @@
 import hashlib
 import logging
 import threading
+import weakref
 from typing import Any
 
 from cachetools import TTLCache
@@ -38,6 +39,7 @@ class CacheState:
     file_lock: threading.Lock
     fetch_events: dict[tuple[str, int], threading.Event]
     fetch_events_lock: threading.Lock
+    invalidated_events: weakref.WeakSet[threading.Event]
     inflight_tokens: dict[tuple[str, int], object]
     sse_data_lock: threading.RLock
     stats_lock: threading.Lock
@@ -50,6 +52,7 @@ class CacheState:
         self.file_lock = threading.Lock()
         self.fetch_events = {}
         self.fetch_events_lock = threading.Lock()
+        self.invalidated_events = weakref.WeakSet()
         self.inflight_tokens = {}
         self.sse_data_lock = threading.RLock()
         self.stats_lock = threading.Lock()
@@ -230,6 +233,8 @@ def get_cached(key, fetch_func, duration=CACHE_DURATION, valid_func=None):
 
     if not is_fetcher:
         signaled = ev.wait(timeout=10)
+        with global_cache.fetch_events_lock:
+            was_invalidated = ev in global_cache.invalidated_events
         with global_cache.cache_lock:
             cache = global_cache.caches.get(duration)
             if cache is not None:
@@ -239,11 +244,10 @@ def get_cached(key, fetch_func, duration=CACHE_DURATION, valid_func=None):
                     # The entry expired while this caller waited for the
                     # fetcher; fall through to the no-data result.
                     pass
-        # Timed out and cache still empty: return the CACHE_FETCHING sentinel
-        # (not None) so callers can distinguish "fetch in progress" from
-        # "no data". If the event was signaled by the fetcher and the cache is
-        # still empty, the fetch completed and produced no valid data, so return None.
-        return CACHE_FETCHING if not signaled else None
+        # Timed out, or the awaited in-flight fetch was invalidated before
+        # completion: return CACHE_FETCHING so callers do not treat an
+        # invalidated wait as a negative-cache failure.
+        return CACHE_FETCHING if (not signaled or was_invalidated) else None
 
     fetch_token = object()
     with global_cache.cache_lock:
@@ -267,7 +271,8 @@ def get_cached(key, fetch_func, duration=CACHE_DURATION, valid_func=None):
             if global_cache.inflight_tokens.get(fetch_key) is fetch_token:
                 global_cache.inflight_tokens.pop(fetch_key, None)
         with global_cache.fetch_events_lock:
-            global_cache.fetch_events.pop(fetch_key, None)
+            if global_cache.fetch_events.get(fetch_key) is ev:
+                global_cache.fetch_events.pop(fetch_key, None)
         ev.set()
 
 
@@ -293,23 +298,10 @@ def clear_cache_prefix(prefix):
         if len(prefix_text) > max_prefix_len
         else None
     )
-    with global_cache.cache_lock:
-        for cache in global_cache.caches.values():
-            keys_to_delete = [
-                k
-                for k in list(cache.keys())
-                if isinstance(k, str)
-                and (
-                    k == prefix_text
-                    or k.startswith(prefix_text)
-                    or (hashed_head is not None and k.startswith(hashed_head))
-                )
-            ]
-            for k in keys_to_delete:
-                cache.pop(k, None)
-        inflight_to_invalidate = [
+    with global_cache.fetch_events_lock:
+        events_to_invalidate = [
             fk
-            for fk in list(global_cache.inflight_tokens.keys())
+            for fk in list(global_cache.fetch_events.keys())
             if isinstance(fk[0], str)
             and (
                 fk[0] == prefix_text
@@ -317,31 +309,71 @@ def clear_cache_prefix(prefix):
                 or (hashed_head is not None and fk[0].startswith(hashed_head))
             )
         ]
-        for fk in inflight_to_invalidate:
-            global_cache.inflight_tokens.pop(fk, None)
+        for fk in events_to_invalidate:
+            ev = global_cache.fetch_events.pop(fk, None)
+            if ev is not None:
+                global_cache.invalidated_events.add(ev)
+        with global_cache.cache_lock:
+            for cache in global_cache.caches.values():
+                keys_to_delete = [
+                    k
+                    for k in list(cache.keys())
+                    if isinstance(k, str)
+                    and (
+                        k == prefix_text
+                        or k.startswith(prefix_text)
+                        or (hashed_head is not None and k.startswith(hashed_head))
+                    )
+                ]
+                for k in keys_to_delete:
+                    cache.pop(k, None)
+            inflight_to_invalidate = [
+                fk
+                for fk in list(global_cache.inflight_tokens.keys())
+                if isinstance(fk[0], str)
+                and (
+                    fk[0] == prefix_text
+                    or fk[0].startswith(prefix_text)
+                    or (hashed_head is not None and fk[0].startswith(hashed_head))
+                )
+            ]
+            for fk in inflight_to_invalidate:
+                global_cache.inflight_tokens.pop(fk, None)
 
 
 def clear_cache_key(key: str) -> None:
     """Clears a specific cached item by exact key across all cache buckets."""
     safe_key = sanitize_cache_key(key)
-    with global_cache.cache_lock:
-        for cache in global_cache.caches.values():
-            cache.pop(safe_key, None)
-        inflight_to_invalidate = [
-            fk for fk in list(global_cache.inflight_tokens.keys()) if fk[0] == safe_key
+    with global_cache.fetch_events_lock:
+        events_to_invalidate = [
+            fk for fk in list(global_cache.fetch_events.keys()) if fk[0] == safe_key
         ]
-        for fk in inflight_to_invalidate:
-            global_cache.inflight_tokens.pop(fk, None)
+        for fk in events_to_invalidate:
+            ev = global_cache.fetch_events.pop(fk, None)
+            if ev is not None:
+                global_cache.invalidated_events.add(ev)
+        with global_cache.cache_lock:
+            for cache in global_cache.caches.values():
+                cache.pop(safe_key, None)
+            inflight_to_invalidate = [
+                fk for fk in list(global_cache.inflight_tokens.keys()) if fk[0] == safe_key
+            ]
+            for fk in inflight_to_invalidate:
+                global_cache.inflight_tokens.pop(fk, None)
 
 
 def clear_cache_key_in_bucket(key: str, duration: int) -> None:
     """Clear a specific cached item only from the TTL bucket for *duration*."""
     safe_key = sanitize_cache_key(key)
-    with global_cache.cache_lock:
-        cache = global_cache.caches.get(duration)
-        if cache is not None:
-            cache.pop(safe_key, None)
-        global_cache.inflight_tokens.pop((safe_key, duration), None)
+    with global_cache.fetch_events_lock:
+        ev = global_cache.fetch_events.pop((safe_key, duration), None)
+        if ev is not None:
+            global_cache.invalidated_events.add(ev)
+        with global_cache.cache_lock:
+            cache = global_cache.caches.get(duration)
+            if cache is not None:
+                cache.pop(safe_key, None)
+            global_cache.inflight_tokens.pop((safe_key, duration), None)
 
 
 def _ensure_cache_bucket(duration):

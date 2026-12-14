@@ -1030,11 +1030,12 @@ def extract_json_payload(content, required_fields=None):
         try:
             recovered = {}
             for f in set(fields_to_check + ["summary", "trend_bias", "analysis_summary", "lines"]):
-                m = re.search(rf'"{f}"\s*:\s*"([^"]*)"', text)
+                escaped = re.escape(f)
+                m = re.search(rf'"{escaped}"\s*:\s*"([^"]*)"', text)
                 if m:
                     recovered[f] = m.group(1)[:2000]
                 else:
-                    m_arr = re.search(rf'"{f}"\s*:\s*(\[[^\]]*\]|\{{[^\}}]*\}})', text)
+                    m_arr = re.search(rf'"{escaped}"\s*:\s*(\[[^\]]*\]|\{{[^\}}]*\}})', text)
                     if m_arr:
                         try:
                             recovered[f] = json.loads(m_arr.group(1), strict=False)
@@ -1044,6 +1045,20 @@ def extract_json_payload(content, required_fields=None):
                                 f,
                                 type(exc).__name__,
                             )
+                    else:
+                        m_num = re.search(
+                            rf'"{escaped}"\s*:\s*(-?\d+(?:\.\d+)?)(?=\s*[,}}\]])', text
+                        )
+                        if m_num:
+                            raw_num = m_num.group(1)
+                            try:
+                                parsed_num: int | float = (
+                                    float(raw_num) if "." in raw_num else int(raw_num)
+                                )
+                                if math.isfinite(parsed_num):
+                                    recovered[f] = parsed_num
+                            except (ValueError, TypeError, OverflowError):
+                                pass
             if recovered:
                 logger.info("JSON salvaged by partial token/regex field extraction")
                 return json.dumps(recovered, ensure_ascii=False)

@@ -99,14 +99,13 @@
         this.longPressTimer = setTimeout(() => {
           this.longPressTimer = null;
           if (!this.isDragging && this.pointerDownTarget) {
+            const targetSymbol = this.pointerDownTarget.symbol;
             this.longPressTriggered = true;
+            this.pointerDownTarget = null;
             // Trigger AI Dive for long-pressed stock
-            this.state.openAiDive(this.pointerDownTarget.symbol);
+            this.state.openAiDive(targetSymbol);
             if (typeof global.showToast === "function") {
-              global.showToast(
-                `✨ AI Dive: ${this.pointerDownTarget.symbol}`,
-                "#6366f1",
-              );
+              global.showToast(`✨ AI Dive: ${targetSymbol}`, "#6366f1");
             }
           }
         }, this.longPressDuration);
@@ -117,6 +116,7 @@
       // (L28) アクティブポインタ以外の移動は gesture 計算に使わない。
       if (this.activePointerId !== null && e.pointerId !== this.activePointerId)
         return;
+      if (this.longPressTriggered) return;
       const pos = this.getCanvasPos(e);
 
       // 1. If pointer is down and threshold exceeded, initiate dragging
@@ -179,9 +179,13 @@
       this.clearLongPressTimer();
 
       if (this.longPressTriggered) {
+        const wasDragging = this.isDragging;
         this.longPressTriggered = false;
         this.pointerDownTarget = null;
         this.isDragging = false;
+        if (wasDragging) {
+          this.state.setDraggedSymbol(null, null, false);
+        }
         this.canvas.style.cursor = "default";
         return;
       }

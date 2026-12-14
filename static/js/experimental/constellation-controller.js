@@ -212,6 +212,9 @@
 
       if (this.els.aiCompareBtn) {
         this.els.aiCompareBtn.disabled = activeStockCount < 2;
+        if (this._abortController) {
+          this.els.aiCompareBtn.disabled = true;
+        }
       }
 
       const table = document.createElement("table");
@@ -282,7 +285,10 @@
           const tdVal = document.createElement("td");
           tdVal.textContent = r.get(st);
           if (r.isChange) {
-            tdVal.className = st.changePercent >= 0 ? "text-pos" : "text-neg";
+            const chgVal = Number.isFinite(st.changePercent)
+              ? st.changePercent
+              : 0;
+            tdVal.className = chgVal >= 0 ? "text-pos" : "text-neg";
           }
           tr.appendChild(tdVal);
         }
@@ -608,16 +614,19 @@
           aiResultContainer.appendChild(errDiv);
         }
       } finally {
-        if (aiCompareBtn && abortController === this._abortController) {
-          const currentSymbols = this.state?.state?.connectedSymbols || [];
-          const stocksMap = this.state?.state?.stocks;
-          const activeCount = currentSymbols.filter(
-            (sym) =>
-              stocksMap &&
-              typeof stocksMap.has === "function" &&
-              stocksMap.has(sym),
-          ).length;
-          aiCompareBtn.disabled = activeCount < 2;
+        if (abortController === this._abortController) {
+          this._abortController = null;
+          if (aiCompareBtn) {
+            const currentSymbols = this.state?.state?.connectedSymbols || [];
+            const stocksMap = this.state?.state?.stocks;
+            const activeCount = currentSymbols.filter(
+              (sym) =>
+                stocksMap &&
+                typeof stocksMap.has === "function" &&
+                stocksMap.has(sym),
+            ).length;
+            aiCompareBtn.disabled = activeCount < 2;
+          }
         }
       }
     }

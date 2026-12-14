@@ -414,6 +414,7 @@ class Nikkei225JPScraper(_BaseFallbackScraper):
         self._adr_cache_time: float = 0.0
         self._index_cache: dict[int, list[str]] = {}
         self._index_cache_time: float = 0.0
+        self._index_cache_times: dict[int, float] = {}
         self._cache_lock = threading.Lock()
         self._adr_refresh_lock = threading.Lock()
         self._index_refresh_lock = threading.Lock()
@@ -434,11 +435,19 @@ class Nikkei225JPScraper(_BaseFallbackScraper):
     def _stale_index_cache_on_error(self, max_age: float) -> dict[int, list[str]]:
         if max_age <= 0:
             return {}
+        now = time.time()
         with self._cache_lock:
-            if (
-                self._index_cache
-                and (time.time() - self._index_cache_time) <= self._MAX_STALE_ON_ERROR_SEC
-            ):
+            if not self._index_cache:
+                return {}
+            if self._index_cache_times:
+                fresh = {
+                    code: row
+                    for code, row in self._index_cache.items()
+                    if (now - self._index_cache_times.get(code, self._index_cache_time))
+                    <= self._MAX_STALE_ON_ERROR_SEC
+                }
+                return fresh
+            if (now - self._index_cache_time) <= self._MAX_STALE_ON_ERROR_SEC:
                 return self._index_cache
         return {}
 
@@ -551,18 +560,25 @@ class Nikkei225JPScraper(_BaseFallbackScraper):
                     close_response_quietly(resp_ndy)
 
             if cache:
+                now_ts = time.time()
                 with self._cache_lock:
-                    if (
-                        partial_failure
-                        and self._index_cache
-                        and (time.time() - self._index_cache_time) <= self._MAX_STALE_ON_ERROR_SEC
-                    ):
-                        merged = dict(self._index_cache)
-                        merged.update(cache)
+                    if partial_failure and self._index_cache:
+                        merged: dict[int, list[str]] = {}
+                        merged_times: dict[int, float] = {}
+                        for code, row in self._index_cache.items():
+                            item_ts = self._index_cache_times.get(code, self._index_cache_time)
+                            if (now_ts - item_ts) <= self._MAX_STALE_ON_ERROR_SEC:
+                                merged[code] = row
+                                merged_times[code] = item_ts
+                        for code, row in cache.items():
+                            merged[code] = row
+                            merged_times[code] = now_ts
                         self._index_cache = merged
+                        self._index_cache_times = merged_times
                     else:
                         self._index_cache = cache
-                    self._index_cache_time = time.time()
+                        self._index_cache_times = {code: now_ts for code in cache}
+                    self._index_cache_time = now_ts
                     return self._index_cache
 
             return self._stale_index_cache_on_error(max_age)

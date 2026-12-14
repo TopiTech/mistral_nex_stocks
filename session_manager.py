@@ -652,6 +652,7 @@ class YFinanceSessionManager:
                 return resp
             finally:
                 deferred_close: Any = None
+                discard_closing = False
                 with self._active_sessions_lock:
                     remaining = self._active_session_counts.get(sid, 0) - 1
                     if remaining > 0:
@@ -661,11 +662,17 @@ class YFinanceSessionManager:
                         self._active_sessions.discard(sid)
                         if sid in self._closing_sessions:
                             deferred_close = self._deferred_close_sessions.pop(sid, None)
+                            discard_closing = True
                 if deferred_close is not None:
                     try:
                         deferred_close.close()
                     except Exception:
                         pass
+                if discard_closing:
+                    # Discard sid while session / deferred_close is still live in this
+                    # frame so CPython cannot reuse its id() for a new session first.
+                    with self._active_sessions_lock:
+                        self._closing_sessions.discard(sid)
 
         session.request = custom_request  # type: ignore[assignment]
         wall_now = time.time()
@@ -726,6 +733,7 @@ class YFinanceSessionManager:
                     kept.append(entry)
                     continue
                 self._closing_sessions.add(sid)
+                self._session_mono_ts.pop(sid, None)
                 to_close.append(entry)
                 removed += 1
         self._all_sessions = kept
@@ -966,6 +974,7 @@ class YFinanceSessionManager:
                         stale_to_close.append((stale_sess, current_epoch, 0.0))
                 if not is_active:
                     self._all_sessions = [e for e in self._all_sessions if e[0] is not stale_sess]
+                    self._session_mono_ts.pop(sid, None)
 
             # Close and remove any stale sessions for other UA indexes to prevent memory leaks.
             # _all_sessions now stores (session, epoch, ts) tuples, so we match on identity.

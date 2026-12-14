@@ -205,10 +205,19 @@ def _history_with_timeout(period_value, interval_value, symbol, market=None):
                 exc,
             )
             raise
-        if is_retriable_http_error(exc):
-            raise
         exc_name = type(exc).__name__
-        if "Timeout" in exc_name or "Connection" in exc_name:
+        if (
+            is_retriable_http_error(exc)
+            or "Timeout" in exc_name
+            or "Connection" in exc_name
+        ):
+            app_state.market.report_circuit_result(
+                "yfinance_history",
+                success=False,
+                symbol=circuit_key,
+                threshold=HISTORY_CIRCUIT_BREAKER_THRESHOLD,
+                open_sec=HISTORY_CIRCUIT_BREAKER_OPEN_SEC,
+            )
             raise
         suppress_yfinance_retry_reset()
         return pd.DataFrame()

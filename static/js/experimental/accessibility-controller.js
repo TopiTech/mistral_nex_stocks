@@ -202,6 +202,14 @@
         }
       }
 
+      const isMetaK =
+        (e.key === "k" || e.key === "K") &&
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey;
+      if (!isMetaK && (e.ctrlKey || e.metaKey || e.altKey)) {
+        return;
+      }
+
       switch (e.key) {
         case "Escape":
           if (

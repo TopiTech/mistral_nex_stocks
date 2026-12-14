@@ -697,7 +697,7 @@ def _cleanup_trend_session() -> None:
 atexit.register(_cleanup_trend_session)
 
 
-class _PinnedTrendResponse:
+class _PinnedTrendResponse(requests.Response):
     """Lightweight requests-compatible response wrapper backed by pinned httpx bytes."""
 
     def __init__(
@@ -709,6 +709,7 @@ class _PinnedTrendResponse:
         content: bytes,
         encoding: str | None = None,
     ) -> None:
+        super().__init__()
         self.status_code = status_code
         self.url = url
         # ``httpx.Headers`` lowercases every name, and a plain ``dict`` of them
@@ -721,19 +722,23 @@ class _PinnedTrendResponse:
         # exposes so both lookups work regardless of the wire spelling
         # (HTTP/1.1 names are case-insensitive per RFC 7230).
         self.headers = CaseInsensitiveDict(headers)
-        self.content = content
+        self._content = content
+        self._content_consumed = True
         self.encoding = encoding or "utf-8"
 
     def raise_for_status(self) -> None:
         if self.status_code >= 400:
-            raise requests.HTTPError(f"HTTP {self.status_code} error for {self.url}")
+            raise requests.HTTPError(
+                f"HTTP {self.status_code} error for {self.url}",
+                response=self,
+            )
 
-    def json(self) -> Any:
-        return json.loads(self.content.decode(self.encoding, errors="replace"))
+    def json(self, **kwargs: Any) -> Any:
+        return json.loads(self.content.decode(self.encoding or "utf-8", errors="replace"), **kwargs)
 
     @property
     def text(self) -> str:
-        return self.content.decode(self.encoding, errors="replace")
+        return self.content.decode(self.encoding or "utf-8", errors="replace")
 
     def close(self) -> None:
         return None

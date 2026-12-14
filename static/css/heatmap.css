@@ -231,6 +231,14 @@
   background: rgba(0, 242, 255, 0.035);
 }
 
+.sector-label-container {
+  position: absolute;
+  inset: 0;
+  container-type: inline-size;
+  pointer-events: none;
+  z-index: 5;
+}
+
 .sector-label {
   position: absolute;
   top: 6px;

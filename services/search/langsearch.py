@@ -8,6 +8,7 @@ from typing import Any
 
 import requests
 from curl_cffi import requests as curl_requests
+from curl_cffi.curl import CURL_WRITEFUNC_ERROR
 from curl_cffi.requests import exceptions as curl_exceptions
 from tenacity import (
     retry,
@@ -108,7 +109,7 @@ def _request_json_post(url, payload, headers, timeout=LANGSEARCH_TIMEOUT):
         body_total += size
         if body_total > _LANGSEARCH_MAX_RESPONSE_BYTES:
             body_exceeded = True
-            return 0  # Abort libcurl write immediately upon exceeding cap.
+            return CURL_WRITEFUNC_ERROR  # Abort libcurl write immediately upon exceeding cap.
         body_chunks.append(bytes(chunk))
         return size
 

@@ -407,7 +407,10 @@
   --z-card: 20;
   --z-tooltip: 1100;
   --z-loading: 1200;
+  --z-detail-drawer: 1250;
   --z-modal: 1300;
+  --z-ai-drawer: 1500;
+  --z-dialog-modal: 1600;
   --z-toast: 20100;
   --z-fullscreen: 20000;
 }

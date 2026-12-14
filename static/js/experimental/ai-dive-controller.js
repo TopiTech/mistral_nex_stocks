@@ -539,6 +539,10 @@
           }）。`;
           container.appendChild(errDiv);
         }
+      } finally {
+        if (newsAbortController === this._newsAbortController) {
+          this._newsAbortController = null;
+        }
       }
     }
 
@@ -786,9 +790,13 @@
           }
         }
       } finally {
+        const isCurrentController = abortController === this._abortController;
+        if (isCurrentController) {
+          this._abortController = null;
+        }
         if (
           startBtn &&
-          abortController === this._abortController &&
+          isCurrentController &&
           this.isCurrentAiDiveSymbol(stock.symbol)
         ) {
           startBtn.disabled = false;

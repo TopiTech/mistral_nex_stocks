@@ -342,7 +342,7 @@ for (const file of listFiles("templates")) {
   }
   // Only values serialized with |tojson are safe inside an inline <script> body.
   const scriptBlocks = Array.from(
-    source.matchAll(/<script\b(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi),
+    source.matchAll(/<script\b(?![^>]*\s+src\s*=)[^>]*>([\s\S]*?)<\/script>/gi),
     (m) => m[1],
   );
   for (const block of scriptBlocks) {
@@ -496,38 +496,41 @@ for (const file of jsFiles) {
     );
   }
   const msgRe = /addEventListener\(\s*["']message["']\s*,\s*([^,)]+)/g;
-  for (const match of source.matchAll(msgRe)) {
-    checks += 1;
-    const matchOffset = match.index ?? 0;
-    const lineNum = source.slice(0, matchOffset).split(/\r?\n/).length;
-    const handler = match[1].trim();
-    let body = "";
-    if (/^[A-Za-z_$][\w$]*$/.test(handler)) {
-      const defMatch = source.match(
-        new RegExp(`(?:const|let|var|function)\\s+${handler}\\b`),
-      );
-      if (defMatch && defMatch.index !== undefined) {
-        const braceIdx = source.indexOf("{", defMatch.index);
+  {
+    const source = cleanSource;
+    for (const match of source.matchAll(msgRe)) {
+      checks += 1;
+      const matchOffset = match.index ?? 0;
+      const lineNum = source.slice(0, matchOffset).split(/\r?\n/).length;
+      const handler = match[1].trim();
+      let body = "";
+      if (/^[A-Za-z_$][\w$]*$/.test(handler)) {
+        const defMatch = source.match(
+          new RegExp(`(?:const|let|var|function)\\s+${handler}\\b`),
+        );
+        if (defMatch && defMatch.index !== undefined) {
+          const braceIdx = source.indexOf("{", defMatch.index);
+          body = extractBalancedFromOffset(source, braceIdx);
+        }
+      } else {
+        const braceIdx = source.indexOf("{", matchOffset);
         body = extractBalancedFromOffset(source, braceIdx);
       }
-    } else {
-      const braceIdx = source.indexOf("{", matchOffset);
-      body = extractBalancedFromOffset(source, braceIdx);
-    }
-    const cleanBody = stripJsComments(body || "");
-    const checksOrigin =
-      /\borigin\b/.test(cleanBody) &&
-      (/(?:!==?|===?)\s*(?:window\.|globalThis\.)?(?:location\.origin|expectedOrigin|selfOrigin|[A-Z_]*ORIGIN)/.test(
-        cleanBody,
-      ) ||
-        /(?:location\.origin|expectedOrigin|[A-Z_]*ORIGIN)\s*(?:!==?|===?)/.test(
+      const cleanBody = stripJsComments(body || "");
+      const checksOrigin =
+        /\borigin\b/.test(cleanBody) &&
+        (/(?:!==?|===?)\s*(?:window\.|globalThis\.)?(?:location\.origin|expectedOrigin|selfOrigin|[A-Z_]*ORIGIN)/.test(
           cleanBody,
         ) ||
-        /\.(?:has|includes)\([^)]*\.origin\b/.test(cleanBody));
-    if (!checksOrigin) {
-      fail(
-        `${file}:${lineNum}: message listener ${handler} without a verified origin comparison`,
-      );
+          /(?:location\.origin|expectedOrigin|[A-Z_]*ORIGIN)\s*(?:!==?|===?)/.test(
+            cleanBody,
+          ) ||
+          /\.(?:has|includes)\([^)]*\.origin\b/.test(cleanBody));
+      if (!checksOrigin) {
+        fail(
+          `${file}:${lineNum}: message listener ${handler} without a verified origin comparison`,
+        );
+      }
     }
   }
 }
@@ -537,14 +540,15 @@ for (const file of jsFiles) {
 // ---------------------------------------------------------------------------
 for (const file of jsFiles.filter((f) => f.startsWith("chrome_extension/"))) {
   const source = read(file);
-  const lines = source.split(/\r?\n/);
+  const cleanSource = stripJsComments(source);
+  const lines = cleanSource.split(/\r?\n/);
   lines.forEach((line, index) => {
     if (!/onMessage\.addListener/.test(line)) return;
     checks += 1;
     const lineOffset = lines.slice(0, index).join("\n").length;
-    const braceIdx = source.indexOf("{", lineOffset);
+    const braceIdx = cleanSource.indexOf("{", lineOffset);
     const extracted =
-      extractBalancedFromOffset(source, braceIdx) ||
+      extractBalancedFromOffset(cleanSource, braceIdx) ||
       lines.slice(index, index + 60).join("\n");
     const cleanWindow = stripJsComments(extracted);
     // Require an actual rejection guard, not merely mentions of `sender` and

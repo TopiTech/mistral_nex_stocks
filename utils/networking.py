@@ -669,10 +669,12 @@ _SocketOption: typing.TypeAlias = (
 
 
 def _is_non_global_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if not addr.is_global:
-        return True
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        return not addr.ipv4_mapped.is_global
+    addresses: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [addr]
+    if isinstance(addr, ipaddress.IPv6Address):
+        addresses.extend(_extract_embedded_ipv4s(addr))
+    for item in addresses:
+        if not item.is_global or item.is_multicast:
+            return True
     return False
 
 

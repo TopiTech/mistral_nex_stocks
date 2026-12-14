@@ -474,6 +474,8 @@ async function refreshBackendPort() {
       setBackendPort(response.port);
       backendVerified =
         typeof response.verified === "boolean" ? response.verified : null;
+    } else {
+      backendVerified = null;
     }
   } catch (e) {
     console.warn("Failed to query backend port:", e);

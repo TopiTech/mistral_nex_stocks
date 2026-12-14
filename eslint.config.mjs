@@ -124,7 +124,7 @@ export default [
         loadPortfolioSnapshot: "readonly",
         loadTrending: "readonly",
         connectSSE: "readonly",
-        sseApiClient: "readonly",
+        sseApiClient: "writable",
         pollingManager: "readonly",
         applyAnalysisResult: "readonly",
         bulkAnalyzeFavorites: "readonly",

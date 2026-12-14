@@ -317,6 +317,8 @@ def api_stocks_stream() -> Any:
                         replay_requires_initial = not sse_event_log.contains(
                             last_event_id, sse_mode
                         )
+                        if not replay_requires_initial:
+                            client_last_seq = last_event_id
                         replay_entries = (
                             []
                             if replay_requires_initial

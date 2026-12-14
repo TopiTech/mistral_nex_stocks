@@ -314,6 +314,15 @@ def invalidate_all_ai_portfolio_caches() -> None:
         ai_portfolio_result_cache.clear()
         ai_portfolio_token_results.clear()
         ai_portfolio_result_provider_sigs.clear()
+        for tok in list(ai_portfolio_token_records):
+            record = ai_portfolio_token_records.get(tok)
+            if record is None:
+                continue
+            fp, delivered = record
+            if not delivered:
+                tok_inflight_key = f"{fp[0]}:{fp[1]}:{fp[2]}" if len(fp) == 3 else ""
+                if not tok_inflight_key or tok_inflight_key not in ai_portfolio_fetch_inflight:
+                    ai_portfolio_token_records[tok] = (fp, True)
 
 
 def _extract_ai_request_token(data: dict[str, Any]) -> str | None:

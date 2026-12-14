@@ -454,6 +454,8 @@ def normalize_history_frame(hist, inplace=False):
             if rename_map:
                 frame = frame.copy() if inplace else frame
                 frame = frame.rename(columns=rename_map)
+        if frame.columns.duplicated().any():
+            frame = frame.loc[:, ~frame.columns.duplicated(keep="last")]
         if "Close" not in frame.columns:
             logger.warning("normalize_history_frame: 'Close' column not found in DataFrame")
             return pd.DataFrame()

@@ -132,6 +132,7 @@ class RealtimeMarketEngine:
         self._pts_fetch_idle = threading.Event()
         self._pts_fetch_idle.set()
         self._registration_tokens: dict[tuple[str, str], object] = {}
+        self._registration_op_lock = threading.RLock()
         self._engine_epoch = 0
 
     def _notify_all_clients(self) -> None:
@@ -311,8 +312,16 @@ class RealtimeMarketEngine:
                 ):
                     return
             existing = self.market_store.get(symbol)
-            self._apply_resolved_volume_locked(existing, payload, inc_vol_f, yf_vol_fallback)
-            self.market_store[symbol] = dict(payload)
+            if not has_price_key and existing is not None:
+                merged_payload = dict(existing)
+                merged_payload.update(payload)
+                self._apply_resolved_volume_locked(
+                    existing, merged_payload, inc_vol_f, yf_vol_fallback
+                )
+                self.market_store[symbol] = merged_payload
+            else:
+                self._apply_resolved_volume_locked(existing, payload, inc_vol_f, yf_vol_fallback)
+                self.market_store[symbol] = dict(payload)
             self._dirty_symbols.add(symbol)
             for pending in self._client_pending.values():
                 pending.add(symbol)
@@ -400,6 +409,15 @@ class RealtimeMarketEngine:
         with self.store_lock:
             if registration is not None and not self._registration_is_current_locked(registration):
                 return
+            if registration is None:
+                scraper = getattr(self, "yahoojp_scraper", None)
+                if (
+                    scraper is not None
+                    and getattr(scraper, "_subscriptions_managed", False)
+                    and hasattr(scraper, "_is_symbol_current")
+                    and not scraper._is_symbol_current(symbol)
+                ):
+                    return
             existing = self.pts_store.get(symbol)
             self._apply_resolved_volume_locked(existing, payload, inc_vol_f, yf_vol_fallback)
             self.pts_store[symbol] = dict(payload)
@@ -528,79 +546,88 @@ class RealtimeMarketEngine:
 
     def register_symbols(self, tv_symbols: list[str], jp_symbols: list[str]) -> None:
         """Register US / Index / ETF symbols for TV and JP symbols for Yahoo JP."""
-        for sym in tv_symbols:
-            self.tv_client.add_symbol(_normalize_tv_symbol(sym))
-        for sym in jp_symbols:
-            # Idempotent like register_symbol(): save_user_stocks() calls this
-            # on every persistence, and re-tokenizing an already registered
-            # symbol invalidated the in-flight PTS fetch from the previous
-            # cycle (its result was dropped on token mismatch) while
-            # submitting another 4-provider fetch chain. Outside the PTS
-            # session that grew the unbounded executor queue every cycle.
-            with self.store_lock:
-                if self._has_registration_locked("jp", sym):
-                    continue
-                registration = self._activate_registration(sym, "jp")
-            self.yahoojp_scraper.add_symbol(sym)
-            if self._pts_cached_payload(sym) is None:
+        pending_bg_fetches: list[tuple[str, tuple[str, str, object, int]]] = []
+        with getattr(self, "_registration_op_lock", None) or nullcontext():
+            for sym in tv_symbols:
+                self.tv_client.add_symbol(_normalize_tv_symbol(sym))
+            for sym in jp_symbols:
+                # Idempotent like register_symbol(): save_user_stocks() calls this
+                # on every persistence, and re-tokenizing an already registered
+                # symbol invalidated the in-flight PTS fetch from the previous
+                # cycle (its result was dropped on token mismatch) while
+                # submitting another 4-provider fetch chain. Outside the PTS
+                # session that grew the unbounded executor queue every cycle.
+                with self.store_lock:
+                    if self._has_registration_locked("jp", sym):
+                        continue
+                    registration = self._activate_registration(sym, "jp")
+                self.yahoojp_scraper.add_symbol(sym)
+                if self._pts_cached_payload(sym) is None:
+                    pending_bg_fetches.append((sym, registration))
+        for sym, registration in pending_bg_fetches:
 
-                def _bg_fetch(
-                    target_sym: str = sym,
-                    current_registration: tuple[str, str, object, int] = registration,
-                ) -> None:
-                    try:
-                        pts_payload = self._fetch_pts_with_fallback(target_sym)
-                        if pts_payload:
-                            self._handle_pts_update(pts_payload, registration=current_registration)
-                    except Exception as e:
-                        logger.debug("Background PTS fetch failed for %s: %s", target_sym, e)
-
-                try:
-                    if self._bg_executor is not None:
-                        self._bg_executor.submit(_bg_fetch)
-                except Exception as exc:
-                    logger.debug(
-                        "Background PTS fetch could not be submitted for %s: %s",
-                        sym,
-                        exc,
-                    )
-
-    def register_symbol(self, symbol: str, market: str) -> None:
-        """Register a single symbol for realtime updates (incremental)."""
-        with self.store_lock:
-            if self._has_registration_locked(market, symbol):
-                return
-            registration = self._activate_registration(symbol, market)
-        if market in ("us", "idx"):
-            self.tv_client.add_symbol(_normalize_tv_symbol(symbol))
-        elif market == "jp":
-            self.yahoojp_scraper.add_symbol(symbol)
-
-            def _priority_fetch(
+            def _bg_fetch(
+                target_sym: str = sym,
                 current_registration: tuple[str, str, object, int] = registration,
             ) -> None:
                 try:
-                    payload = self.yahoojp_scraper._fetch_regular_with_fallback(symbol)
-                    if payload:
-                        self._handle_producer_update(payload, registration=current_registration)
-                    if not self._registration_is_current(current_registration):
-                        return
-                    if is_pts_session() or self._pts_cached_payload(symbol) is None:
-                        pts_payload = self._fetch_pts_with_fallback(symbol)
-                        if pts_payload:
-                            self._handle_pts_update(pts_payload, registration=current_registration)
+                    pts_payload = self._fetch_pts_with_fallback(target_sym)
+                    if pts_payload:
+                        self._handle_pts_update(pts_payload, registration=current_registration)
                 except Exception as e:
-                    logger.debug("Priority fetch failed for %s: %s", symbol, e)
+                    logger.debug("Background PTS fetch failed for %s: %s", target_sym, e)
 
             try:
                 if self._bg_executor is not None:
-                    self._bg_executor.submit(_priority_fetch)
+                    self._bg_executor.submit(_bg_fetch)
             except Exception as exc:
                 logger.debug(
-                    "Priority fetch could not be submitted for %s: %s",
-                    symbol,
+                    "Background PTS fetch could not be submitted for %s: %s",
+                    sym,
                     exc,
                 )
+
+    def register_symbol(self, symbol: str, market: str) -> None:
+        """Register a single symbol for realtime updates (incremental)."""
+        with getattr(self, "_registration_op_lock", None) or nullcontext():
+            with self.store_lock:
+                if self._has_registration_locked(market, symbol):
+                    return
+                registration = self._activate_registration(symbol, market)
+            if market in ("us", "idx"):
+                self.tv_client.add_symbol(_normalize_tv_symbol(symbol))
+            elif market == "jp":
+                self.yahoojp_scraper.add_symbol(symbol)
+
+                def _priority_fetch(
+                    current_registration: tuple[str, str, object, int] = registration,
+                ) -> None:
+                    try:
+                        payload = self.yahoojp_scraper._fetch_regular_with_fallback(symbol)
+                        if payload:
+                            self._handle_producer_update(
+                                payload, registration=current_registration
+                            )
+                        if not self._registration_is_current(current_registration):
+                            return
+                        if is_pts_session() or self._pts_cached_payload(symbol) is None:
+                            pts_payload = self._fetch_pts_with_fallback(symbol)
+                            if pts_payload:
+                                self._handle_pts_update(
+                                    pts_payload, registration=current_registration
+                                )
+                    except Exception as e:
+                        logger.debug("Priority fetch failed for %s: %s", symbol, e)
+
+                try:
+                    if self._bg_executor is not None:
+                        self._bg_executor.submit(_priority_fetch)
+                except Exception as exc:
+                    logger.debug(
+                        "Priority fetch could not be submitted for %s: %s",
+                        symbol,
+                        exc,
+                    )
 
     def unregister_symbol(self, symbol: str, market: str) -> None:
         """Unregister a symbol and purge its stored quote state (incl. PTS).
@@ -611,45 +638,46 @@ class RealtimeMarketEngine:
         Clients registering later never held the symbol in this engine and
         correctly receive no tombstone.
         """
-        self._invalidate_registration(symbol, market)
-        if market in ("us", "idx"):
-            self.tv_client.remove_symbol(_normalize_tv_symbol(symbol))
-        elif market == "jp":
-            self.yahoojp_scraper.remove_symbol(symbol)
-        purge_keys = set(_tv_purge_key_variants(symbol))
-        purged_market_keys: set[str] = set()
-        purged_pts_keys: set[str] = set()
-        with self.store_lock:
-            for key in list(self.market_store):
-                if key in purge_keys:
-                    self.market_store.pop(key, None)
-                    self.previous_store.pop(key, None)
-                    self._dirty_symbols.discard(key)
-                    purged_market_keys.add(key)
-                    for client_state in self._client_states.values():
-                        client_state.pop(key, None)
-                    for client_pending in self._client_pending.values():
-                        client_pending.discard(key)
-            for pkey in purge_keys:
-                if pkey in self.pts_store:
-                    purged_pts_keys.add(pkey)
-                self.pts_store.pop(pkey, None)
-                self.previous_pts_store.pop(pkey, None)
-                self._dirty_pts_symbols.discard(pkey)
-                for client_state in self._client_pts_states.values():
-                    client_state.pop(pkey, None)
-                for client_pending in self._client_pts_pending.values():
-                    client_pending.discard(pkey)
-            if purged_market_keys:
-                for cid in self._client_states:
-                    self._removed_market_keys.setdefault(cid, set()).update(
-                        purged_market_keys
-                    )
-            if purged_pts_keys:
-                for cid in self._client_pts_states:
-                    self._removed_pts_keys.setdefault(cid, set()).update(purged_pts_keys)
-        if purged_market_keys or purged_pts_keys:
-            self._notify_all_clients()
+        with getattr(self, "_registration_op_lock", None) or nullcontext():
+            self._invalidate_registration(symbol, market)
+            if market in ("us", "idx"):
+                self.tv_client.remove_symbol(_normalize_tv_symbol(symbol))
+            elif market == "jp":
+                self.yahoojp_scraper.remove_symbol(symbol)
+            purge_keys = set(_tv_purge_key_variants(symbol))
+            purged_market_keys: set[str] = set()
+            purged_pts_keys: set[str] = set()
+            with self.store_lock:
+                for key in list(self.market_store):
+                    if key in purge_keys:
+                        self.market_store.pop(key, None)
+                        self.previous_store.pop(key, None)
+                        self._dirty_symbols.discard(key)
+                        purged_market_keys.add(key)
+                        for client_state in self._client_states.values():
+                            client_state.pop(key, None)
+                        for client_pending in self._client_pending.values():
+                            client_pending.discard(key)
+                for pkey in purge_keys:
+                    if pkey in self.pts_store:
+                        purged_pts_keys.add(pkey)
+                    self.pts_store.pop(pkey, None)
+                    self.previous_pts_store.pop(pkey, None)
+                    self._dirty_pts_symbols.discard(pkey)
+                    for client_state in self._client_pts_states.values():
+                        client_state.pop(pkey, None)
+                    for client_pending in self._client_pts_pending.values():
+                        client_pending.discard(pkey)
+                if purged_market_keys:
+                    for cid in self._client_states:
+                        self._removed_market_keys.setdefault(cid, set()).update(
+                            purged_market_keys
+                        )
+                if purged_pts_keys:
+                    for cid in self._client_pts_states:
+                        self._removed_pts_keys.setdefault(cid, set()).update(purged_pts_keys)
+            if purged_market_keys or purged_pts_keys:
+                self._notify_all_clients()
 
     def _drain_removed_tombstones_locked(
         self,
@@ -964,15 +992,19 @@ class RealtimeMarketEngine:
                         if store_lock is not None:
                             with store_lock:
                                 reg_tokens = getattr(self, "_registration_tokens", None)
-                                reg_token = (
-                                    reg_tokens.get(("jp", sym))
-                                    if isinstance(reg_tokens, dict)
-                                    else None
-                                )
+                                reg_alias = sym
+                                reg_token = None
+                                if isinstance(reg_tokens, dict):
+                                    for alias in self._jp_alias_keys(sym):
+                                        tok = reg_tokens.get(("jp", alias))
+                                        if tok is not None:
+                                            reg_alias = alias
+                                            reg_token = tok
+                                            break
                                 if reg_token is not None:
                                     pts_registration = (
                                         "jp",
-                                        sym,
+                                        reg_alias,
                                         reg_token,
                                         getattr(self, "_engine_epoch", 0),
                                     )

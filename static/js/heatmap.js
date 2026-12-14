@@ -643,11 +643,14 @@ document.addEventListener("DOMContentLoaded", () => {
     group.style.height = `${(height / TREEMAP_SIZE) * 100}%`;
 
     if (width > 85 && height > 55) {
+      const labelWrap = document.createElement("div");
+      labelWrap.className = "sector-label-container";
       const label = document.createElement("div");
       label.className = "sector-label";
       label.textContent = sector.name;
       label.title = `${sector.name} (${sector.stocks.length}銘柄)`;
-      group.appendChild(label);
+      labelWrap.appendChild(label);
+      group.appendChild(labelWrap);
     }
 
     els.canvas.appendChild(group);

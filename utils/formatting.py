@@ -1,3 +1,4 @@
+import re
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -20,9 +21,10 @@ def _parse_datetime_to_utc(value):
     # date such as "20260701" (YYYYMMDD, 8 digits) is not a timestamp and must
     # not be silently misparsed as seconds-since-epoch (which would yield a
     # 1970s date). Real epoch values in this app's date range have >= 9 digits.
-    if text.isdigit() and len(text) >= 9:
+    if re.fullmatch(r"\d{9,16}(?:\.\d+)?", text):
         try:
-            ts_val = int(text) / 1000.0 if len(text) >= 13 else float(text)
+            int_part = text.split(".", 1)[0]
+            ts_val = float(text) / 1000.0 if len(int_part) >= 13 else float(text)
             return datetime.fromtimestamp(ts_val, UTC)
         except (ValueError, OverflowError, OSError):
             pass

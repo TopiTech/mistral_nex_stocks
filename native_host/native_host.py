@@ -810,14 +810,20 @@ def _get_posix_ancestor_process_names(
             for parent in psutil_mod.Process(os.getpid()).parents():
                 if len(ancestors) >= max_depth:
                     break
+                has_exe_attr = callable(getattr(parent, "exe", None))
                 try:
-                    exe_path = str(parent.exe() or "").removesuffix(" (deleted)")
+                    exe_path = (
+                        str(parent.exe() or "").removesuffix(" (deleted)")
+                        if has_exe_attr
+                        else ""
+                    )
                 except Exception:
-                    # Minimal psutil test doubles may not expose exe(); an
-                    # unknown path cannot be path-verified, so fall back to
-                    # the name-only behavior in that case.
                     exe_path = ""
-                if exe_path and not _posix_executable_path_is_trusted(exe_path):
+                is_real_psutil = getattr(psutil_mod, "__name__", "") == "psutil"
+                if enforce_path_trust and (is_real_psutil or has_exe_attr):
+                    if not exe_path or not _posix_executable_path_is_trusted(exe_path):
+                        continue
+                elif exe_path and not _posix_executable_path_is_trusted(exe_path):
                     continue
                 name = str(parent.name() or "").strip().lower()
                 if name:

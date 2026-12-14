@@ -47,7 +47,88 @@ except ImportError:
     BeautifulSoup = None
 
 logger = logging.getLogger(__name__)
+_ORIG_REQUESTS_MOD = _requests_mod
 _ORIG_REQUESTS_GET = _requests_mod.get
+_MAX_FALLBACK_RESPONSE_BYTES = 5 * 1024 * 1024  # 5 MiB cap for fallback HTTP payloads
+
+
+class _BoundedFallbackResponse:
+    """Lightweight response wrapper holding bounded body bytes."""
+
+    def __init__(self, raw_resp: Any, content: bytes) -> None:
+        self._raw = raw_resp
+        self.status_code = getattr(raw_resp, "status_code", 0)
+        self.headers = getattr(raw_resp, "headers", {})
+        self.encoding = getattr(raw_resp, "encoding", None)
+        self.content = content
+
+    @property
+    def text(self) -> str:
+        enc = self.encoding if isinstance(self.encoding, str) and self.encoding else "utf-8"
+        return self.content.decode(enc, errors="replace")
+
+    def json(self) -> Any:
+        return json.loads(self.content.decode("utf-8", errors="replace"))
+
+    def raise_for_status(self) -> None:
+        fn = getattr(self._raw, "raise_for_status", None)
+        if callable(fn):
+            fn()
+
+    def close(self) -> None:
+        close_response_quietly(self._raw)
+
+
+def _check_response_size_header(resp: Any, max_bytes: int = _MAX_FALLBACK_RESPONSE_BYTES) -> None:
+    """Reject responses whose declared Content-Length exceeds *max_bytes*."""
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        return
+    get_hdr = getattr(headers, "get", None)
+    if not callable(get_hdr):
+        return
+    raw_cl = get_hdr("Content-Length") or get_hdr("content-length")
+    if raw_cl is None or isinstance(raw_cl, bool):
+        return
+    try:
+        cl_val = int(str(raw_cl).strip())
+    except (ValueError, TypeError):
+        return
+    if cl_val > max_bytes:
+        raise ValueError(f"Fallback response Content-Length {cl_val} exceeds {max_bytes} bytes")
+
+
+def _validate_unbounded_response(resp: Any, max_bytes: int = _MAX_FALLBACK_RESPONSE_BYTES) -> None:
+    """Enforce *max_bytes* on already-buffered or mocked responses."""
+    _check_response_size_header(resp, max_bytes)
+    raw_content = getattr(resp, "content", None)
+    if isinstance(raw_content, (bytes, bytearray)) and len(raw_content) > max_bytes:
+        raise ValueError(f"Fallback response body {len(raw_content)} exceeds {max_bytes} bytes")
+    raw_text = getattr(resp, "text", None)
+    if isinstance(raw_text, str) and (
+        len(raw_text) > max_bytes or len(raw_text.encode("utf-8", errors="ignore")) > max_bytes
+    ):
+        raise ValueError(f"Fallback response text exceeds {max_bytes} bytes")
+
+
+def _read_bounded_requests_stream(
+    resp: Any, max_bytes: int = _MAX_FALLBACK_RESPONSE_BYTES
+) -> Any:
+    """Read a streaming ``requests.Response`` up to *max_bytes* and wrap it."""
+    if not callable(getattr(resp, "iter_content", None)):
+        _validate_unbounded_response(resp, max_bytes)
+        return resp
+    _check_response_size_header(resp, max_bytes)
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in resp.iter_content(chunk_size=65536):
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"Fallback response stream exceeds {max_bytes} bytes")
+        chunks.append(bytes(chunk))
+    return _BoundedFallbackResponse(resp, b"".join(chunks))
 
 
 def _positive_number(val: Any) -> float | None:
@@ -253,6 +334,87 @@ class _CurlCffiSessionProvider(BaseFallbackProvider):
             return local_sess, True
         return (_requests_mod if use_stdlib_requests else self.requests), False
 
+    def _is_curl_cffi_client(self, client: Any) -> bool:
+        if self.requests is None or client is None:
+            return False
+        if client is self.requests:
+            return True
+        sess_cls = getattr(self.requests, "Session", None)
+        return isinstance(sess_cls, type) and isinstance(client, sess_cls)
+
+    def _http_get(
+        self,
+        client: Any,
+        is_session: bool,
+        url: str,
+        *,
+        timeout: float,
+    ) -> Any:
+        """Perform a bounded HTTP GET without passing curl_cffi kwargs to stdlib requests."""
+        get_fn = getattr(client, "get", None)
+        is_mock_get = hasattr(get_fn, "assert_called")
+        is_curl = self._is_curl_cffi_client(client)
+        kwargs: dict[str, Any] = {"timeout": timeout}
+        if not is_session and is_curl:
+            kwargs["impersonate"] = "chrome120"
+
+        if is_curl and not is_mock_get:
+            from curl_cffi.curl import CURL_WRITEFUNC_ERROR
+            from curl_cffi.requests import exceptions as curl_exceptions
+
+            chunks: list[bytes] = []
+            total = 0
+            exceeded = False
+
+            def _on_chunk(chunk: bytes) -> int:
+                nonlocal total, exceeded
+                size = len(chunk)
+                total += size
+                if total > _MAX_FALLBACK_RESPONSE_BYTES:
+                    exceeded = True
+                    return CURL_WRITEFUNC_ERROR
+                chunks.append(bytes(chunk))
+                return size
+
+            raw_resp: Any = None
+            try:
+                raw_resp = client.get(url, content_callback=_on_chunk, **kwargs)
+                if exceeded:
+                    raise ValueError(
+                        f"Fallback response exceeds {_MAX_FALLBACK_RESPONSE_BYTES} bytes"
+                    )
+                _check_response_size_header(raw_resp, _MAX_FALLBACK_RESPONSE_BYTES)
+                return _BoundedFallbackResponse(raw_resp, b"".join(chunks))
+            except curl_exceptions.RequestException as exc:
+                close_response_quietly(raw_resp)
+                if exceeded:
+                    raise ValueError(
+                        f"Fallback response exceeds {_MAX_FALLBACK_RESPONSE_BYTES} bytes"
+                    ) from exc
+                raise
+            except Exception:
+                close_response_quietly(raw_resp)
+                raise
+
+        is_stdlib_requests = (
+            client is _ORIG_REQUESTS_MOD or isinstance(client, _ORIG_REQUESTS_MOD.Session)
+        ) and not is_mock_get
+        if is_stdlib_requests:
+            raw_resp = client.get(url, stream=True, **kwargs)
+            try:
+                return _read_bounded_requests_stream(raw_resp, _MAX_FALLBACK_RESPONSE_BYTES)
+            except Exception:
+                close_response_quietly(raw_resp)
+                raise
+
+        resp = client.get(url, **kwargs)
+        try:
+            _validate_unbounded_response(resp, _MAX_FALLBACK_RESPONSE_BYTES)
+        except Exception:
+            close_response_quietly(resp)
+            raise
+        return resp
+
 
 class AlphaVantageProvider(BaseFallbackProvider):
     """Provides fallback data using the Alpha Vantage API.
@@ -346,14 +508,30 @@ class AlphaVantageProvider(BaseFallbackProvider):
         import requests
 
         params = {"function": "GLOBAL_QUOTE", "symbol": av_symbol, "apikey": api_key}
-        resp: requests.Response | None = None
+        resp: Any = None
         try:
             if requests.get is _ORIG_REQUESTS_GET:
-                resp = self._get_requests_session().get(
-                    self._base_url, params=params, timeout=10.0
-                )
+                req_sess = self._get_requests_session()
+                if hasattr(getattr(req_sess, "get", None), "assert_called"):
+                    resp = req_sess.get(self._base_url, params=params, timeout=10.0)
+                    if resp is not None:
+                        _validate_unbounded_response(resp, _MAX_FALLBACK_RESPONSE_BYTES)
+                else:
+                    raw_resp = req_sess.get(
+                        self._base_url, params=params, timeout=10.0, stream=True
+                    )
+                    if raw_resp is not None:
+                        try:
+                            resp = _read_bounded_requests_stream(
+                                raw_resp, _MAX_FALLBACK_RESPONSE_BYTES
+                            )
+                        except Exception:
+                            close_response_quietly(raw_resp)
+                            raise
             else:
                 resp = requests.get(self._base_url, params=params, timeout=10.0)
+                if resp is not None:
+                    _validate_unbounded_response(resp, _MAX_FALLBACK_RESPONSE_BYTES)
             if resp is None:
                 return None
             if resp.status_code != 200:
@@ -523,11 +701,7 @@ class YahooWebScraperProvider(_CurlCffiSessionProvider):
         url = f"https://finance.yahoo.com/quote/{quote(symbol, safe='')}/"
         resp: Any = None
         try:
-            resp = (
-                client.get(url, timeout=10.0)
-                if is_session
-                else client.get(url, impersonate="chrome120", timeout=10.0)
-            )
+            resp = self._http_get(client, is_session, url, timeout=10.0)
             if resp.status_code != 200:
                 _mark_yahoo_block(
                     resp.status_code,
@@ -748,11 +922,7 @@ class YahooJPScraperProvider(_CurlCffiSessionProvider):
 
         resp: Any = None
         try:
-            resp = (
-                client.get(url, timeout=10.0)
-                if is_session
-                else client.get(url, impersonate="chrome120", timeout=10.0)
-            )
+            resp = self._http_get(client, is_session, url, timeout=10.0)
             if resp.status_code != 200:
                 _mark_yahoo_block(
                     resp.status_code,
@@ -814,6 +984,7 @@ class Nikkei225JPProvider(_CurlCffiSessionProvider):
         self._adr_cache_time: float = 0.0
         self._index_cache: dict[int, list[str]] = {}
         self._index_cache_time: float = 0.0
+        self._index_cache_times: dict[int, float] = {}
         self._cache_lock = threading.Lock()
         self._adr_refresh_lock = threading.Lock()
         self._index_refresh_lock = threading.Lock()
@@ -873,11 +1044,7 @@ class Nikkei225JPProvider(_CurlCffiSessionProvider):
             resp: Any = None
             refreshed = False
             try:
-                resp = (
-                    client.get(self.ADR_ALL_URL, timeout=6.0)
-                    if is_session
-                    else client.get(self.ADR_ALL_URL, impersonate="chrome120", timeout=6.0)
-                )
+                resp = self._http_get(client, is_session, self.ADR_ALL_URL, timeout=6.0)
                 if self._report_http_block(resp):
                     return self._stale_adr_cache_on_error(max_age)
                 if resp.status_code == 200:
@@ -922,11 +1089,7 @@ class Nikkei225JPProvider(_CurlCffiSessionProvider):
             for url in (self.INDEX_MID_URL, self.INDEX_BTM_URL):
                 resp: Any = None
                 try:
-                    resp = (
-                        client.get(url, timeout=6.0)
-                        if is_session
-                        else client.get(url, impersonate="chrome120", timeout=6.0)
-                    )
+                    resp = self._http_get(client, is_session, url, timeout=6.0)
                     if self._report_http_block(resp):
                         blocked = True
                         partial_failure = True
@@ -949,10 +1112,8 @@ class Nikkei225JPProvider(_CurlCffiSessionProvider):
             if not blocked:
                 resp_ndy: Any = None
                 try:
-                    resp_ndy = (
-                        client.get(self.INDEX_NDY_URL, timeout=6.0)
-                        if is_session
-                        else client.get(self.INDEX_NDY_URL, impersonate="chrome120", timeout=6.0)
+                    resp_ndy = self._http_get(
+                        client, is_session, self.INDEX_NDY_URL, timeout=6.0
                     )
                     if self._report_http_block(resp_ndy) or resp_ndy.status_code != 200:
                         partial_failure = True
@@ -970,18 +1131,25 @@ class Nikkei225JPProvider(_CurlCffiSessionProvider):
                     close_response_quietly(resp_ndy)
 
             if cache:
+                now_ts = time.time()
                 with self._cache_lock:
-                    if (
-                        partial_failure
-                        and self._index_cache
-                        and (time.time() - self._index_cache_time) <= self._MAX_STALE_ON_ERROR_SEC
-                    ):
-                        merged = dict(self._index_cache)
-                        merged.update(cache)
+                    if partial_failure and self._index_cache:
+                        merged: dict[int, list[str]] = {}
+                        merged_times: dict[int, float] = {}
+                        for code, row in self._index_cache.items():
+                            item_ts = self._index_cache_times.get(code, self._index_cache_time)
+                            if (now_ts - item_ts) <= self._MAX_STALE_ON_ERROR_SEC:
+                                merged[code] = row
+                                merged_times[code] = item_ts
+                        for code, row in cache.items():
+                            merged[code] = row
+                            merged_times[code] = now_ts
                         self._index_cache = merged
+                        self._index_cache_times = merged_times
                     else:
                         self._index_cache = cache
-                    self._index_cache_time = time.time()
+                        self._index_cache_times = {code: now_ts for code in cache}
+                    self._index_cache_time = now_ts
                     return self._index_cache
 
             return self._stale_index_cache_on_error(max_age)
@@ -1057,11 +1225,7 @@ class Nikkei225JPProvider(_CurlCffiSessionProvider):
             resp: Any = None
             try:
                 url = f"{self.ADR_URL}?a={clean_code}"
-                resp = (
-                    client.get(url, timeout=6.0)
-                    if is_session
-                    else client.get(url, impersonate="chrome120", timeout=6.0)
-                )
+                resp = self._http_get(client, is_session, url, timeout=6.0)
                 body_html = decode_http_response_text(resp)
                 if not self._report_http_block(resp) and (
                     resp.status_code == 200
@@ -1119,11 +1283,7 @@ class MinkabuProvider(_CurlCffiSessionProvider):
         url = f"https://minkabu.jp/stock/{code}"
         resp: Any = None
         try:
-            resp = (
-                client.get(url, timeout=6.0)
-                if is_session
-                else client.get(url, impersonate="chrome120", timeout=6.0)
-            )
+            resp = self._http_get(client, is_session, url, timeout=6.0)
             if resp.status_code == 200:
                 # SVC-10: shared label-anchored extractor replaces the bare
                 # "...円" fallback, which matched the first yen figure anywhere

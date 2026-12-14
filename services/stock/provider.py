@@ -423,10 +423,24 @@ class YFinanceProvider(BaseStockProvider):
             # failure before this was consolidated).
             if _is_yfinance_rate_limit_error(exc):
                 raise
-            if is_retriable_http_error(exc):
-                raise
             exc_name = type(exc).__name__
-            if "Timeout" in exc_name or "Connection" in exc_name:
+            if (
+                is_retriable_http_error(exc)
+                or "Timeout" in exc_name
+                or "Connection" in exc_name
+            ):
+                from constants import (
+                    HISTORY_CIRCUIT_BREAKER_OPEN_SEC,
+                    HISTORY_CIRCUIT_BREAKER_THRESHOLD,
+                )
+
+                m_state.report_circuit_result(
+                    "yfinance_history",
+                    success=False,
+                    symbol=circuit_key,
+                    threshold=HISTORY_CIRCUIT_BREAKER_THRESHOLD,
+                    open_sec=HISTORY_CIRCUIT_BREAKER_OPEN_SEC,
+                )
                 raise
             suppress_yfinance_retry_reset()
             return pd.DataFrame()
@@ -617,6 +631,7 @@ class YFinanceProvider(BaseStockProvider):
             or sym_upper in ("^N225", "^TOPX", "N225", "TOPX")
         )
         tz_str = "Asia/Tokyo" if is_jp else "America/New_York"
+        local_tz: ZoneInfo | None = None
         try:
             local_tz = ZoneInfo(tz_str)
             dt = (
@@ -625,6 +640,7 @@ class YFinanceProvider(BaseStockProvider):
                 else datetime.now(local_tz)
             )
         except (ValueError, KeyError, OSError, OverflowError):
+            local_tz = None
             try:
                 dt = (
                     datetime.fromtimestamp(market_time_sec, tz=UTC)
@@ -653,8 +669,15 @@ class YFinanceProvider(BaseStockProvider):
             new_idx = date_str
 
         last_idx = df.index[-1]
+        if local_tz is not None and getattr(last_idx, "tzinfo", None) is not None:
+            try:
+                last_dt = last_idx.astimezone(local_tz)
+            except Exception:
+                last_dt = last_idx
+        else:
+            last_dt = last_idx
         last_date_str = (
-            last_idx.strftime("%Y-%m-%d") if hasattr(last_idx, "strftime") else str(last_idx)
+            last_dt.strftime("%Y-%m-%d") if hasattr(last_dt, "strftime") else str(last_dt)
         )
 
         row_data = {
@@ -1094,11 +1117,15 @@ class YFinanceProvider(BaseStockProvider):
         sym_upper = symbol.upper()
         if sym_upper.endswith(".T"):
             return "JPY"
-        if sym_upper.endswith("=X") and len(sym_upper) >= 8:
-            return sym_upper[-5:-2]
+        if sym_upper.endswith("=X"):
+            if len(sym_upper) >= 8:
+                return sym_upper[-5:-2]
+            if len(sym_upper) == 5:
+                return sym_upper[:-2]
 
         INDEX_CURRENCY_MAP = {
             "^N225": "JPY",
+            "^TOPX": "JPY",
             "^KS11": "KRW",
             "^HSI": "HKD",
             "^FTSE": "GBP",
@@ -1111,6 +1138,8 @@ class YFinanceProvider(BaseStockProvider):
 
         if sym_upper.startswith("^"):
             return "USD"
+        if is_jp_stock_code(sym_upper):
+            return "JPY"
         if "." not in sym_upper:
             return "USD"
         return None
@@ -1626,7 +1655,10 @@ class YFinanceProvider(BaseStockProvider):
                     cleaned = raw_url.strip()
                     if not cleaned or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
                         return ""
-                    parsed = urlparse(cleaned)
+                    try:
+                        parsed = urlparse(cleaned)
+                    except ValueError:
+                        return ""
                     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
                         return ""
                     return cleaned

@@ -436,6 +436,12 @@
       // 2. Starfield Particles
       this.renderStarfield(ctx, animTime);
 
+      // Assign orbits before rendering tracks so _hasPortfolioHoldings is current.
+      const assigned = this.assignOrbits(
+        stateData.stockList,
+        stateData.selectedSymbol,
+      );
+
       // 3. Concentric Orbital Tracks & Gravitational Grid
       this.renderOrbitTracks(ctx, animTime);
 
@@ -450,10 +456,6 @@
       }
 
       // 5. Orbital & Center Nodes
-      const assigned = this.assignOrbits(
-        stateData.stockList,
-        stateData.selectedSymbol,
-      );
       this.updateAndRenderNodes(ctx, assigned, stateData, dt, animTime);
 
       // 6. Constellation Connecting Lines
@@ -698,10 +700,11 @@
               const rDataB = this.nodeRenderData.get(list[j].symbol);
               if (!rDataA || !rDataB) continue;
 
-              let diff = rDataB.angle - rDataA.angle;
-              // Normalize angle diff to [-PI, PI]
-              while (diff < -Math.PI) diff += Math.PI * 2;
-              while (diff > Math.PI) diff -= Math.PI * 2;
+              const twoPi = Math.PI * 2;
+              let diff = (rDataB.angle - rDataA.angle) % twoPi;
+              // Normalize angle diff to [-PI, PI] in O(1)
+              if (diff < -Math.PI) diff += twoPi;
+              else if (diff > Math.PI) diff -= twoPi;
 
               if (Math.abs(diff) < minAngleSpacing) {
                 const push = (minAngleSpacing - Math.abs(diff)) * 0.5;
@@ -750,7 +753,9 @@
                 ? 0.8
                 : 0.5);
           if (!stateData.paused && !stateData.reducedMotion) {
-            renderData.angle += dt * orbitSpeed;
+            const twoPi = Math.PI * 2;
+            renderData.angle =
+              (((renderData.angle + dt * orbitSpeed) % twoPi) + twoPi) % twoPi;
           }
 
           const r = stock.targetRadius || this.radii.middle;

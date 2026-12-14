@@ -408,10 +408,13 @@ def fetch_stocks_batch(
                 RequestException,
                 ValueError,
                 TypeError,
+                KeyError,
+                IndexError,
                 OSError,
                 AttributeError,
                 RuntimeError,
                 YFRateLimitError,
+                YFTickerMissingError,
             ) as exc:
                 logger.warning("Parallel fallback fetch failed for %s: %s", sym_key[0], exc)
                 results_map[sym_key] = _invalid_tuple_if_applicable(sym_key[0], exc)
@@ -458,7 +461,12 @@ def fetch_index_data(key: str, symbol: str) -> tuple[str, dict[str, Any]] | None
 
         price = float(last_row["Close"])
         prev_close_val = float(prev_close)
-        if not math.isfinite(price) or price <= 0 or not math.isfinite(prev_close_val):
+        if (
+            not math.isfinite(price)
+            or price <= 0
+            or not math.isfinite(prev_close_val)
+            or prev_close_val <= 0
+        ):
             return None
         change = price - prev_close_val
         pct = (change / prev_close_val * 100) if prev_close_val else 0.0

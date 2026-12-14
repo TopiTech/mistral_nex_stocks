@@ -453,6 +453,10 @@ class TradingViewWSClient:
                                     ws.send(hs_msg)
                                 except Exception as exc:
                                     logger.debug("Failed sending WS handshake frame: %s", exc)
+                                    try:
+                                        ws.close()
+                                    except Exception:
+                                        pass
                                     return
                         with self._lifecycle_lock:
                             if not (self.running and epoch == self._worker_epoch):

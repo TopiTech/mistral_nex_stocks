@@ -97,7 +97,10 @@ def _build_sse_diff(
     """Compute the diff between the previous and current market snapshots."""
     diff: dict[str, list[dict[str, Any]]] = {"us": [], "jp": [], "idx": []}
     for market in ("us", "jp", "idx"):
-        current_list = new_stocks.get(market, [])
+        raw_list = new_stocks.get(market, [])
+        current_list = raw_list if isinstance(raw_list, list) else []
+        raw_prev_market = prev_map.get(market, {})
+        prev_market_map = raw_prev_market if isinstance(raw_prev_market, dict) else {}
         current_map: dict[str, dict[str, Any]] = {}
         for item in current_list:
             if not isinstance(item, dict):
@@ -107,7 +110,7 @@ def _build_sse_diff(
                 continue
             safe_item = _strip_portfolio_fields(item)
             current_map[sym] = safe_item
-            prev_item = prev_map.get(market, {}).get(sym)
+            prev_item = prev_market_map.get(sym)
             if prev_item is None:
                 diff[market].append(safe_item)
             else:
@@ -116,7 +119,7 @@ def _build_sse_diff(
                 curr_ts = safe_item.get("snapshot_ts_ms") or 0
                 if curr_ts != prev_ts or safe_item != prev_safe_item:
                     diff[market].append(safe_item)
-        for sym in prev_map.get(market, {}):
+        for sym in prev_market_map:
             if sym not in current_map:
                 diff[market].append({"symbol": sym, "_removed": True})
     if new_indices is not None:
@@ -252,7 +255,8 @@ def _raw_announce_current_market_state() -> None:
 
         new_prev: dict[str, dict[str, Any]] = {}
         for market in ("us", "jp", "idx"):
-            current_list = stocks.get(market, [])
+            raw_list = stocks.get(market, [])
+            current_list = raw_list if isinstance(raw_list, list) else []
             new_prev[market] = {}
             for item in current_list:
                 if isinstance(item, dict) and item.get("symbol"):

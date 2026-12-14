@@ -272,7 +272,10 @@ function initVisibilityHandler() {
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) return;
     const activeSource =
-      sseState.stockEventSource || sseApiClient.currentEventSource;
+      sseState.stockEventSource ||
+      (typeof sseApiClient !== "undefined" && sseApiClient
+        ? sseApiClient.currentEventSource
+        : null);
     const connectingState =
       typeof EventSource !== "undefined" ? EventSource.CONNECTING : 0;
     const openState = typeof EventSource !== "undefined" ? EventSource.OPEN : 1;
@@ -309,10 +312,12 @@ function initVisibilityHandler() {
     if (activeSource && activeSource.readyState === openState) return;
     fetchInitialStocks();
     const isAlreadyResumingOrActive =
-      (typeof sseApiClient.hasActiveSSE === "function" &&
-        sseApiClient.hasActiveSSE()) ||
-      Boolean(sseApiClient.isConnecting) ||
-      sseApiClient.ssePendingReconnectTimeout !== null ||
+      (typeof sseApiClient !== "undefined" &&
+        sseApiClient &&
+        ((typeof sseApiClient.hasActiveSSE === "function" &&
+          sseApiClient.hasActiveSSE()) ||
+          Boolean(sseApiClient.isConnecting) ||
+          sseApiClient.ssePendingReconnectTimeout !== null)) ||
       Boolean(
         activeSource &&
         (activeSource.readyState === openState ||
@@ -322,8 +327,13 @@ function initVisibilityHandler() {
     if (!activeSource || activeSource.readyState === closedState) {
       // api_client.js only *resumes* a paused stream; a fully disconnected
       // stream (e.g. max reconnect attempts reached while hidden) needs an
-      // explicit restart. Mode 0 (disabled) stays on background polling.
-      if (typeof getSseMode === "function" && getSseMode() !== 0) {
+      // explicit restart. Mode 0 (disabled) and terminalized streams stay on
+      // background polling.
+      if (
+        !sseState?.realtimeTerminalized &&
+        typeof getSseMode === "function" &&
+        getSseMode() !== 0
+      ) {
         connectSSE();
       }
     }
@@ -351,8 +361,28 @@ function handleUrlSearchParam() {
   handleUrlSearchParam._generation = deepLinkGeneration;
   let attempts = 0;
   let fallbackSearchTriggered = false;
+  let retryTimerId = null;
+  const cancelDeepLinkSearch = () => {
+    if (handleUrlSearchParam._generation === deepLinkGeneration) {
+      handleUrlSearchParam._generation += 1;
+    }
+    if (retryTimerId !== null) {
+      clearTimeout(retryTimerId);
+      retryTimerId = null;
+    }
+  };
+  if (
+    typeof window !== "undefined" &&
+    typeof window.addEventListener === "function"
+  ) {
+    window.addEventListener("pagehide", cancelDeepLinkSearch, { once: true });
+  }
+  if (searchInput && typeof searchInput.addEventListener === "function") {
+    searchInput.addEventListener("input", cancelDeepLinkSearch, { once: true });
+  }
   const openRequestedCard = () => {
     if (handleUrlSearchParam._generation !== deepLinkGeneration) return;
+    retryTimerId = null;
     attempts += 1;
     const normalizedQ = qParam.trim().toUpperCase();
     const resolveForMarket = (market) => {
@@ -387,12 +417,16 @@ function handleUrlSearchParam() {
             searchInput.dispatchEvent(new window.Event("searchresultschange"));
           }
         }
+        if (typeof window !== "undefined") {
+          window.abortActiveSearch?.();
+        }
         // The inline detail-panel is permanently hidden by CSS
         // (.detail-panel { display:none !important }); the detail drawer is
         // the real detail UI, so deep links must open the drawer — same path
         // as card clicks and the expand button.
         openStockDetailDrawer(getLatestStockForDrawer(stock, wrapper), wrapper);
         wrapper.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        cancelDeepLinkSearch();
         return;
       }
     }
@@ -400,9 +434,14 @@ function handleUrlSearchParam() {
       fallbackSearchTriggered = true;
       searchStocks();
     }
-    if (attempts < 40) setTimeout(openRequestedCard, 250);
+    if (
+      attempts < 40 &&
+      handleUrlSearchParam._generation === deepLinkGeneration
+    ) {
+      retryTimerId = setTimeout(openRequestedCard, 250);
+    }
   };
-  setTimeout(openRequestedCard, 600);
+  retryTimerId = setTimeout(openRequestedCard, 600);
 }
 
 /** Main initialization - called once on DOMContentLoaded */

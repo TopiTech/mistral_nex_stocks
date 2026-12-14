@@ -778,74 +778,76 @@ def save_config(
                     except OSError:
                         pass
 
-        tmp_file = config_store.CONFIG_FILE.with_suffix(
-            config_store.CONFIG_FILE.suffix + f".{uuid.uuid4().hex}.tmp"
-        )
         lock_file = config_store.CONFIG_FILE.with_suffix(
             config_store.CONFIG_FILE.suffix + ".lock"
         )
 
         written_key: tuple[int, int] | None = None
-        try:
-            # Windowsでのファイルアクセス競合対策（リトライロジック + プラットフォーム別ファイルロック）
-            # Unix: fcntl.flock, Windows: msvcrt.locking
-            max_retries = 5
-            for attempt in range(max_retries):
+        # Windowsでのファイルアクセス競合対策（リトライロジック + プラットフォーム別ファイルロック）
+        # Unix: fcntl.flock, Windows: msvcrt.locking
+        max_retries = 5
+        for attempt in range(max_retries):
+            # Generate a fresh temp path per attempt and clean it up in a per-attempt
+            # finally block so a transient PermissionError on os.replace() never leaves
+            # the temp file behind to collide with O_CREAT | O_EXCL on retry.
+            tmp_file = config_store.CONFIG_FILE.with_suffix(
+                config_store.CONFIG_FILE.suffix + f".{uuid.uuid4().hex}.tmp"
+            )
+            try:
+                # --- プラットフォーム別ファイルロック & アトミック置換 ---
+                # 置換処理（os.replace）までをファイルロック保持のスコープ内でアトミックに実施
                 try:
-                    # --- プラットフォーム別ファイルロック & アトミック置換 ---
-                    # 置換処理（os.replace）までをファイルロック保持のスコープ内でアトミックに実施
-                    try:
-                        written_key = _write_and_replace_with_lock(
-                            data, tmp_file, config_store.CONFIG_FILE, lock_file
-                        )
-                    except PermissionError as perm_exc:
-                        logger.warning(
-                            "PermissionError during config save/replace (attempt %d/%d): %s. Retrying...",
-                            attempt + 1,
-                            max_retries,
-                            perm_exc,
-                        )
-                        if attempt < max_retries - 1:
-                            time.sleep(0.1 * (attempt + 1))
-                            continue
-                        raise
-                    break  # 成功
-                except (OSError, TypeError, RuntimeError) as exc:
-                    if isinstance(exc, (RuntimeError, TypeError)):
-                        # Fail-fast contract: RuntimeError means the update lock
-                        # could not be acquired; TypeError means the payload is
-                        # deterministically non-JSON-serializable.
-                        raise
+                    written_key = _write_and_replace_with_lock(
+                        data, tmp_file, config_store.CONFIG_FILE, lock_file
+                    )
+                except PermissionError as perm_exc:
                     logger.warning(
-                        "Error during config save (attempt %d/%d): %s. Retrying...",
+                        "PermissionError during config save/replace (attempt %d/%d): %s. Retrying...",
                         attempt + 1,
                         max_retries,
-                        exc,
+                        perm_exc,
                     )
                     if attempt < max_retries - 1:
                         time.sleep(0.1 * (attempt + 1))
                         continue
-                    logger.exception(
-                        "Failed to save config to %s after %d attempts",
-                        config_store.CONFIG_FILE,
-                        max_retries,
-                    )
                     raise
+                break  # 成功
+            except (OSError, TypeError, RuntimeError) as exc:
+                if isinstance(exc, (RuntimeError, TypeError)):
+                    # Fail-fast contract: RuntimeError means the update lock
+                    # could not be acquired; TypeError means the payload is
+                    # deterministically non-JSON-serializable.
+                    raise
+                logger.warning(
+                    "Error during config save (attempt %d/%d): %s. Retrying...",
+                    attempt + 1,
+                    max_retries,
+                    exc,
+                )
+                if attempt < max_retries - 1:
+                    time.sleep(0.1 * (attempt + 1))
+                    continue
+                logger.exception(
+                    "Failed to save config to %s after %d attempts",
+                    config_store.CONFIG_FILE,
+                    max_retries,
+                )
+                raise
+            finally:
+                if tmp_file.exists():
+                    try:
+                        tmp_file.unlink()
+                    except OSError as unlink_exc:
+                        logger.debug("Failed to remove temp config file: %s", unlink_exc)
 
-            # Set restrictive file permissions for security on non-Windows systems
-            if not config_store._is_windows() and config_store.CONFIG_FILE.exists():
-                try:
-                    os.chmod(config_store.CONFIG_FILE, 0o600)
-                except Exception as exc:
-                    logger.warning("Failed to set config file permissions: %s", exc)
-            config_store._CONFIG_CORRUPTED = False
-            config_store._CONFIG_TRANSIENT_READ_FAILED = False
-        finally:
-            if tmp_file.exists():
-                try:
-                    tmp_file.unlink()
-                except OSError as unlink_exc:
-                    logger.debug("Failed to remove temp config file: %s", unlink_exc)
+        # Set restrictive file permissions for security on non-Windows systems
+        if not config_store._is_windows() and config_store.CONFIG_FILE.exists():
+            try:
+                os.chmod(config_store.CONFIG_FILE, 0o600)
+            except Exception as exc:
+                logger.warning("Failed to set config file permissions: %s", exc)
+        config_store._CONFIG_CORRUPTED = False
+        config_store._CONFIG_TRANSIENT_READ_FAILED = False
         # M16: surface the stat of the exact file this process wrote (captured
         # inside the write lock) so callers that cache the saved payload key
         # it to their own write instead of a later path stat.

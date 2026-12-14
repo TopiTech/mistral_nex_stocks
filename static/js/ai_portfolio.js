@@ -4,6 +4,7 @@
   "use strict";
 
   let currentAiPortfolio = null;
+  let isLoadingPortfolio = false;
   let activeAiPreset = "tech";
   let aiSummaryChartInstance = null;
   let aiSectorChartInstance = null;
@@ -248,10 +249,11 @@
 
     if (saveBtn) {
       saveBtn.addEventListener("click", () => {
-        if (!currentAiPortfolio || saveBtn.disabled) return;
+        if (!currentAiPortfolio || saveBtn.disabled || isLoadingPortfolio)
+          return;
         saveBtn.disabled = true;
         void saveAiPortfolio(currentAiPortfolio).finally(() => {
-          saveBtn.disabled = false;
+          syncActionButtonStates();
         });
       });
     }
@@ -259,10 +261,10 @@
     if (copyBtn) {
       copyBtn.addEventListener("click", () => {
         if (!currentAiPortfolio || !currentAiPortfolio.items) return;
-        if (copyBtn.disabled) return;
+        if (copyBtn.disabled || isLoadingPortfolio) return;
         copyBtn.disabled = true;
         void copyAiPortfolioToMy(currentAiPortfolio.items).finally(() => {
-          copyBtn.disabled = false;
+          syncActionButtonStates();
         });
       });
     }
@@ -1841,22 +1843,10 @@
   }
 
   function showLoadingState(loading, messageText = null) {
-    const rebalanceBtn = document.getElementById("ai-pf-rebalance-btn");
-    const saveBtn = document.getElementById("ai-pf-save-btn");
-    const copyBtn = document.getElementById("ai-pf-copy-btn");
-    if (rebalanceBtn) {
-      rebalanceBtn.disabled = Boolean(loading) || !currentAiPortfolio;
+    if (typeof isLoadingPortfolio !== "undefined") {
+      isLoadingPortfolio = Boolean(loading);
     }
-    if (saveBtn) {
-      saveBtn.disabled = Boolean(loading) || !currentAiPortfolio;
-    }
-    if (copyBtn) {
-      copyBtn.disabled =
-        Boolean(loading) ||
-        !currentAiPortfolio ||
-        !Array.isArray(currentAiPortfolio.items) ||
-        currentAiPortfolio.items.length === 0;
-    }
+    syncActionButtonStates(Boolean(loading));
 
     const container = document.getElementById("ai-portfolio-stocks");
     if (!container) return;
@@ -1903,6 +1893,29 @@
         .querySelectorAll(".ai-skeleton-card")
         .forEach((el) => el.remove());
       container.querySelector(".ai-loading-box")?.remove();
+    }
+  }
+
+  function syncActionButtonStates(loadingOverride) {
+    const isBusy =
+      typeof loadingOverride === "boolean"
+        ? loadingOverride
+        : typeof isLoadingPortfolio !== "undefined" && isLoadingPortfolio;
+    const rebalanceBtn = document.getElementById("ai-pf-rebalance-btn");
+    const saveBtn = document.getElementById("ai-pf-save-btn");
+    const copyBtn = document.getElementById("ai-pf-copy-btn");
+    if (rebalanceBtn) {
+      rebalanceBtn.disabled = isBusy || !currentAiPortfolio;
+    }
+    if (saveBtn) {
+      saveBtn.disabled = isBusy || !currentAiPortfolio;
+    }
+    if (copyBtn) {
+      copyBtn.disabled =
+        isBusy ||
+        !currentAiPortfolio ||
+        !Array.isArray(currentAiPortfolio.items) ||
+        currentAiPortfolio.items.length === 0;
     }
   }
 

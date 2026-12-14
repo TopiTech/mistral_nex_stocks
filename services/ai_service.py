@@ -1543,7 +1543,7 @@ def call_mistral_chat(
                     )
                     return {
                         "error": {
-                            "message": outcome_err or "エージェントの実行が完了しませんでした。",
+                            "message": "エージェントの実行が完了しませんでした。",
                             "status_code": 502,
                         }
                     }
@@ -3301,9 +3301,13 @@ def stream_mistral_chat(
                                     if circuit_probe_claimed:
                                         app_state.market.release_circuit_probe("mistral")
                                         circuit_probe_claimed = False
+                                    logger.warning(
+                                        "Agent SDK stream run did not complete: %s",
+                                        _sanitize_error_message(outcome_err or "unknown outcome"),
+                                    )
                                     yield {
                                         "type": "error",
-                                        "message": outcome_err or "エージェントの実行が完了しませんでした。",
+                                        "message": "エージェントの実行が完了しませんでした。",
                                         "status_code": 502,
                                     }
                                     return

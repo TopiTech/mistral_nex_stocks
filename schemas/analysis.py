@@ -229,7 +229,7 @@ class AIAnalyzeV2Request(BaseModel):
         symbol = normalize_symbol_for_market(raw_symbol, market)
         fallback_name = normalize_symbol(raw_symbol)
         name = normalize_text(raw_name, default=(symbol or fallback_name))
-        if len(name) > MAX_STOCK_NAME_LENGTH:
+        if raw_name is not None and len(name) > MAX_STOCK_NAME_LENGTH:
             raise ValueError("name_too_long")
         raw_chart_data = data.get("chart_data", [])
         if raw_chart_data is None:
@@ -265,6 +265,8 @@ class AIAnalyzeV2Request(BaseModel):
             raise ValueError("symbol_required")
         if not is_valid_symbol(symbol):
             raise ValueError("symbol_bad_shape")
+        if len(name) > MAX_STOCK_NAME_LENGTH:
+            raise ValueError("name_too_long")
         return {
             **data,
             "market": market,

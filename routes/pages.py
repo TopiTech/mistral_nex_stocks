@@ -62,6 +62,8 @@ def _is_authorized_page_request() -> bool:
     admin_token = os.environ.get("MNS_ADMIN_TOKEN", "").strip()
     allow_remote = _env_bool("MNS_ALLOW_REMOTE_API")
     if allow_remote or admin_token:
+        if allow_remote and len(admin_token) < 32:
+            return False
         provided = (request.headers.get("X-MNS-Admin-Token") or "").strip()
         return bool(admin_token) and check_admin_token(provided)
     return _is_local_request(request)

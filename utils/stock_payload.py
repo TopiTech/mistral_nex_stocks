@@ -608,7 +608,9 @@ def _build_chart_ohlc_data(df, chart_data_limit=100, ohlc_data_limit=365):
 
     for i, rd in enumerate(target_records):
         dt = rd.get(date_col)
-        ts_ms = dt.timestamp() * 1000 if hasattr(dt, "timestamp") else str(dt)
+        if dt is None or pd.isna(dt):
+            continue
+        ts_ms: float | str = dt.timestamp() * 1000 if hasattr(dt, "timestamp") else str(dt)
         c_val = _finite_or_none(rd.get("Close"))
 
         try:
@@ -636,7 +638,14 @@ def _build_chart_ohlc_data(df, chart_data_limit=100, ohlc_data_limit=365):
         if candle is not None:
             ohlc_data.append(candle)
 
-        if c_val is not None and c_val > 0 and num_records - i <= chart_data_limit:
+        if (
+            c_val is not None
+            and c_val > 0
+            and isinstance(ts_ms, (int, float))
+            and not isinstance(ts_ms, bool)
+            and math.isfinite(ts_ms)
+            and num_records - i <= chart_data_limit
+        ):
             label = dt.strftime("%m/%d") if hasattr(dt, "strftime") else str(dt)
             chart.append(
                 {
@@ -1048,9 +1057,13 @@ def _attach_portfolio_fields(
         merged["avg_fx_rate"] = avg_fx_rate
 
     try:
-        current_price = float(merged.get("price") or 0.0)
-        if not math.isfinite(current_price):
+        raw_price = merged.get("price")
+        if raw_price is None or is_bool_like(raw_price):
             current_price = 0.0
+        else:
+            current_price = float(raw_price)
+            if not math.isfinite(current_price):
+                current_price = 0.0
     except (TypeError, ValueError, OverflowError):
         current_price = 0.0
     currency = str(merged.get("currency") or "JPY")

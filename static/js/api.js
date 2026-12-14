@@ -252,9 +252,20 @@ const sseHeartbeatTimeoutMs =
   Number.isFinite(_sseHeartbeatIntervalSec) && _sseHeartbeatIntervalSec > 0
     ? Math.max(45000, Math.ceil(_sseHeartbeatIntervalSec * 1000) * 3)
     : 45000;
-const sseApiClient = new APIClient("/api", {
-  sseHeartbeatTimeout: sseHeartbeatTimeoutMs,
-});
+let sseApiClient = null;
+
+function getSseApiClient() {
+  if (!sseApiClient && typeof APIClient === "function") {
+    sseApiClient = new APIClient("/api", {
+      sseHeartbeatTimeout: sseHeartbeatTimeoutMs,
+    });
+  }
+  return sseApiClient;
+}
+
+function _clearSseApiClient() {
+  sseApiClient = null;
+}
 
 /**
  * Maximum time (ms) to keep showing skeletons before falling back to a
@@ -337,6 +348,9 @@ const sseState = {
   // True when the ticker tape was initialized from its local fallback list
   // because a replay frame did not carry the initial snapshot metadata.
   tickerTapeUsesFallback: false,
+  // True once realtimeRecovery.terminal() disables SSE due to repeated
+  // malformed frames; cleared only by an explicit setSseMode() selection.
+  realtimeTerminalized: false,
 };
 
 // M-5: SSE connection state is managed exclusively through sseState.
@@ -826,6 +840,7 @@ function setSseMode(mode) {
     // quota/permission restricted — degrade gracefully
   }
   updateSseModeSelectorUI(targetMode);
+  sseState.realtimeTerminalized = false;
 
   if (targetMode === 0) {
     state.isStreaming = false;
@@ -849,7 +864,12 @@ function setSseMode(mode) {
  * @param {number} [overrideMode]
  */
 function connectSSE(overrideMode) {
-  const currentMode = overrideMode !== undefined ? overrideMode : getSseMode();
+  const requestedMode =
+    overrideMode !== undefined ? overrideMode : getSseMode();
+  const currentMode =
+    overrideMode === undefined && sseState.realtimeTerminalized
+      ? 0
+      : requestedMode;
   const connectionGeneration = ++sseState.connectionGeneration;
   if (sseState.ticketAbortController) {
     sseState.ticketAbortController.abort();
@@ -1096,6 +1116,7 @@ function connectSSE(overrideMode) {
     },
     terminal: () => {
       realtimeRecovery.terminalized = true;
+      sseState.realtimeTerminalized = true;
       $logger.error(
         "[connectSSE] Real-time stream disabled after repeated malformed frames",
       );
@@ -1120,6 +1141,7 @@ function connectSSE(overrideMode) {
       try {
         if (
           typeof sseApiClient !== "undefined" &&
+          sseApiClient &&
           typeof sseApiClient.resetHeartbeat === "function"
         ) {
           sseApiClient.resetHeartbeat();
@@ -1153,6 +1175,7 @@ function connectSSE(overrideMode) {
       try {
         if (
           typeof sseApiClient !== "undefined" &&
+          sseApiClient &&
           typeof sseApiClient.resetHeartbeat === "function"
         ) {
           sseApiClient.resetHeartbeat();
@@ -1230,6 +1253,8 @@ function connectSSE(overrideMode) {
 
   const openSseWithTicket = () => {
     if (!isCurrentConnection()) return;
+    const sseClient = getSseApiClient();
+    if (!sseClient) return;
     // EventSource cannot send custom headers. The CSRF-protected POST sets a
     // short-lived, session-bound HttpOnly cookie which the same-origin stream
     // request sends automatically. Never copy that credential into the URL.
@@ -1238,7 +1263,7 @@ function connectSSE(overrideMode) {
     // before the first open, so a failed initial ticket request goes through
     // the shared onError/backoff path (fallback polling + retry) instead of
     // silently leaving the stream closed while state.isStreaming stays true.
-    sseApiClient.openSSE("", processSseData, handleSseError, {
+    sseClient.openSSE("", processSseData, handleSseError, {
       autoReconnect: true,
       maxReconnectAttempts: 7,
       // Every reconnect needs a brand-new ticket; the old one was consumed.
@@ -1249,7 +1274,7 @@ function connectSSE(overrideMode) {
           return;
         }
         sseState.stockEventSource = reconnectedEs;
-        sseState.reconnectAttempts = sseApiClient.sseReconnectAttempt;
+        sseState.reconnectAttempts = sseClient.sseReconnectAttempt;
         attachRealtimeListeners(reconnectedEs);
       },
     });
@@ -1514,6 +1539,17 @@ let activeNewsRequestController = null;
 let activeAnalyzeAbortController = null;
 const activeSendChatControllers = new Set();
 
+function abortActiveSearch() {
+  if (activeSearchController) {
+    activeSearchController.abort();
+    activeSearchController = null;
+  }
+}
+
+if (typeof window !== "undefined") {
+  window.abortActiveSearch = abortActiveSearch;
+}
+
 const cleanupApiLifecycleResources = () => {
   stopLoadIndicesLoop();
   stopSseFallbackPolling();
@@ -1528,12 +1564,15 @@ const cleanupApiLifecycleResources = () => {
     }
     sseState.stockEventSource = null;
   }
-  if (
-    typeof sseApiClient !== "undefined" &&
-    sseApiClient &&
-    typeof sseApiClient.closeSSE === "function"
-  ) {
-    sseApiClient.closeSSE();
+  if (typeof sseApiClient !== "undefined" && sseApiClient) {
+    if (typeof sseApiClient.destroy === "function") {
+      sseApiClient.destroy();
+    } else if (typeof sseApiClient.closeSSE === "function") {
+      sseApiClient.closeSSE();
+    }
+    if (typeof _clearSseApiClient === "function") {
+      _clearSseApiClient();
+    }
   }
   if (
     typeof pollingManager !== "undefined" &&
@@ -1542,10 +1581,7 @@ const cleanupApiLifecycleResources = () => {
   ) {
     pollingManager.clearAll();
   }
-  if (activeSearchController) {
-    activeSearchController.abort();
-    activeSearchController = null;
-  }
+  abortActiveSearch();
   if (activeNewsRequestController) {
     activeNewsRequestController.abort();
     activeNewsRequestController = null;
@@ -2313,21 +2349,26 @@ const normalizeSymbolForMarketClient = (symbol, market) => {
   return s;
 };
 
+const pendingAddSymbols = new Set();
+
 async function addStock(symbol, name, market) {
   const normalizedSymbol = normalizeSymbolForMarketClient(symbol, market);
-  if (
-    normalizedSymbol !==
-    String(symbol || "")
-      .trim()
-      .toUpperCase()
-  ) {
-    showToast(
-      `ℹ️ 日本株コードを ${normalizedSymbol} に補正して登録します`,
-      "#6bb6ff",
-    );
-  }
-
+  const addKey = `${String(market || "").toLowerCase()}:${normalizedSymbol}`;
+  if (pendingAddSymbols.has(addKey)) return;
+  pendingAddSymbols.add(addKey);
   try {
+    if (
+      normalizedSymbol !==
+      String(symbol || "")
+        .trim()
+        .toUpperCase()
+    ) {
+      showToast(
+        `ℹ️ 日本株コードを ${normalizedSymbol} に補正して登録します`,
+        "#6bb6ff",
+      );
+    }
+
     const { data } = await apiFetch(
       "/api/stocks/add",
       {
@@ -2386,6 +2427,8 @@ async function addStock(symbol, name, market) {
         );
       }
     }
+  } finally {
+    pendingAddSymbols.delete(addKey);
   }
 }
 

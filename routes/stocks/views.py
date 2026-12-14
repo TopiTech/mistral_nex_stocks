@@ -190,8 +190,16 @@ def api_screener() -> Any:
             raw_cap = _parse_screener_float(item.get("market_cap"))
             if raw_cap is None:
                 continue
+            normalized_cap = raw_cap * fx_rate if item.get("market") == "us" else raw_cap
+            # DATA-7 sibling: both inputs are finite, but their product can
+            # overflow to ``inf``. Flask's jsonify emits non-standard
+            # ``Infinity`` for that, which the browser's strict JSON.parse
+            # rejects for the whole response. Clamp like the market-data layer
+            # so an unrepresentable normalized cap stays a finite 0.0.
             item["market_cap_jpy"] = (
-                raw_cap * fx_rate if item.get("market") == "us" else raw_cap
+                normalized_cap
+                if math.isfinite(normalized_cap) and normalized_cap >= 0.0
+                else 0.0
             )
 
     filtered = []

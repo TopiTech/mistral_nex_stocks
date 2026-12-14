@@ -165,6 +165,20 @@ def _contains_lone_surrogate(payload: object) -> bool:
     return False
 
 
+def strip_lone_surrogates(text: str) -> str:
+    """Replace lone UTF-16 surrogates with U+FFFD so UTF-8 encoding cannot fail.
+
+    ``json.loads`` accepts a ``"\\ud800"`` escape, so provider output can carry
+    a ``str`` that ``str.encode("utf-8")`` rejects.  A serializer that emits a
+    UTF-8 response (an SSE frame) must sanitize it, or the encoder raises
+    ``UnicodeEncodeError`` and aborts the whole stream.  ASCII text is returned
+    unchanged without a regex scan.
+    """
+    if text.isascii():
+        return text
+    return _LONE_SURROGATE_RE.sub("\ufffd", text)
+
+
 def _contains_nested_non_finite_number(payload: object) -> bool:
     """Return ``True`` for NaN/Infinity inside nested arbitrary structures.
 

@@ -436,6 +436,37 @@ def test_stream_chat_response_sanitizes_sse_errors_and_logs(caplog):
     assert "?[REDACTED]" in caplog.text
 
 
+def test_stream_chat_response_replaces_lone_surrogates_in_provider_text():
+    """A lone UTF-16 surrogate in provider text must not abort the SSE stream.
+
+    ``json.loads`` accepts a ``"\\ud800"`` escape, so provider output can carry
+    a ``str`` that the UTF-8 response encoder rejects.  ``ensure_ascii=False``
+    keeps the surrogate inside the frame, and encoding the response then raises
+    ``UnicodeEncodeError`` mid-stream instead of delivering the reply.
+    """
+
+    def _fake_stream(*_args: object, **_kwargs: object):
+        yield {"type": "delta", "text": "ok\ud800bad"}
+        yield {"type": "done", "text": "ok\ud800bad"}
+
+    with app.test_request_context("/api/chat", method="POST"):
+        g.request_id = "req-surrogate-001"
+        with patch("routes.api_analysis.stream_mistral_chat", side_effect=_fake_stream):
+            response = _stream_chat_response(
+                api_key="test-key",
+                messages_snapshot=[{"role": "user", "content": "hi"}],
+                operation_token="op-tok-surrogate-001",
+                chat_key="scope-surrogate",
+                inflight_key="k-surrogate",
+                result_holder=None,
+            )
+            chunks = response.get_data(as_text=True)
+
+    assert "\ud800" not in chunks
+    assert "\ufffd" in chunks
+    assert '"done": true' in chunks
+
+
 def test_analyze_chart_image_sanitizes_upstream_error_response_and_logs(api_client, caplog):
     """/api/analyze-chart-image returns fixed client reason and sanitizes error logs."""
     caplog.set_level(logging.ERROR)

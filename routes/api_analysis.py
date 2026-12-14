@@ -91,6 +91,7 @@ from utils.stock_payload import error_response, get_stock_info_cached, ok_respon
 from utils.text_utils import (
     _parse_json_request,
     _sanitize_error_message,
+    strip_lone_surrogates,
 )
 from utils.validators import (
     StockAnalysis,
@@ -1216,7 +1217,10 @@ def _stream_chat_response(
                 temperature=0.7,
             ):
                 if event["type"] == "delta":
-                    delta_text = str(event.get("text", "") or "")
+                    # Provider text is untrusted: a lone UTF-16 surrogate is
+                    # accepted by json.loads but rejected by the UTF-8 response
+                    # encoder, which would abort the whole SSE stream.
+                    delta_text = strip_lone_surrogates(str(event.get("text", "") or ""))
                     with stream_state_lock:
                         full_text += delta_text
                     yield (f"data: {json.dumps({'delta': delta_text}, ensure_ascii=False)}\n\n")
@@ -1235,6 +1239,7 @@ def _stream_chat_response(
                         )
                         if not completed_text:
                             completed_text = _EMPTY_CHAT_REPLY
+                        completed_text = strip_lone_surrogates(completed_text)
                         full_text = completed_text
                         stream_completed = True
                     yield (

@@ -237,7 +237,7 @@ def _durable_write_json(path: Path, data: dict) -> None:
     try:
         if config_store._is_windows():
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+                json.dump(data, f, ensure_ascii=False, indent=2, allow_nan=False)
                 f.flush()
                 try:
                     os.fsync(f.fileno())
@@ -246,7 +246,7 @@ def _durable_write_json(path: Path, data: dict) -> None:
         else:
             fd = _open_restricted_tmp(tmp)
             with safe_fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+                json.dump(data, f, ensure_ascii=False, indent=2, allow_nan=False)
                 f.flush()
                 try:
                     os.fsync(f.fileno())
@@ -272,7 +272,7 @@ def _safe_write_json(tmp_file: Path, data: dict) -> None:
     """Write JSON data to tmp_file using restrictive permissions (0o600) with fsync."""
     fd = _open_restricted_tmp(tmp_file)
     with safe_fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+        json.dump(data, f, ensure_ascii=False, indent=2, allow_nan=False)
         f.flush()
         try:
             os.fsync(f.fileno())

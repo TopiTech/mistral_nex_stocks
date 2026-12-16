@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import inspect
 import json
 import logging
@@ -257,7 +258,7 @@ def _replay_frame_for_entry(seq: int, kind: str, payload: Any, sse_mode: int) ->
             for sym in payload:
                 cur = store.get(sym)
                 if cur is not None:
-                    resolved[sym] = cur
+                    resolved[sym] = copy.deepcopy(cur) if isinstance(cur, dict) else cur
         if not resolved:
             return None
         data = json.dumps(

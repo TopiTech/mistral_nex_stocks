@@ -114,7 +114,9 @@ class WebSocketOpcode8Filter(logging.Filter):
     """Filter out opcode=8 close frames from websocket library logger."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        msg = record.getMessage()
+        from utils.text_utils import safe_log_message
+
+        msg = safe_log_message(record)
         return not ("opcode=8" in msg or "0x03e8" in msg or "goodbye" in msg.lower())
 
 

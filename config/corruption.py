@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import config_store
+from config.atomic_write import _replace_with_retry
 from utils.threading import restrictive_umask_lock, safe_fdopen
 
 logger = logging.getLogger("config_store")
@@ -44,7 +45,10 @@ def is_config_corrupted() -> bool:
 
 def clear_config_corruption_flag() -> None:
     """Clear the corruption flag (for recovery / test reset)."""
-    config_store._CONFIG_CORRUPTED = False
+    with config_store._CONFIG_LOCK:
+        config_store._CONFIG_CORRUPTED = False
+        config_store._CONFIG_CACHE["data"] = None
+        config_store._CONFIG_CACHE["key"] = None
 
 
 def _redact_json_object_field(raw_text: str, key_name: str, replacement: str) -> str:
@@ -153,11 +157,15 @@ def _sanitize_and_backup_corrupt_config(source: Path, dest: Path) -> None:
             "api_credentials": {},
             "_corrupt_backup_note": "sanitized fallback",
         }
-    tmp_dest = dest.with_suffix(f".{uuid.uuid4().hex}.tmp")
-    try:
+    def _write_sanitized_temp(payload: dict[str, Any]) -> None:
         if config_store._is_windows():
             with open(tmp_dest, "w", encoding="utf-8") as f:
-                json.dump(sanitized, f, ensure_ascii=False, indent=2)
+                json.dump(payload, f, ensure_ascii=False, indent=2, allow_nan=False)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
         else:
             with restrictive_umask_lock():
                 old_umask = os.umask(0o077)
@@ -166,8 +174,30 @@ def _sanitize_and_backup_corrupt_config(source: Path, dest: Path) -> None:
                 finally:
                     os.umask(old_umask)
             with safe_fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(sanitized, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_dest, dest)
+                json.dump(payload, f, ensure_ascii=False, indent=2, allow_nan=False)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+
+    tmp_dest = dest.with_suffix(f".{uuid.uuid4().hex}.tmp")
+    try:
+        try:
+            _write_sanitized_temp(sanitized)
+        except (ValueError, TypeError, RecursionError):
+            if tmp_dest.exists():
+                try:
+                    tmp_dest.unlink()
+                except OSError:
+                    pass
+            _write_sanitized_temp(
+                {
+                    "api_credentials": {},
+                    "_corrupt_backup_note": "sanitized; original was not JSON-dumpable",
+                }
+            )
+        _replace_with_retry(tmp_dest, dest)
         if not config_store._is_windows() and dest.exists():
             try:
                 os.chmod(dest, 0o600)

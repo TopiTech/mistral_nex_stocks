@@ -222,9 +222,69 @@ def _should_trip_mistral_circuit(
     return bool(unknown_is_failure and status_code == 0)
 
 
+_REPAIR_RAW_MAX_CHARS = 50_000
+_MISTRAL_FORCE_CHAT_LOCAL = threading.local()
+
+
+def _has_tool_history(messages: list[Any] | None) -> bool:
+    """Return True if *messages* contains client-side tool-calling turns."""
+    if not isinstance(messages, list):
+        return False
+    for msg in messages:
+        if isinstance(msg, dict):
+            role = msg.get("role")
+            if role == "tool" or "tool_call_id" in msg or msg.get("tool_calls"):
+                return True
+        else:
+            role = getattr(msg, "role", None)
+            if role == "tool" or getattr(msg, "tool_calls", None) or hasattr(msg, "tool_call_id"):
+                return True
+    return False
+
+
+def _enforce_strict_json_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Return a deep copy of *schema* with recursive ``additionalProperties: False``."""
+
+    def _visit(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                _visit(item)
+            return
+        if not isinstance(node, dict):
+            return
+        if node.get("type") == "object" or "properties" in node:
+            node["additionalProperties"] = False
+        props = node.get("properties")
+        if isinstance(props, dict):
+            for prop_schema in props.values():
+                _visit(prop_schema)
+        for defs_key in ("$defs", "definitions"):
+            defs = node.get(defs_key)
+            if isinstance(defs, dict):
+                for sub_schema in defs.values():
+                    _visit(sub_schema)
+        for sub_key in ("items", "additionalProperties", "contains", "not"):
+            if sub_key in node:
+                _visit(node[sub_key])
+        for combo_key in ("anyOf", "oneOf", "allOf", "prefixItems"):
+            combo = node.get(combo_key)
+            if isinstance(combo, list):
+                for sub_schema in combo:
+                    _visit(sub_schema)
+
+    strict_copy = copy.deepcopy(schema)
+    _visit(strict_copy)
+    return strict_copy
+
+
+def _is_structural_schema_error(exc: BaseException) -> bool:
+    """Return True only when the provider returned HTTP 400/422 for schema rejection."""
+    return _extract_mistral_error_status(exc) in (400, 422)
+
+
 def _sanitize_repair_content(raw_content: Any) -> str:
-    """Sanitize raw content for repair prompts to prevent prompt injection."""
-    text = str(raw_content or "")
+    """Sanitize and bound raw content for repair prompts to prevent prompt injection."""
+    text = str(raw_content or "")[:_REPAIR_RAW_MAX_CHARS]
     text = "".join(c for c in text if ord(c) >= 0x20 or c in ("\t", "\n", "\r"))
     sanitized = text.replace("]]>", "]]]]><![CDATA[>")
     return f"<![CDATA[{sanitized}]]>"
@@ -331,7 +391,7 @@ def _repair_json_with_llm(
                     "json_schema": {
                         "name": schema_name,
                         "strict": True,
-                        "schema": schema,
+                        "schema": _enforce_strict_json_schema(schema),
                     },
                 }
             ),
@@ -356,7 +416,13 @@ def _repair_json_with_llm(
         repaired_json_str = extract_json_payload(repaired_content, required_fields=required_fields)
         if not repaired_json_str:
             return fallback, repaired_content
-        return json.loads(repaired_json_str), repaired_content
+        try:
+            parsed_obj = json.loads(repaired_json_str)
+        except (ValueError, TypeError):
+            return fallback, repaired_content
+        if not isinstance(parsed_obj, dict):
+            return fallback, repaired_content
+        return parsed_obj, repaired_content
     except Exception as exc:
         logger.error(
             "Failed to repair %s JSON with LLM error_type=%s", schema_name, type(exc).__name__
@@ -923,9 +989,9 @@ def _extract_mistral_wait_seconds(response) -> float:
 
 def _get_mistral_client(api_key: str):
     """Mistral SDK クライアントを取得（キャッシュから、または新規作成）"""
-    if not api_key:
+    if not api_key or not isinstance(api_key, str) or not api_key.strip():
         return None
-    return app_state.ai.get_or_create_mistral_client(api_key)
+    return app_state.ai.get_or_create_mistral_client(api_key.strip())
 
 
 def _build_mistral_retry_config() -> RetryConfig | None:
@@ -1374,7 +1440,8 @@ def call_mistral_chat(
             _is_fallback=_is_fallback,
         )
 
-    if _model_override or tools or _has_image_content(messages):
+    force_chat = getattr(_MISTRAL_FORCE_CHAT_LOCAL, "depth", 0) > 0
+    if force_chat or _model_override or tools or _has_image_content(messages) or _has_tool_history(messages):
         use_agents, agent_id = False, ""
     else:
         use_agents, agent_id = _resolve_agents_target()
@@ -1390,8 +1457,14 @@ def call_mistral_chat(
     else:
         model = _model_override if _model_override else _get_mistral_model_name()
         effective_reasoning = _resolve_reasoning_effort(model, reasoning_effort)
-    if not api_key or not isinstance(api_key, str):
-        return {"error": {"message": "Mistral API key is missing or invalid"}}
+    if not api_key or not isinstance(api_key, str) or not api_key.strip():
+        return {
+            "error": {
+                "message": "Mistral API key is missing or invalid",
+                "status_code": 401,
+            }
+        }
+    api_key = api_key.strip()
 
     token_limit = _clamp_max_tokens(max_tokens)
     min_interval_sec = MISTRAL_MIN_INTERVAL_SEC
@@ -1422,7 +1495,12 @@ def call_mistral_chat(
 
     client = _get_mistral_client(api_key)
     if client is None:
-        return {"error": {"message": "Mistral API key is missing or invalid"}}
+        return {
+            "error": {
+                "message": "Mistral API key is missing or invalid",
+                "status_code": 401,
+            }
+        }
 
     if app_state.market.peek_circuit_open("mistral"):
         logger.warning("Mistral circuit is OPEN (pre-slot fast-fail). Skipping API call.")
@@ -1626,7 +1704,7 @@ def call_mistral_chat(
                             # while holding a semaphore slot for up to 3x the
                             # call timeout. Re-raise so the outer classifier
                             # (cooldown/circuit/Retry-After) sees it.
-                            if isinstance(parse_err, _MISTRAL_COMMUNICATION_ERRORS):
+                            if isinstance(parse_err, _MISTRAL_COMMUNICATION_ERRORS) and not _is_structural_schema_error(parse_err):
                                 raise
                             logger.info(
                                 "Mistral SDK chat.parse encountered an error type=%s; falling back to chat.complete.",
@@ -1637,13 +1715,15 @@ def call_mistral_chat(
                                     "type": "json_schema",
                                     "json_schema": {
                                         "name": response_format.__name__,
-                                        "schema": response_format.model_json_schema(),
+                                        "schema": _enforce_strict_json_schema(
+                                            response_format.model_json_schema()
+                                        ),
                                         "strict": True,
                                     },
                                 }
                                 response = client.chat.complete(**kwargs)
                             except Exception as schema_err:
-                                if isinstance(schema_err, _MISTRAL_COMMUNICATION_ERRORS):
+                                if isinstance(schema_err, _MISTRAL_COMMUNICATION_ERRORS) and not _is_structural_schema_error(schema_err):
                                     raise
                                 logger.debug(
                                     "json_schema complete fallback failed type=%s; using json_object",
@@ -1657,14 +1737,16 @@ def call_mistral_chat(
                                 "type": "json_schema",
                                 "json_schema": {
                                     "name": response_format.__name__,
-                                    "schema": response_format.model_json_schema(),
+                                    "schema": _enforce_strict_json_schema(
+                                        response_format.model_json_schema()
+                                    ),
                                     "strict": True,
                                 },
                             }
                             response = client.agents.complete(**kwargs)
                         except Exception as schema_err:
                             # H4: same rule as the non-agents branch (see above).
-                            if isinstance(schema_err, _MISTRAL_COMMUNICATION_ERRORS):
+                            if isinstance(schema_err, _MISTRAL_COMMUNICATION_ERRORS) and not _is_structural_schema_error(schema_err):
                                 raise
                             logger.debug(
                                 "agents json_schema call failed type=%s; using json_object",
@@ -2014,6 +2096,54 @@ def call_mistral_chat_with_tools(
     # no defensive coercion — a caller bug must not become an empty conversation.
     current_messages = list(messages)
 
+    prev_force_chat_depth = getattr(_MISTRAL_FORCE_CHAT_LOCAL, "depth", 0)
+    _MISTRAL_FORCE_CHAT_LOCAL.depth = prev_force_chat_depth + 1
+    try:
+        return _execute_mistral_tool_loop(
+            api_key=api_key,
+            current_messages=current_messages,
+            active_tools=active_tools,
+            max_tokens=max_tokens,
+            max_tool_iterations=max_tool_iterations,
+            max_tool_calls_per_turn=max_tool_calls_per_turn,
+            max_tool_argument_chars=max_tool_argument_chars,
+            max_tool_call_id_chars=max_tool_call_id_chars,
+            max_tool_result_chars=max_tool_result_chars,
+            temperature=temperature,
+            reasoning_effort=reasoning_effort,
+            response_format=response_format,
+            cache_key_override=cache_key_override,
+            flask_app=flask_app,
+            ToolMessage=ToolMessage,
+            execute_mistral_tool_call=execute_mistral_tool_call,
+            _tool_loop_error=_tool_loop_error,
+            _serialize_tool_result=_serialize_tool_result,
+        )
+    finally:
+        _MISTRAL_FORCE_CHAT_LOCAL.depth = prev_force_chat_depth
+
+
+def _execute_mistral_tool_loop(
+    *,
+    api_key: str,
+    current_messages: list[Any],
+    active_tools: list[dict[str, Any]],
+    max_tokens: int,
+    max_tool_iterations: int,
+    max_tool_calls_per_turn: int,
+    max_tool_argument_chars: int,
+    max_tool_call_id_chars: int,
+    max_tool_result_chars: int,
+    temperature: float | None,
+    reasoning_effort: str | None,
+    response_format: Any,
+    cache_key_override: Any,
+    flask_app: Any,
+    ToolMessage: Any,
+    execute_mistral_tool_call: Any,
+    _tool_loop_error: Any,
+    _serialize_tool_result: Any,
+) -> dict[str, Any]:
     for iteration in range(max_tool_iterations):
         # We don't cache intermediate tool-calling turns in response_cache
         use_cache = iteration == 0 and not active_tools
@@ -2582,8 +2712,9 @@ def analyze_chart_image_with_mistral(
     if not is_preview_api_key(api_key) and app_state.market.is_circuit_open("mistral"):
         return {"error": "Mistral API の呼び出し制限中（サーキットブレーカー発動中）です。"}
 
-    if not api_key:
+    if not api_key or not isinstance(api_key, str) or not api_key.strip():
         return {"error": "Mistral APIキーが指定されていません。"}
+    api_key = api_key.strip()
 
     safe_sym = _sanitize_prompt_text(symbol, 16) if symbol else "対象銘柄"
     user_text = (
@@ -2980,6 +3111,15 @@ def stream_mistral_chat(
         model = _model_override if _model_override else _get_mistral_model_name()
         effective_reasoning = _resolve_reasoning_effort(model, reasoning_effort)
     token_limit = _clamp_max_tokens(max_tokens)
+
+    if not api_key or not isinstance(api_key, str) or not api_key.strip():
+        yield {
+            "type": "error",
+            "message": "Mistral API key is missing or invalid",
+            "status_code": 401,
+        }
+        return
+    api_key = api_key.strip()
 
     if app_state.market.is_circuit_open("mistral"):
         logger.warning("Mistral circuit is OPEN. Skipping stream call.")

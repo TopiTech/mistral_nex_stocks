@@ -50,6 +50,7 @@ _VALUE_FLAGS = frozenset({
     "--dfa-size-limit",
     "--regex-size-limit",
     "--hostname-bin",
+    "--hyperlink-format",
 })
 
 _NON_SEARCH_FLAGS = frozenset({
@@ -166,6 +167,39 @@ def _split_shell_segments(cmd_line: str) -> list[tuple[str, str]]:
     return segments
 
 
+def _split_trailing_comment(raw_args: str) -> tuple[str, str]:
+    """Split an unquoted trailing ``# ...`` shell comment from *raw_args*."""
+    in_quote: str | None = None
+    i = 0
+    n = len(raw_args)
+    while i < n:
+        ch = raw_args[i]
+        if in_quote == "'":
+            if ch == "'":
+                in_quote = None
+            i += 1
+            continue
+        if in_quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "#" and (i == 0 or raw_args[i - 1].isspace()):
+            return raw_args[:i].rstrip(), (" " + raw_args[i:]) if i > 0 and raw_args[i - 1].isspace() else raw_args[i:]
+        i += 1
+    return raw_args, ""
+
+
 def _rewrite_rg_segment(segment: str, prev_sep: str = "") -> str:
     # Skip rewriting `rg` immediately after a pipe (`|`): piped stdin search is
     # intentional and appending `.` would search the filesystem instead.
@@ -175,7 +209,8 @@ def _rewrite_rg_segment(segment: str, prev_sep: str = "") -> str:
     if not match:
         return segment
     leading, rg_bin, rg_args = match.groups()
-    raw_tokens = _tokenize_args(rg_args)
+    cmd_args, trailing_comment = _split_trailing_comment(rg_args)
+    raw_tokens = _tokenize_args(cmd_args)
 
     positional_args: list[str] = []
     i = 0
@@ -288,7 +323,7 @@ def _rewrite_rg_segment(segment: str, prev_sep: str = "") -> str:
 
     opt_str = (" " + " ".join(options_to_inject)) if options_to_inject else ""
     path_suffix = " ." if needs_path else ""
-    return f"{leading}{rg_bin}{opt_str}{rg_args}{path_suffix}"
+    return f"{leading}{rg_bin}{opt_str}{cmd_args}{path_suffix}{trailing_comment}"
 
 
 def process_command(cmd_line: str) -> str:

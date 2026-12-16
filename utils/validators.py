@@ -341,7 +341,9 @@ def extract_chat_content(response, preserve_for_history: bool = False):
         # Get content from message (with reasoning_content / reasoning / thinking fallback)
         if isinstance(message, dict):
             content = message.get("content")
-            if content is None or (isinstance(content, str) and not content.strip()):
+            if content is None or (isinstance(content, str) and not content.strip()) or (
+                isinstance(content, list) and len(content) == 0
+            ):
                 reasoning_alt = (
                     message.get("reasoning_content")
                     or message.get("reasoning")
@@ -360,7 +362,9 @@ def extract_chat_content(response, preserve_for_history: bool = False):
                     content = reasoning_alt
         elif hasattr(message, "content"):
             content = message.content
-            if content is None or (isinstance(content, str) and not content.strip()):
+            if content is None or (isinstance(content, str) and not content.strip()) or (
+                isinstance(content, list) and len(content) == 0
+            ):
                 reasoning_alt = (
                     getattr(message, "reasoning_content", None)
                     or getattr(message, "reasoning", None)
@@ -384,8 +388,9 @@ def extract_chat_content(response, preserve_for_history: bool = False):
         else:
             content = None
 
-        # Fallback to choice text if message content is still empty
-        if content is None or (isinstance(content, str) and not content.strip()):
+        if content is None or (isinstance(content, str) and not content.strip()) or (
+            isinstance(content, list) and len(content) == 0
+        ):
             if isinstance(first_choice, dict) and first_choice.get("text"):
                 content = first_choice["text"]
             elif hasattr(first_choice, "text") and getattr(first_choice, "text", None):
@@ -537,12 +542,21 @@ def extract_chat_content(response, preserve_for_history: bool = False):
                                 if isinstance(t, str) and t:
                                     thinking_chunks.append(t)
                         else:
-                            for attr in ["text", "value", "content"]:
-                                if hasattr(chunk, attr):
-                                    val = getattr(chunk, attr)
-                                    if isinstance(val, str) and val:
-                                        text_chunks.append(val)
-                                        break
+                            if obj_type_norm in (
+                                "citation",
+                                "reference",
+                                "document_url",
+                                "tool_reference",
+                                "file",
+                            ):
+                                pass
+                            else:
+                                for attr in ["text", "value", "content"]:
+                                    if hasattr(chunk, attr):
+                                        val = getattr(chunk, attr)
+                                        if isinstance(val, str) and val:
+                                            text_chunks.append(val)
+                                            break
                     except Exception as exc:
                         logger.debug(
                             "extract_chat_content: error processing object chunk error_type=%s",
@@ -596,7 +610,7 @@ def extract_chat_content(response, preserve_for_history: bool = False):
                     return _clean_reasoning_tags(text, preserve_for_history)
             # Try json serialization as fallback
             try:
-                return json.dumps(content, ensure_ascii=False)
+                return json.dumps(content, ensure_ascii=False, allow_nan=False)
             except (TypeError, ValueError):
                 return str(content)
 
@@ -765,7 +779,7 @@ def extract_json_payload(content, required_fields=None):
     6. トークン/正規表現による必須フィールド救済 (Fallback)
     """
     if isinstance(content, (dict, list)):
-        return json.dumps(content, ensure_ascii=False)
+        return json.dumps(content, ensure_ascii=False, allow_nan=False)
     text = (content or "").strip()
     if not text:
         raise ValueError("空の応答です")
@@ -814,38 +828,76 @@ def extract_json_payload(content, required_fields=None):
         s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", s)
         return s
 
+    def _replace_single_quoted_keys(src: str) -> str:
+        """Convert single-quoted object keys like ``'key':`` to ``"key":`` outside strings."""
+        out: list[str] = []
+        in_dquote = False
+        escape = False
+        i = 0
+        n = len(src)
+        key_re = re.compile(r"'([a-zA-Z0-9_]+)'(\s*:)")
+        while i < n:
+            ch = src[i]
+            if in_dquote:
+                out.append(ch)
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_dquote = False
+                i += 1
+                continue
+            if ch == '"':
+                in_dquote = True
+                out.append(ch)
+                i += 1
+                continue
+            if ch == "'":
+                m_key = key_re.match(src, i)
+                if m_key:
+                    out.append(f'"{m_key.group(1)}"{m_key.group(2)}')
+                    i = m_key.end()
+                    continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+
+    def _reject_nonfinite(const_str: str) -> Any:
+        raise ValueError(f"Non-finite JSON constant not allowed: {const_str}")
+
     def _try_json_parse(s: str):
         if not s:
             return None, s
         s = _clean_json_str(s)
         # 1. Standard json.loads
         try:
-            obj = json.loads(s)
+            obj = json.loads(s, parse_constant=_reject_nonfinite)
             return obj, s
-        except (json.JSONDecodeError, TypeError, RecursionError):
+        except (ValueError, TypeError, RecursionError):
             pass
 
         # 2. strict=False (allows raw newlines inside string literals)
         try:
-            obj = json.loads(s, strict=False)
-            return obj, json.dumps(obj, ensure_ascii=False)
-        except (json.JSONDecodeError, TypeError, RecursionError):
+            obj = json.loads(s, strict=False, parse_constant=_reject_nonfinite)
+            return obj, json.dumps(obj, ensure_ascii=False, allow_nan=False)
+        except (ValueError, TypeError, RecursionError):
             pass
 
-        # 3. Single quote keys fix
+        # 3. Single quote keys fix (string-aware to protect quotes inside double-quoted values)
         try:
-            sq_fixed = re.sub(r"'([a-zA-Z0-9_]+)'\s*:", r'"\1":', s)
-            obj = json.loads(sq_fixed, strict=False)
-            return obj, json.dumps(obj, ensure_ascii=False)
-        except (json.JSONDecodeError, TypeError, RecursionError):
+            sq_fixed = _replace_single_quoted_keys(s)
+            obj = json.loads(sq_fixed, strict=False, parse_constant=_reject_nonfinite)
+            return obj, json.dumps(obj, ensure_ascii=False, allow_nan=False)
+        except (ValueError, TypeError, RecursionError):
             pass
 
         # 4. Escape unescaped newlines inside strings (R7: linear scan, no ReDoS)
         try:
             escaped = _escape_newlines_linear(s)
-            obj = json.loads(escaped, strict=False)
-            return obj, json.dumps(obj, ensure_ascii=False)
-        except (json.JSONDecodeError, TypeError, RecursionError):
+            obj = json.loads(escaped, strict=False, parse_constant=_reject_nonfinite)
+            return obj, json.dumps(obj, ensure_ascii=False, allow_nan=False)
+        except (ValueError, TypeError, RecursionError):
             pass
 
         return None, s
@@ -878,7 +930,10 @@ def extract_json_payload(content, required_fields=None):
         if fence_start == -1:
             break
         content_start = fence_start + 3
-        if text.startswith("json", content_start):
+        if text[content_start : content_start + 4].lower() == "json" and (
+            content_start + 4 >= text_len
+            or text[content_start + 4] in (" ", "\t", "\r", "\n", "{", "[")
+        ):
             content_start += 4
         close_idx = text.find("```", content_start)
         if close_idx == -1:
@@ -1061,7 +1116,7 @@ def extract_json_payload(content, required_fields=None):
                                 pass
             if recovered:
                 logger.info("JSON salvaged by partial token/regex field extraction")
-                return json.dumps(recovered, ensure_ascii=False)
+                return json.dumps(recovered, ensure_ascii=False, allow_nan=False)
         except (ValueError, TypeError, re.error) as exc:
             logger.debug("Failed to salvage JSON manually error_type=%s", type(exc).__name__)
 
@@ -1288,7 +1343,7 @@ def _normalize_analysis_aliases(result: dict[str, Any]) -> dict[str, Any]:
 
 def normalize_analysis_result(result: Any) -> dict[str, Any]:
     """Ensures all expected keys are present in the AI analysis result dictionary."""
-    normalized = _normalize_analysis_aliases(dict(result or {}))
+    normalized = _normalize_analysis_aliases(dict(result) if isinstance(result, Mapping) else {})
     defaults = {
         "recommendation": "中立",
         "sentiment": "中立",
@@ -1308,8 +1363,22 @@ def normalize_analysis_result(result: Any) -> dict[str, Any]:
 
     if not isinstance(normalized.get("key_catalysts"), list):
         normalized["key_catalysts"] = [str(normalized.get("key_catalysts"))]
+    else:
+        normalized["key_catalysts"] = [
+            str(item) for item in normalized["key_catalysts"] if item is not None
+        ]
     if not isinstance(normalized.get("risk_factors"), list):
         normalized["risk_factors"] = [str(normalized.get("risk_factors"))]
+    else:
+        normalized["risk_factors"] = [
+            str(item) for item in normalized["risk_factors"] if item is not None
+        ]
+
+    tp_clean = _finite_float_or_none(normalized.get("target_price_3m"))
+    if tp_clean is None:
+        normalized["target_price_3m"] = 0
+    else:
+        normalized["target_price_3m"] = tp_clean
 
     # Ensure the fallback flag is always present so consumers can unambiguously
     # distinguish a real analysis from a generated fallback (the fallback path

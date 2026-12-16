@@ -1,3 +1,4 @@
+import itertools
 import json
 import logging
 import math
@@ -67,6 +68,26 @@ class _LangSearchDeadlineExceeded(RuntimeError):
     """Raised when the local LangSearch deadline expires before an HTTP attempt."""
 
 
+def _to_requests_response(response: object, status_code: object) -> requests.Response | None:
+    """Adapt curl_cffi/mock responses into ``requests.Response`` for ``HTTPError``."""
+    if isinstance(response, requests.Response):
+        return response
+    if isinstance(status_code, int) and not isinstance(status_code, bool):
+        resp = requests.Response()
+        resp.status_code = status_code
+        headers = getattr(response, "headers", None)
+        items_fn = getattr(headers, "items", None)
+        if callable(items_fn):
+            try:
+                for key, val in items_fn():
+                    if key is not None and val is not None:
+                        resp.headers[str(key)] = str(val)
+            except (AttributeError, TypeError, ValueError) as exc:
+                logger.debug("Skipping non-iterable response headers: %s", type(exc).__name__)
+        return resp
+    return None
+
+
 def _check_langsearch_response_size(response: Any) -> None:
     """Enforce bounded response size on real HTTP responses while keeping mocks compatible."""
     headers = getattr(response, "headers", None)
@@ -114,24 +135,24 @@ def _request_json_post(url, payload, headers, timeout=LANGSEARCH_TIMEOUT):
         return size
 
     try:
-        response: Any = (
-            curl_requests.post(
+        if use_bounded_callback:
+            with curl_requests.Session(trust_env=False) as ls_session:
+                response: Any = ls_session.post(
+                    url,
+                    json=payload,
+                    headers=headers,
+                    timeout=timeout,
+                    allow_redirects=False,
+                    content_callback=_collect_bounded_chunk,
+                )
+        else:
+            response = curl_requests.post(
                 url,
                 json=payload,
                 headers=headers,
                 timeout=timeout,
                 allow_redirects=False,
-                content_callback=_collect_bounded_chunk,
             )
-            if use_bounded_callback
-            else curl_requests.post(
-                url,
-                json=payload,
-                headers=headers,
-                timeout=timeout,
-                allow_redirects=False,
-            )
-        )
     except curl_exceptions.Timeout as exc:
         raise requests.Timeout(str(exc)) from exc
     except curl_exceptions.ConnectionError as exc:
@@ -155,7 +176,7 @@ def _request_json_post(url, payload, headers, timeout=LANGSEARCH_TIMEOUT):
         ):
             raise requests.HTTPError(
                 f"LangSearch redirects are not permitted (HTTP {status_code})",
-                response=response,
+                response=_to_requests_response(response, status_code),
             )
         _check_langsearch_response_size(response)
         if use_bounded_callback:
@@ -179,7 +200,10 @@ def _request_json_post(url, payload, headers, timeout=LANGSEARCH_TIMEOUT):
                 if code is not None:
                     error_msg = f"LangSearch code={code} msg={error_msg}"
 
-            raise requests.HTTPError(error_msg, response=response)
+            raise requests.HTTPError(
+                error_msg,
+                response=_to_requests_response(response, status_code),
+            )
 
         if isinstance(parsed, dict):
             code = parsed.get("code")
@@ -190,7 +214,10 @@ def _request_json_post(url, payload, headers, timeout=LANGSEARCH_TIMEOUT):
                     code_int = None
                 if code_int is not None and code_int != 200:
                     msg = str(parsed.get("msg") or "LangSearch application-level error")
-                    raise requests.HTTPError(f"LangSearch code={code_int} msg={msg}", response=response)
+                    raise requests.HTTPError(
+                        f"LangSearch code={code_int} msg={msg}",
+                        response=_to_requests_response(response, status_code),
+                    )
         return parsed
     finally:
         close_response_quietly(response)
@@ -202,7 +229,16 @@ def _langsearch_request_retryable(exc: BaseException) -> bool:
         return True
     if isinstance(exc, requests.HTTPError):
         msg = str(exc).lower()
-        if any(x in msg for x in ["insufficient balance", "quota exceeded", "balance not enough"]):
+        if any(
+            x in msg
+            for x in [
+                "insufficient balance",
+                "quota exceeded",
+                "balance not enough",
+                "langsearch code=401",
+                "langsearch code=403",
+            ]
+        ):
             return False
 
         response = getattr(exc, "response", None)
@@ -494,7 +530,7 @@ def _map_langsearch_freshness(timelimit):
 
 def langsearch_search(query, api_key, max_results=8, timelimit="d", errors_out=None):
     """Performs a web search via LangSearch API."""
-    normalized_query = " ".join(str(query or "").split())
+    normalized_query = " ".join(str(query or "").split())[:500]
     if not normalized_query:
         return []
     if not api_key:
@@ -541,7 +577,7 @@ def langsearch_rerank(query, documents, api_key):
         return documents
 
     # クエリの検証と正規化。空のクエリの場合はリランクせずにそのまま返す
-    normalized_query = " ".join(str(query or "").split())
+    normalized_query = " ".join(str(query or "").split())[:500]
     if not normalized_query:
         return documents
 
@@ -655,8 +691,8 @@ def _collect_langsearch_items(
         time.monotonic() + LANGSEARCH_TOTAL_TIMEOUT_SEC
     )
     try:
-        query_list = list(queries)
-        for q in query_list[:eff_query_limit]:
+        query_list = list(itertools.islice(queries, eff_query_limit))
+        for q in query_list:
             if len(items) >= eff_limit * 2:
                 break
             try:

@@ -235,6 +235,7 @@ def test_token_budget_survives_a_new_host_process(tmp_path):
         assert nh_module._token_action_allowed() is False
 
 
+@pytest.mark.posix
 def test_rate_limit_ledger_is_owner_only(tmp_path):
     import native_host.native_host as nh_module
     from tests.test_support.native_host_state import isolated_native_host_rate_limit

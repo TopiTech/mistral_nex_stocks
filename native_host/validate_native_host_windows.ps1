@@ -37,8 +37,11 @@ function Get-OptionalProp {
   param($Obj, [string]$PropName)
   if ($null -eq $Obj) { return $null }
   $prop = $Obj.PSObject.Properties[$PropName]
-  if ($null -ne $prop) { return $prop.Value }
-  return $null
+  if ($null -eq $prop) { return $null }
+  if ($prop.Value -is [System.Array] -or $prop.Value -is [System.Collections.IList]) {
+    return ,$prop.Value
+  }
+  return $prop.Value
 }
 
 $manifest = Get-Content -LiteralPath $resolvedManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -51,6 +54,9 @@ $manifestOrigins = Get-OptionalProp $manifest 'allowed_origins'
 if (-not ($manifestName -is [string]) -or $manifestName -ne 'com.mistral_nex_stocks.host') { throw 'Invalid native host name.' }
 if (-not ($manifestType -is [string]) -or $manifestType -ne 'stdio') { throw 'Native host type must be stdio.' }
 if (-not ($manifestExecPath -is [string]) -or [string]::IsNullOrWhiteSpace($manifestExecPath)) { throw 'Native host launcher path is missing.' }
+if ($null -ne $manifestOrigins -and -not ($manifestOrigins -is [System.Array])) {
+  throw 'Manifest allowed_origins must be a JSON array.'
+}
 $origins = if ($null -ne $manifestOrigins) { @($manifestOrigins) } else { @() }
 $originCount = ($origins | Measure-Object).Count
 if (-not $isTemplate -and $originCount -eq 0) {

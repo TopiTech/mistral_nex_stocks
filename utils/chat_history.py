@@ -50,6 +50,7 @@ def _get_db_path() -> Path:
 # across threads.
 _db_initialized: bool = False
 _initialized_db_path: Path | None = None
+_last_init_error: Exception | None = None
 _db_init_lock = threading.Lock()
 
 _last_ts_lock = threading.Lock()
@@ -160,10 +161,11 @@ def _reset_db_state() -> None:
     call SQLiteChatHistoryStore._reset_for_testing() to reset instance-level
     state.
     """
-    global _db_initialized, _initialized_db_path, _fernet_instance, _fernet_master_key
+    global _db_initialized, _initialized_db_path, _last_init_error, _fernet_instance, _fernet_master_key
     with _db_init_lock:
         _db_initialized = False
         _initialized_db_path = None
+        _last_init_error = None
     with _fernet_lock:
         _fernet_instance = None
         _fernet_master_key = None
@@ -235,7 +237,7 @@ def init_db() -> None:
     the actual initialization. Subsequent calls (including concurrent ones)
     are no-ops. Runs schema migrations based on PRAGMA user_version.
     """
-    global _db_initialized, _initialized_db_path
+    global _db_initialized, _initialized_db_path, _last_init_error
     db_path = _get_db_path()
     if _db_initialized and _initialized_db_path == db_path:
         return
@@ -243,6 +245,7 @@ def init_db() -> None:
         db_path = _get_db_path()
         if _db_initialized and _initialized_db_path == db_path:
             return
+        _last_init_error = None
         try:
             import os as _os
 
@@ -285,7 +288,11 @@ def init_db() -> None:
                             pass
             _db_initialized = True
             _initialized_db_path = db_path
+            _last_init_error = None
         except Exception as e:
+            _db_initialized = False
+            _initialized_db_path = None
+            _last_init_error = e
             logger.error("Failed to initialize SQLite chat history database: %s", e)
 
 
@@ -393,6 +400,15 @@ class _ThreadConnectionGuard:
         self.close()
 
 
+class _ChatThreadLocal(threading.local):
+    """Typed thread-local storage for per-thread SQLite connections."""
+
+    conn: sqlite3.Connection | None = None
+    guard: _ThreadConnectionGuard | None = None
+    conn_epoch: int | None = None
+    db_path: Path | None = None
+
+
 class SQLiteChatHistoryStore:
     """SQLite-backed persistent chat store with dict-like compatibility.
 
@@ -417,7 +433,7 @@ class SQLiteChatHistoryStore:
     ) -> None:
         self.max_sessions = max_sessions
         self.max_msgs_per_session = max_msgs_per_session
-        self._local = threading.local()
+        self._local = _ChatThreadLocal()
         self._active_conns: set[sqlite3.Connection] = set()
         self._conns_lock = threading.Lock()
         self._conns_cond = threading.Condition(self._conns_lock)
@@ -484,6 +500,7 @@ class SQLiteChatHistoryStore:
                 except (sqlite3.Error, OSError):
                     pass
             local.conn = None
+            local.db_path = None
         if active_conns is not None and conns_lock is not None:
             to_close: list[sqlite3.Connection] = []
             try:
@@ -522,9 +539,10 @@ class SQLiteChatHistoryStore:
         stale_guard = getattr(self._local, "guard", None)
         if stale_guard is not None:
             stale_guard.conn = None
-        self._local.conn = None  # type: ignore[attr-defined]
-        self._local.guard = None  # type: ignore[attr-defined]
-        self._local.conn_epoch = None  # type: ignore[attr-defined]
+        self._local.conn = None
+        self._local.guard = None
+        self._local.conn_epoch = None
+        self._local.db_path = None
 
     def _get_connection(self) -> sqlite3.Connection:
         """Return a connection for the current thread (lazy-created per thread).
@@ -536,21 +554,33 @@ class SQLiteChatHistoryStore:
         for attempt in range(3):
             with self._conns_lock:
                 current_epoch = self._conn_epoch
+            db_path = _get_db_path()
             conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
             local_epoch = getattr(self._local, "conn_epoch", None)
+            local_db_path = getattr(self._local, "db_path", None)
             if conn is not None:
-                if local_epoch == current_epoch:
+                if local_epoch == current_epoch and local_db_path == db_path:
                     return conn
-                # Close-all ran on another thread and closed this connection; detach
-                # the stale thread-local reference before creating a replacement.
-                self._detach_local_refs()
+                if local_db_path != db_path:
+                    # DB path changed (e.g. test monkeypatch or env swap); close old handle
+                    # cleanly instead of querying the previous database file.
+                    self.close()
+                else:
+                    # Close-all ran on another thread and closed this connection; detach
+                    # the stale thread-local reference before creating a replacement.
+                    self._detach_local_refs()
             # A transient failure during the one-shot init (locked DB, WAL
             # recovery, disk error) used to leave the process without a schema
             # until restart. Retry lazily before opening the first connection.
-            db_path = _get_db_path()
             if not _db_initialized or _initialized_db_path != db_path:
                 init_db()
                 db_path = _get_db_path()
+                if _last_init_error is not None and (
+                    not _db_initialized or _initialized_db_path != db_path
+                ):
+                    raise RuntimeError(
+                        f"Chat history database initialization failed: {_last_init_error}"
+                    ) from _last_init_error
             # isolation_level=None gives us manual transaction control so
             # _execute_in_transaction can span BOTH the read and the write of a
             # read-modify-write in one transaction (C-2). Python's legacy implicit
@@ -600,6 +630,7 @@ class SQLiteChatHistoryStore:
                 self._conns_cond,
             )
             self._local.conn_epoch = created_epoch
+            self._local.db_path = db_path
             return conn
         raise RuntimeError("Failed to open SQLite chat history connection across close_all barriers")
 
@@ -634,9 +665,10 @@ class SQLiteChatHistoryStore:
         """
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
         guard = getattr(self._local, "guard", None)
-        self._local.conn = None  # type: ignore[attr-defined]
-        self._local.guard = None  # type: ignore[attr-defined]
-        self._local.conn_epoch = None  # type: ignore[attr-defined]
+        self._local.conn = None
+        self._local.guard = None
+        self._local.conn_epoch = None
+        self._local.db_path = None
         if guard is not None:
             guard.close()
         elif conn is not None:
@@ -1177,7 +1209,7 @@ class SQLiteChatHistoryStore:
             raise
         except (sqlite3.Error, OSError, IndexError) as e:
             logger.error("Failed to get chat history for session %s: %s", key, e)
-            return []
+            raise
 
     def get(self, key: str, default: Any = None) -> Any:
         """Return the messages for *key*, or *default* if key is not found."""

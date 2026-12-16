@@ -543,7 +543,14 @@ class StockDiskCache:
     # Public API
     # ------------------------------------------------------------------
 
-    def get(self, key: str, ttl: int | None = None, ignore_ttl: bool = False) -> Any | None:
+    def get(
+        self,
+        key: str,
+        ttl: int | None = None,
+        ignore_ttl: bool = False,
+        *,
+        unlink_expired: bool = True,
+    ) -> Any | None:
         """Return cached value for *key*, or ``None`` if missing / expired.
 
         The entire check-and-read sequence is performed inside the lock to
@@ -584,10 +591,11 @@ class StockDiskCache:
                     # what the ``stored_at`` field exists to prevent.
                     age = _entry_age_seconds(data, path)
                     if not ignore_ttl and age > effective_ttl:
-                        try:
-                            path.unlink(missing_ok=True)
-                        except OSError:
-                            pass
+                        if unlink_expired:
+                            try:
+                                path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
                         return None
                     return data.get("value")
                 except (
@@ -656,9 +664,9 @@ class StockDiskCache:
         path = self._entry_path(key)
         try:
             with self._lock, self._process_lock():
-                if not path.exists():
-                    return False
                 try:
+                    if not path.exists():
+                        return False
                     data = json.loads(path.read_text(encoding="utf-8"))
                     if not isinstance(data, dict):
                         return False
@@ -741,11 +749,11 @@ class StockDiskCache:
                     # payload, RecursionError for pathologically deep data).
                     # Leaving it behind leaked one orphan per failed write until
                     # the periodic stale-file sweep.
-                    if tmp_path.exists():
-                        try:
+                    try:
+                        if tmp_path.exists():
                             tmp_path.unlink()
-                        except OSError:
-                            pass
+                    except OSError:
+                        pass
 
                 if not self._maybe_run_cleanup():
                     self._evict_if_needed()
@@ -757,11 +765,11 @@ class StockDiskCache:
                 exc,
                 int(_DEGRADED_RETRY_AFTER_SEC),
             )
-            if tmp_path.exists():
-                try:
+            try:
+                if tmp_path.exists():
                     tmp_path.unlink()
-                except OSError:
-                    pass
+            except OSError:
+                pass
 
     def delete(self, key: str) -> bool:
         """Remove a specific entry.  Returns ``True`` if it existed.
@@ -772,12 +780,12 @@ class StockDiskCache:
         path = self._entry_path(key)
         try:
             with self._lock, self._process_lock():
-                if path.exists():
-                    try:
+                try:
+                    if path.exists():
                         path.unlink()
                         return True
-                    except OSError:
-                        pass
+                except OSError:
+                    pass
             return False
         except DiskCacheLockTimeout as exc:
             _note_lock_timeout()

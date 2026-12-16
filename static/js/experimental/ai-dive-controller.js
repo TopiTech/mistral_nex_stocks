@@ -840,7 +840,11 @@
         this.state?.state?.aiDiveSymbol,
       );
       const targetPrice = data.target_price_3m ?? data.target_price;
-      if (Number.isFinite(Number(targetPrice)) && Number(targetPrice) > 0) {
+      if (
+        typeof targetPrice !== "boolean" &&
+        Number.isFinite(Number(targetPrice)) &&
+        Number(targetPrice) > 0
+      ) {
         const tgtSpan = document.createElement("span");
         tgtSpan.className = "ai-target-tag";
         tgtSpan.textContent = `目標株価: ${global.ObservatoryDataAdapter.formatPrice(targetPrice, stock)}`;

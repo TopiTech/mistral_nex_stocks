@@ -350,14 +350,16 @@ def api_stock_details() -> Any:
                 if info.get("marketCap") is not None
                 else info.get("market_cap")
             ),
-            "pe_ratio": normalize_optional_number(
-                info.get("trailingPE")
-                if info.get("trailingPE") is not None
-                else info.get("forwardPE")
-                if info.get("forwardPE") is not None
-                else info.get("pe_ratio")
-                if info.get("pe_ratio") is not None
-                else info.get("pe")
+            "pe_ratio": next(
+                (
+                    val
+                    for val in (
+                        normalize_optional_number(info.get(k))
+                        for k in ("trailingPE", "forwardPE", "pe_ratio", "pe")
+                    )
+                    if val is not None
+                ),
+                None,
             ),
         }
     )

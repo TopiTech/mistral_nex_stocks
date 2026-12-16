@@ -3734,12 +3734,20 @@ function getLatestStockForDrawer(stock, wrapper) {
     stateStock?.market ||
     stock?.market ||
     wrapper?.dataset?.market;
-  return {
+  const merged = {
     ...(stock || {}),
     ...(stateStock || {}),
     ...(wrapperStock || {}),
     ...(market ? { market } : {}),
   };
+  if (stateStock) {
+    for (const key of ["shares", "avg_price", "avg_fx_rate"]) {
+      if (Object.prototype.hasOwnProperty.call(stateStock, key)) {
+        merged[key] = stateStock[key];
+      }
+    }
+  }
+  return merged;
 }
 
 function formatDrawerPrice(stock) {

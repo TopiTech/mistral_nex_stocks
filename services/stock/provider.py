@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import inspect
 import io
 import logging
 import math
@@ -16,10 +17,10 @@ import numbers
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
@@ -49,7 +50,7 @@ from utils.caching import (
     history_short_cache_key,
     legacy_history_frame_disk_key,
 )
-from utils.http_utils import close_response_quietly
+from utils.http_utils import bounded_session_get, close_response_quietly
 from utils.normalization import (
     coerce_datetime_index,
     is_bool_like,
@@ -176,6 +177,19 @@ def _normalize_major_holders_frame(df: pd.DataFrame) -> dict[str, Any]:
 # working.
 
 
+_HistFn = TypeVar("_HistFn", bound=Callable[..., Any])
+
+
+def _bind_unwrapped(target: Callable[..., Any]) -> Callable[[_HistFn], _HistFn]:
+    """Attach ``__wrapped__`` for ``inspect.unwrap`` without distorting method typing."""
+
+    def decorator(fn: _HistFn) -> _HistFn:
+        fn.__dict__["__wrapped__"] = target
+        return fn
+
+    return decorator
+
+
 class BaseStockProvider(ABC):
     """Abstract Base Class for Stock Providers."""
 
@@ -296,10 +310,19 @@ class YFinanceProvider(BaseStockProvider):
             return "INDEX"
         return None
 
-    @with_yfinance_retry(max_retries=3, base_delay=1.0, backoff_factor=2.0)
-    def get_history(self, symbol: str, period: str, interval: str = "1d") -> pd.DataFrame:
-        from constants import YFINANCE_TIMEOUT_SINGLE
-        from utils.normalization import history_circuit_key, normalize_history_frame
+    def _get_history_impl(
+        self,
+        symbol: str,
+        period: str,
+        interval: str = "1d",
+        *,
+        use_retry: bool = True,
+    ) -> pd.DataFrame:
+        from constants import (
+            HISTORY_CIRCUIT_BREAKER_OPEN_SEC,
+            HISTORY_CIRCUIT_BREAKER_THRESHOLD,
+        )
+        from utils.normalization import history_circuit_key
 
         m_state = self._get_market_state()
         # The same canonical key the route/service layer reports. Deriving it
@@ -332,28 +355,97 @@ class YFinanceProvider(BaseStockProvider):
         except (AttributeError, KeyError, RuntimeError):
             cached_hist = None
 
-        if m_state.is_circuit_open("yfinance_history", symbol=circuit_key):
-            logger.info("stock-history circuit open symbol=%s", circuit_key)
-            suppress_yfinance_retry_reset()
-            disk_hist = self._load_history_disk_fallback(symbol, period, interval)
-            if disk_hist is not None and not disk_hist.empty:
-                return disk_hist
-            return pd.DataFrame()
-        if m_state.is_yf_rate_limited():
-            logger.info("yfinance is rate-limited; skipping history fetch symbol=%s", symbol)
+        enter_fn = getattr(m_state, "enter_circuit_call", None)
+        decision = enter_fn("yfinance_history", symbol=circuit_key) if callable(enter_fn) else None
+        if isinstance(decision, tuple) and len(decision) == 3:
+            allowed, probe_claimed, deny_reason = decision
+        else:
+            allowed = not m_state.is_circuit_open("yfinance_history", symbol=circuit_key)
+            probe_claimed = False
+            deny_reason = "open" if not allowed else ""
+        if not allowed:
+            logger.info("stock-history circuit %s symbol=%s", deny_reason or "open", circuit_key)
             suppress_yfinance_retry_reset()
             disk_hist = self._load_history_disk_fallback(symbol, period, interval)
             if disk_hist is not None and not disk_hist.empty:
                 return disk_hist
             return pd.DataFrame()
 
+        try:
+            if m_state.is_yf_rate_limited():
+                logger.info("yfinance is rate-limited; skipping history fetch symbol=%s", symbol)
+                suppress_yfinance_retry_reset()
+                disk_hist = self._load_history_disk_fallback(symbol, period, interval)
+                if disk_hist is not None and not disk_hist.empty:
+                    return disk_hist
+                return pd.DataFrame()
+
+            if use_retry:
+                normalized, outcome = self._fetch_history_with_retry(
+                    symbol, period, interval, cache_key, m_state
+                )
+            else:
+                fetch_once = inspect.unwrap(self._fetch_history_with_retry)
+                normalized, outcome = fetch_once(self, symbol, period, interval, cache_key, m_state)
+            if outcome == "disk_fallback":
+                disk_hist = self._load_history_disk_fallback(symbol, period, interval)
+                if disk_hist is not None and not disk_hist.empty:
+                    return disk_hist
+                return pd.DataFrame()
+            if outcome == "success":
+                m_state.report_circuit_result("yfinance_history", success=True, symbol=circuit_key)
+            return normalized
+        except (TimeoutError, RequestsTimeout, CurlRequestsTimeout):
+            m_state.report_circuit_result(
+                "yfinance_history",
+                success=False,
+                symbol=circuit_key,
+                threshold=HISTORY_CIRCUIT_BREAKER_THRESHOLD,
+                open_sec=HISTORY_CIRCUIT_BREAKER_OPEN_SEC,
+            )
+            raise
+        except Exception as exc:
+            exc_name = type(exc).__name__
+            if not _is_yfinance_rate_limit_error(exc) and (
+                is_retriable_http_error(exc)
+                or "Timeout" in exc_name
+                or "Connection" in exc_name
+            ):
+                m_state.report_circuit_result(
+                    "yfinance_history",
+                    success=False,
+                    symbol=circuit_key,
+                    threshold=HISTORY_CIRCUIT_BREAKER_THRESHOLD,
+                    open_sec=HISTORY_CIRCUIT_BREAKER_OPEN_SEC,
+                )
+            raise
+        finally:
+            if probe_claimed and hasattr(m_state, "release_circuit_probe"):
+                m_state.release_circuit_probe("yfinance_history", symbol=circuit_key)
+
+    def _get_history_no_retry(self, symbol: str, period: str, interval: str = "1d") -> pd.DataFrame:
+        return self._get_history_impl(symbol, period, interval, use_retry=False)
+
+    @_bind_unwrapped(_get_history_no_retry)
+    def get_history(self, symbol: str, period: str, interval: str = "1d") -> pd.DataFrame:
+        return self._get_history_impl(symbol, period, interval, use_retry=True)
+
+    @with_yfinance_retry(max_retries=3, base_delay=1.0, backoff_factor=2.0)
+    def _fetch_history_with_retry(
+        self,
+        symbol: str,
+        period: str,
+        interval: str,
+        cache_key: str,
+        m_state: Any,
+    ) -> tuple[pd.DataFrame, str]:
+        from constants import YFINANCE_TIMEOUT_SINGLE
+        from utils.normalization import normalize_history_frame
+
         t = self.get_ticker(symbol)
         if not t:
             suppress_yfinance_retry_reset()
-            disk_hist = self._load_history_disk_fallback(symbol, period, interval)
-            if disk_hist is not None and not disk_hist.empty:
-                return disk_hist
-            return pd.DataFrame()
+            return pd.DataFrame(), "disk_fallback"
 
         try:
             ensure_yfinance_exceptions_visible()
@@ -366,7 +458,6 @@ class YFinanceProvider(BaseStockProvider):
             )
             if result is None or (isinstance(result, pd.DataFrame) and result.empty):
                 raise_on_price_history_last_error(t, symbol, m_state, context="get_history")
-            m_state.report_circuit_result("yfinance_history", success=True, symbol=circuit_key)
             try:
                 _shim().yf_session_manager.reset_consecutive_401_count()
             except (AttributeError, RuntimeError):
@@ -378,20 +469,8 @@ class YFinanceProvider(BaseStockProvider):
                         m_state.yfinance_short_cache[cache_key] = normalized.copy()
                 except (AttributeError, RuntimeError, TypeError) as cache_exc:
                     logger.debug("Failed to cache yfinance history for %s: %s", symbol, cache_exc)
-            return normalized
+            return normalized, "success"
         except (TimeoutError, RequestsTimeout, CurlRequestsTimeout) as timeout_exc:
-            from constants import (
-                HISTORY_CIRCUIT_BREAKER_OPEN_SEC,
-                HISTORY_CIRCUIT_BREAKER_THRESHOLD,
-            )
-
-            m_state.report_circuit_result(
-                "yfinance_history",
-                success=False,
-                symbol=circuit_key,
-                threshold=HISTORY_CIRCUIT_BREAKER_THRESHOLD,
-                open_sec=HISTORY_CIRCUIT_BREAKER_OPEN_SEC,
-            )
             logger.debug("stock-history timeout symbol=%s err=%s", symbol, timeout_exc)
             raise
         except YFTickerMissingError as exc:
@@ -399,11 +478,11 @@ class YFinanceProvider(BaseStockProvider):
             if _is_yfinance_invalid_symbol_error(exc):
                 m_state.mark_negative_cached_symbol(symbol, str(exc))
             suppress_yfinance_retry_reset()
-            return pd.DataFrame()
+            return pd.DataFrame(), "empty"
         except YFInvalidPeriodError as exc:
             logger.debug("yfinance invalid period for %s: %s", symbol, exc)
             suppress_yfinance_retry_reset()
-            return pd.DataFrame()
+            return pd.DataFrame(), "empty"
         except YFDataException:
             raise
         except (
@@ -429,21 +508,9 @@ class YFinanceProvider(BaseStockProvider):
                 or "Timeout" in exc_name
                 or "Connection" in exc_name
             ):
-                from constants import (
-                    HISTORY_CIRCUIT_BREAKER_OPEN_SEC,
-                    HISTORY_CIRCUIT_BREAKER_THRESHOLD,
-                )
-
-                m_state.report_circuit_result(
-                    "yfinance_history",
-                    success=False,
-                    symbol=circuit_key,
-                    threshold=HISTORY_CIRCUIT_BREAKER_THRESHOLD,
-                    open_sec=HISTORY_CIRCUIT_BREAKER_OPEN_SEC,
-                )
                 raise
             suppress_yfinance_retry_reset()
-            return pd.DataFrame()
+            return pd.DataFrame(), "empty"
 
     def _derive_quote_from_history(self, df: pd.DataFrame, symbol: str) -> dict | None:
         """history DataFrame の末尾行から最新の quote 相当データを合成する。
@@ -1869,7 +1936,7 @@ class YFinanceProvider(BaseStockProvider):
             }
             resp = None
             try:
-                resp = sess.get(url, params=params, timeout=10)
+                resp = bounded_session_get(sess, url, params=params, timeout=10)
                 resp.raise_for_status()
                 data = resp.json()
             finally:

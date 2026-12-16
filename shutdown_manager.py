@@ -158,7 +158,7 @@ class ShutdownTokenManager:
                         try:
                             entry = json.loads(raw)
                             token = unprotect_data(entry, "shutdown_token")
-                        except (json.JSONDecodeError, TypeError, ValueError):
+                        except (json.JSONDecodeError, TypeError, ValueError, RuntimeError):
                             self.logger.warning(
                                 "Ignoring legacy plaintext shutdown token file; regenerating secure token."
                             )
@@ -229,12 +229,12 @@ class ShutdownTokenManager:
         # cannot leave the migrated token active without its consumed marker.
         try:
             self._migrate_single_legacy_file(self._legacy_used_marker, self.used_marker)
-        except OSError:
-            pass
+        except (OSError, UnicodeDecodeError) as exc:
+            self.logger.warning("Failed to migrate legacy shutdown used-marker: %s", exc)
         try:
             self._migrate_single_legacy_file(self._legacy_token_file, self.token_file)
-        except OSError:
-            pass
+        except (OSError, UnicodeDecodeError) as exc:
+            self.logger.warning("Failed to migrate legacy shutdown token file: %s", exc)
 
     def consume_shutdown_token(self, token: str) -> bool:
         """Validate and mark the shutdown token as used (consume).

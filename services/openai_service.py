@@ -202,6 +202,8 @@ def _openai_response_has_content(data: Any) -> bool:
     content = message.get("content")
     if isinstance(content, dict):
         return bool(content)
+    if isinstance(content, list):
+        return bool(_extract_openai_delta_content(content).strip())
     return bool(content and str(content).strip())
 
 
@@ -536,6 +538,17 @@ def _extract_and_parse_openai_json(
     if isinstance(raw_content, dict):
         parsed_dict = raw_content
     elif isinstance(raw_content, list):
+        is_part_list = any(
+            isinstance(part, dict)
+            and "type" in part
+            and ("text" in part or "value" in part or "content" in part)
+            for part in raw_content
+        )
+        if is_part_list:
+            extracted_parts = _extract_openai_delta_content(raw_content).strip()
+            if extracted_parts:
+                return _extract_and_parse_openai_json(extracted_parts, pydantic_cls=pydantic_cls)
+            return None, raw_content
         if pydantic_cls is not None:
             try:
                 validated_model = pydantic_cls.model_validate(raw_content)
@@ -591,7 +604,13 @@ def _extract_and_parse_openai_json(
                 pass
 
         if parsed_dict is None:
-            for parse_fn in (json.loads, lambda s: json.loads(s, strict=False)):
+            def _reject_nonfinite(token: str) -> Any:
+                raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+            for parse_fn in (
+                lambda s: json.loads(s, parse_constant=_reject_nonfinite),
+                lambda s: json.loads(s, strict=False, parse_constant=_reject_nonfinite),
+            ):
                 try:
                     obj = parse_fn(json_str)
                     if isinstance(obj, dict):

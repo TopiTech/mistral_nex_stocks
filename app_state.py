@@ -172,7 +172,9 @@ class BackendLogFilter(logging.Filter):
             return True
         if record.levelno < logging.INFO:
             return self.log_level <= record.levelno
-        msg = record.getMessage()
+        from utils.text_utils import safe_log_message
+
+        msg = safe_log_message(record)
         return any(pattern in msg for pattern in IMPORTANT_INFO_PATTERNS)
 
 
@@ -180,7 +182,9 @@ class PollingFilter(logging.Filter):
     """Filters out verbose polling log messages."""
 
     def filter(self, record):
-        msg = record.getMessage()
+        from utils.text_utils import safe_log_message
+
+        msg = safe_log_message(record)
         return not (
             " 200 -" in msg
             and any(x in msg for x in ["GET /api/indices", "GET /api/health", "GET /api/stocks"])
@@ -229,6 +233,9 @@ class AppState:
         # Serializes shutdown_executors(): atexit and signal handlers can both
         # invoke it concurrently, so the check-then-set guard must be atomic.
         self._shutdown_executors_lock = threading.Lock()
+        self._shutdown_executors_done = False
+        self._shutdown_executors_complete = threading.Event()
+        self._shutdown_executors_owner_tid: int | None = None
         self.history_fetch_inflight = set()
         self.history_fetch_lock = threading.Lock()
         self.info_fetch_inflight = set()
@@ -388,77 +395,91 @@ class AppState:
         to avoid double-close errors when the SDK or DB layer rejects a
         second invocation.
         """
+        complete_evt = getattr(self, "_shutdown_executors_complete", None)
+        is_owner = False
+        wait_for_owner = False
         with self._shutdown_executors_lock:
             if getattr(self, "_shutdown_executors_done", False):
-                return
-            self._shutdown_executors_done = True
-
+                owner_tid = getattr(self, "_shutdown_executors_owner_tid", None)
+                wait_for_owner = complete_evt is not None and owner_tid != threading.get_ident()
+            else:
+                self._shutdown_executors_done = True
+                self._shutdown_executors_owner_tid = threading.get_ident()
+                is_owner = True
+        if not is_owner:
+            if wait_for_owner and complete_evt is not None:
+                complete_evt.wait(timeout=10.0)
+            return
         try:
-            # TradingView WS ・Yahoo JP スクレイパー・PTS ループを停止する（R12）。
-            # 遅延 import: app_state と互いにトップレベル import しないことで循環を回避。
-            from services.realtime_engine import realtime_market_engine
+            try:
+                # TradingView WS ・Yahoo JP スクレイパー・PTS ループを停止する（R12）。
+                # 遅延 import: app_state と互いにトップレベル import しないことで循環を回避。
+                from services.realtime_engine import realtime_market_engine
 
-            realtime_market_engine.stop()
-        except Exception as e:
-            logger.debug("Error stopping realtime market engine: %s", e)
+                realtime_market_engine.stop()
+            except Exception as e:
+                logger.debug("Error stopping realtime market engine: %s", e)
 
-        try:
-            self.execution.shutdown()
-        except Exception as e:
-            logger.debug("Error shutting down execution pools: %s", e)
+            try:
+                self.execution.shutdown()
+            except Exception as e:
+                logger.debug("Error shutting down execution pools: %s", e)
 
-        try:
-            from services.news_service import shutdown_news_fanout_pool
+            try:
+                from services.news_service import shutdown_news_fanout_pool
 
-            shutdown_news_fanout_pool(wait=False)
-        except Exception as e:
-            logger.debug("Error shutting down news fanout pool: %s", e)
+                shutdown_news_fanout_pool(wait=False)
+            except Exception as e:
+                logger.debug("Error shutting down news fanout pool: %s", e)
 
-        try:
-            from services.search.ddgs import shutdown_ddgs_pool
+            try:
+                from services.search.ddgs import shutdown_ddgs_pool
 
-            shutdown_ddgs_pool(wait=False)
-        except Exception as e:
-            logger.debug("Error shutting down ddgs search pool: %s", e)
+                shutdown_ddgs_pool(wait=False)
+            except Exception as e:
+                logger.debug("Error shutting down ddgs search pool: %s", e)
 
-        try:
-            yf_session_manager.close_all()
-        except Exception as e:
-            logger.debug("Error closing YFinance sessions: %s", e)
+            try:
+                yf_session_manager.close_all()
+            except Exception as e:
+                logger.debug("Error closing YFinance sessions: %s", e)
 
-        try:
-            fallback_provider = getattr(self, "fallback_provider", None)
-            if fallback_provider is not None and hasattr(fallback_provider, "close"):
-                fallback_provider.close()
-        except Exception as e:
-            logger.debug("Error closing fallback provider sessions: %s", e)
+            try:
+                fallback_provider = getattr(self, "fallback_provider", None)
+                if fallback_provider is not None and hasattr(fallback_provider, "close"):
+                    fallback_provider.close()
+            except Exception as e:
+                logger.debug("Error closing fallback provider sessions: %s", e)
 
-        with self._yfinance_cache_lock:
-            self._cleanup_yfinance_cache()
+            with self._yfinance_cache_lock:
+                self._cleanup_yfinance_cache()
 
-        try:
-            if hasattr(self, "sse_announcer_mode1"):
-                self.sse_announcer_mode1.close()
-            if hasattr(self, "sse_announcer_mode2"):
-                self.sse_announcer_mode2.close()
-        except Exception as e:
-            logger.debug("Error closing SSE announcers: %s", e)
+            try:
+                if hasattr(self, "sse_announcer_mode1"):
+                    self.sse_announcer_mode1.close()
+                if hasattr(self, "sse_announcer_mode2"):
+                    self.sse_announcer_mode2.close()
+            except Exception as e:
+                logger.debug("Error closing SSE announcers: %s", e)
 
-        try:
-            if hasattr(self, "ai") and hasattr(self.ai, "close_all_clients"):
-                self.ai.close_all_clients()
-        except Exception as e:
-            logger.debug("Error closing AI clients on shutdown: %s", e)
+            try:
+                if hasattr(self, "ai") and hasattr(self.ai, "close_all_clients"):
+                    self.ai.close_all_clients()
+            except Exception as e:
+                logger.debug("Error closing AI clients on shutdown: %s", e)
 
-        try:
-            if (
-                hasattr(self, "ai")
-                and hasattr(self.ai, "chat_history")
-                and hasattr(self.ai.chat_history, "close_all")
-            ):
-                self.ai.chat_history.close_all()
-        except Exception as e:
-            logger.debug("Error closing chat history connections: %s", e)
+            try:
+                if (
+                    hasattr(self, "ai")
+                    and hasattr(self.ai, "chat_history")
+                    and hasattr(self.ai.chat_history, "close_all")
+                ):
+                    self.ai.chat_history.close_all()
+            except Exception as e:
+                logger.debug("Error closing chat history connections: %s", e)
+        finally:
+            if complete_evt is not None:
+                complete_evt.set()
 
     def get_or_create_shutdown_token(self) -> str:
         return self.shutdown_manager.get_or_create_shutdown_token()

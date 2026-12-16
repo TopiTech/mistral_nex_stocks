@@ -530,7 +530,10 @@ def rate_limit(
                     # bounded parser here so a chunked request cannot be fully
                     # decoded under Flask's broader application-wide limit
                     # merely to inspect its polling token.
-                    raw_token = (_parse_json_request() or {}).get("request_token")
+                    parsed_body = _parse_json_request()
+                    raw_token = (
+                        parsed_body.get("request_token") if isinstance(parsed_body, dict) else None
+                    )
                 except RequestEntityTooLarge:
                     raise
                 except Exception:

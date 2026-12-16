@@ -1225,7 +1225,9 @@
       const assigned =
         this._orbitAssignmentCache &&
         this._orbitAssignmentCache.stockList === stocks &&
-        this._orbitAssignmentCache.selectedSymbol === stateData.selectedSymbol
+        this._orbitAssignmentCache.selectedSymbol ===
+          stateData.selectedSymbol &&
+        this._orbitAssignmentCache.radii === this.radii
           ? this._orbitAssignmentCache.result
           : this.assignOrbits(stocks, stateData.selectedSymbol);
 

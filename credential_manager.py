@@ -385,7 +385,9 @@ def save_api_credentials(
             if update_custom_ai_prompt:
                 cfg["custom_ai_prompt"] = (custom_ai_prompt or "").strip()
             if mistral_model is not None:
-                cfg["mistral_model"] = mistral_model
+                cleaned_model = mistral_model.strip()
+                if cleaned_model:
+                    cfg["mistral_model"] = cleaned_model
             if api_mode is not None:
                 cfg["mistral_api_mode"] = api_mode if api_mode in VALID_API_MODES else API_MODE_CHAT
             if agent_id is not None:
@@ -860,10 +862,11 @@ def set_model_name(model_name: str) -> bool:
     """Mistralモデル名を設定・保存"""
     from config_utils import resolve_model_target
 
-    resolved = resolve_model_target(model_name)
-    target_name = (
-        resolved.get("name", model_name) if isinstance(resolved, dict) else model_name.strip()
-    )
+    cleaned_model = _require_string_setting(model_name, "mistral_model").strip()
+    if not cleaned_model:
+        raise ValueError("mistral_model must not be empty")
+    resolved = resolve_model_target(cleaned_model)
+    target_name = resolved.get("name", cleaned_model) if isinstance(resolved, dict) else cleaned_model
     with config_store.config_update_lock():
         cfg = config_store.load_config()
         if config_store.is_config_unreadable(cfg):

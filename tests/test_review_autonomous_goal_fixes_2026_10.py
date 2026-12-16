@@ -221,7 +221,7 @@ def test_ai_portfolio_schema_validation_integration(client):
 
 def test_storage_save_user_stocks_concurrency():
     """save_user_stocks must serialize disk operations while freeing user_stocks_lock."""
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         tmp_stocks = Path(td) / "user_stocks.json"
         with (
             patch("utils.storage.USER_STOCKS_FILE", tmp_stocks),
@@ -241,7 +241,8 @@ def test_storage_save_user_stocks_concurrency():
             for t in threads:
                 t.start()
             for t in threads:
-                t.join(timeout=5.0)
+                t.join(timeout=10.0)
+                assert not t.is_alive()
 
             assert len(errors) == 0
             assert tmp_stocks.exists()

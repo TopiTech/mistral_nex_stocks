@@ -18,7 +18,7 @@ from utils.networking import (
     check_admin_token,
     get_allowed_cors_origins,
 )
-from utils.text_utils import _short_text
+from utils.text_utils import _short_text, sanitize_log_text
 
 logger = logging.getLogger("app")
 
@@ -112,9 +112,9 @@ def _enforce_sec_fetch_site_check():
     ):
         logger.warning(
             "Block mutating %s without trusted Origin: Sec-Fetch-Site=%s path=%s",
-            request.method,
-            sec_fetch_site or "(missing)",
-            request.path,
+            sanitize_log_text(request.method),
+            sanitize_log_text(sec_fetch_site or "(missing)"),
+            sanitize_log_text(request.path),
         )
         return _forbidden_cross_site_response()
     # Hardening for costly GETs: when strict mode is enabled, a loopback caller
@@ -131,8 +131,8 @@ def _enforce_sec_fetch_site_check():
     ):
         logger.warning(
             "Block costly GET without trusted Origin: Sec-Fetch-Site=%s path=%s",
-            sec_fetch_site or "(missing)",
-            request.path,
+            sanitize_log_text(sec_fetch_site or "(missing)"),
+            sanitize_log_text(request.path),
         )
         return _forbidden_cross_site_response()
     # M-7: "cross-site" is the only metadata value that reliably indicates a
@@ -161,8 +161,8 @@ def _enforce_sec_fetch_site_check():
                 return None
             logger.warning(
                 "Block cross-site request to %s: Origin/Referer not allowed. Sec-Fetch-Site=%s",
-                request.path,
-                sec_fetch_site,
+                sanitize_log_text(request.path),
+                sanitize_log_text(sec_fetch_site),
             )
             return _forbidden_cross_site_response()
 
@@ -180,9 +180,9 @@ def _log_request_start():
         current_app.logger.info(
             "REQ start id=%s method=%s path=%s remote=%s origin=%s ua=%s",
             g.request_id,
-            request.method,
-            mask_sensitive_url(request.full_path),
-            request.remote_addr,
+            sanitize_log_text(request.method),
+            sanitize_log_text(mask_sensitive_url(request.full_path)),
+            sanitize_log_text(request.remote_addr),
             _short_text(request.headers.get("Origin"), 80),
             _short_text(request.headers.get("User-Agent"), 120),
         )
@@ -231,7 +231,8 @@ def add_extension_cors_headers(response):
     status_code = int(response.status_code or 0)
     from utils.networking import mask_sensitive_url
 
-    _masked_path = mask_sensitive_url(request.full_path)
+    _masked_path = sanitize_log_text(mask_sensitive_url(request.full_path))
+    _method = sanitize_log_text(request.method)
     if status_code >= 400:
         if status_code == 404:
             # 頻繁に発生し、かつ対応不要な404エラーをINFOレベルに下げる（本番ログのノイズ防止）
@@ -247,7 +248,7 @@ def add_extension_cors_headers(response):
                 logger.info(
                     "REQ end id=%s method=%s path=%s status=%s elapsed_ms=%s",
                     req_id,
-                    request.method,
+                    _method,
                     _masked_path,
                     status_code,
                     elapsed_ms,
@@ -256,7 +257,7 @@ def add_extension_cors_headers(response):
                 logger.warning(
                     "REQ end id=%s method=%s path=%s status=%s elapsed_ms=%s",
                     req_id,
-                    request.method,
+                    _method,
                     _masked_path,
                     status_code,
                     elapsed_ms,
@@ -265,7 +266,7 @@ def add_extension_cors_headers(response):
             logger.warning(
                 "REQ end id=%s method=%s path=%s status=%s elapsed_ms=%s",
                 req_id,
-                request.method,
+                _method,
                 _masked_path,
                 status_code,
                 elapsed_ms,
@@ -274,7 +275,7 @@ def add_extension_cors_headers(response):
         logger.info(
             "REQ end id=%s method=%s path=%s status=%s elapsed_ms=%s",
             req_id,
-            request.method,
+            _method,
             _masked_path,
             status_code,
             elapsed_ms,

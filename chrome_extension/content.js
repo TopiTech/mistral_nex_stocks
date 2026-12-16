@@ -412,11 +412,23 @@
       jpRegex.lastIndex = 0;
       while ((match = jpRegex.exec(text)) !== null) {
         const code = match[1];
+        const codePrefix = Number.parseInt(code.slice(0, 3), 10);
+        if (!Number.isFinite(codePrefix) || codePrefix < 130) {
+          continue; // TSE stock codes start at 1300 / 130A
+        }
         const hasTSuffix = match[0].toUpperCase().endsWith(".T");
         const beforeChar = match.index > 0 ? text[match.index - 1] : "";
         if (!hasTSuffix) {
-          if (beforeChar === "$") {
-            continue; // skip USD currency amounts like $1000
+          if (beforeChar === "$" || beforeChar === "¥" || beforeChar === "￥") {
+            continue; // skip currency amounts like $1500 or ¥1500
+          }
+          const afterText = text.slice(match.index + match[0].length);
+          if (
+            /^\s*(?:円|万|億|兆|株|口|年|月|日|時|分|秒|個|本|枚|社|件|名|人|回|台|店舗|%|％)/.test(
+              afterText,
+            )
+          ) {
+            continue; // skip counts, prices, and year/date tokens with unit suffixes
           }
           // 素の4文字コード(価格・数量・ID等と同形)は年度窓の内外を問わず
           // 株式文脈必須にする(FE-ext-8)。文脈 = 前後20文字の
@@ -432,11 +444,20 @@
             `[（(]\\s*${code}(?:\\.T)?\\s*[)）]`,
           ).test(surrounding);
 
-          const hasStockContext =
-            isParenthesized ||
-            /(?:株|コード|銘柄|東証|証券|プライム|スタンダード|グロース|ホールディングス)/.test(
-              surrounding,
-            );
+          const numericCode = /^\d{4}$/.test(code)
+            ? Number.parseInt(code, 10)
+            : null;
+          const isYearRange =
+            numericCode !== null && numericCode >= 1900 && numericCode <= 2100;
+          const hasStockContext = isYearRange
+            ? isParenthesized ||
+              /(?:コード|銘柄|東証|証券|TSE|プライム|スタンダード|グロース)/.test(
+                surrounding,
+              )
+            : isParenthesized ||
+              /(?:株|コード|銘柄|東証|証券|プライム|スタンダード|グロース|ホールディングス)/.test(
+                surrounding,
+              );
 
           if (!hasStockContext) {
             continue; // skip bare 4-char codes without stock context

@@ -33,6 +33,7 @@ from services.search_service import (
 from utils.caching import (
     CACHE_FETCHING,
     _set_cached_value,
+    clear_cache_key,
     get_cached,
     get_cached_context_with_negative_cache,
 )
@@ -129,6 +130,13 @@ class NewsService:
             # across requests, so concurrent /api/news calls cannot spawn
             # unbounded thread counts.
             inner_pool = _get_news_fanout_pool()
+            if force_refresh:
+                for ctx_key in (
+                    f"market_news_context_us_{strategy}",
+                    f"market_news_context_jp_{strategy}",
+                ):
+                    clear_cache_key(ctx_key)
+                    clear_cache_key(f"{ctx_key}__negative")
             # 1. バックグラウンドタスクの投入
             fut_us_ctx = inner_pool.submit(
                 get_cached_context_with_negative_cache,
@@ -390,12 +398,14 @@ class NewsService:
             try:
                 # D-3: 共通パースヘルパーで dict/parsed/文字列JSON を正規化
                 payload = normalize_chat_parse_payload(combined_res)
-                if isinstance(payload, dict):
-                    return {
+                if isinstance(payload, dict) and any(k in payload for k in ("us", "jp", "trends")):
+                    normalized = {
                         "us": _section_text(payload.get("us")),
                         "jp": _section_text(payload.get("jp")),
                         "trends": _section_text(payload.get("trends")),
                     }
+                    if any(v.strip() for v in normalized.values()):
+                        return normalized
                 raw_content = extract_chat_content(combined_res, preserve_for_history=False)
                 if (
                     isinstance(raw_content, str)

@@ -264,9 +264,19 @@ def reset_app_state():
         yf_session_manager._reset_for_testing()
         config_store._reset_legacy_merge_flag()
         config_store._CONFIG_CORRUPTED = False
+        config_store._CONFIG_TRANSIENT_READ_FAILED = False
+        try:
+            import utils.networking as _networking
+
+            _networking._cors_origins_cache = None
+            _networking._cors_origins_cache_ts = 0.0
+        except Exception:
+            pass
         try:
             from app_state import app_state as _app_state
 
+            with _app_state.market.user_stocks_lock:
+                _app_state.market.user_stocks_load_error = False
             _sm = getattr(_app_state, "shutdown_manager", None)
             if _sm is not None:
                 with _sm._lock:
@@ -281,6 +291,8 @@ def reset_app_state():
             Path(test_temp_dir.name) / "native_host_rate_limit.json",
             Path(test_temp_dir.name) / ".mns_shutdown_token",
             Path(test_temp_dir.name) / ".mns_shutdown_token.used",
+            Path(test_temp_dir.name) / ".backend.pid",
+            Path(test_temp_dir.name) / ".backend.start.lock",
         ):
             try:
                 _f.unlink(missing_ok=True)
@@ -337,6 +349,14 @@ def reset_app_state():
             _bg.announce_current_market_state = lambda: None  # type: ignore[assignment]
             _bg.fetch_stocks_batch = lambda items, snapshot_ts_ms=None, **kwargs: []  # type: ignore[assignment]
             _bg.fetch_index_data = lambda *a, **kw: None  # type: ignore[assignment]
+            if "app" in sys.modules:
+                import app as _app_mod_warmup
+
+                def _noop_schedule_news_warmup() -> None:
+                    return None
+
+                if hasattr(_app_mod_warmup, "schedule_news_warmup"):
+                    _app_mod_warmup.schedule_news_warmup = _noop_schedule_news_warmup
         except Exception:
             pass
 

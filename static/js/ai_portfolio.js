@@ -1782,7 +1782,12 @@
               bodyColor: "#cbd5e1",
               callbacks: {
                 label: (tooltipCtx) => {
-                  const value = tooltipCtx.raw;
+                  const raw = tooltipCtx.raw;
+                  const value =
+                    typeof raw === "boolean" ? Number.NaN : Number(raw);
+                  if (!Number.isFinite(value)) {
+                    return ` ${tooltipCtx.dataset.label}: --`;
+                  }
                   if (tooltipCtx.datasetIndex === 1) {
                     return ` ${tooltipCtx.dataset.label}: ${formatYen(value)}`;
                   }

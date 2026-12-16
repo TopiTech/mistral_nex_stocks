@@ -1,6 +1,8 @@
 import copy
 import logging
+import threading
 import time
+from contextlib import contextmanager
 from datetime import UTC, datetime
 
 import pandas as pd
@@ -100,33 +102,37 @@ def _history_unavailable_payload(
     }
 
 
+_OWNED_HISTORY_PROBES = threading.local()
+
+
+def _is_history_probe_owned(circuit_key: str) -> bool:
+    owned = getattr(_OWNED_HISTORY_PROBES, "keys", None)
+    return isinstance(owned, set) and circuit_key in owned
+
+
+@contextmanager
+def _owned_history_probe(circuit_key: str, *, active: bool):
+    if not active:
+        yield
+        return
+    owned = getattr(_OWNED_HISTORY_PROBES, "keys", None)
+    if not isinstance(owned, set):
+        owned = set()
+        _OWNED_HISTORY_PROBES.keys = owned
+    added = circuit_key not in owned
+    if added:
+        owned.add(circuit_key)
+    try:
+        yield
+    finally:
+        if added:
+            owned.discard(circuit_key)
+
+
 @with_yfinance_retry(max_retries=3, base_delay=1.0, backoff_factor=2.0)
-def _history_with_timeout(period_value, interval_value, symbol, market=None):
-    now = time.time()
-    # Clean up old circuit states occasionally
-    cleanup_history_circuit_state(now_ts=now)
-
-    # Derive the key through the shared helper so the route, async task,
-    # service, and provider all count failures in the same breaker bucket.
-    circuit_key = history_circuit_key(symbol, market)
-
-    short_cache_key = _history_short_cache_key(symbol, period_value, interval_value)
-    with app_state.yfinance_short_cache_lock:
-        cached_short = app_state.yfinance_short_cache.get(short_cache_key)
-    if isinstance(cached_short, pd.DataFrame):
-        suppress_yfinance_retry_reset()
-        return cached_short.copy()
-
-    if app_state.market.is_yf_rate_limited():
-        logger.info("yfinance is currently rate-limited; skipping history fetch symbol=%s", symbol)
-        suppress_yfinance_retry_reset()
-        return pd.DataFrame()
-
-    if app_state.market.is_circuit_open("yfinance_history", symbol=circuit_key):
-        logger.info("stock-history circuit open symbol=%s", circuit_key)
-        suppress_yfinance_retry_reset()
-        return pd.DataFrame()
-
+def _history_attempt_with_retry(
+    period_value, interval_value, symbol, market, short_cache_key
+):
     # Acquire semaphore with timeout to protect Web threads from blocking
     acquired = app_state.market.yfinance_history_semaphore.acquire(
         blocking=True, timeout=HISTORY_SEMAPHORE_TIMEOUT
@@ -145,7 +151,7 @@ def _history_with_timeout(period_value, interval_value, symbol, market=None):
         t = safe_get_ticker(symbol)
         if not t:
             suppress_yfinance_retry_reset()
-            return pd.DataFrame()
+            return pd.DataFrame(), "empty"
         ensure_yfinance_exceptions_visible()
         hist = t.history(
             period=period_value,
@@ -156,20 +162,12 @@ def _history_with_timeout(period_value, interval_value, symbol, market=None):
         )
         if hist is None or (isinstance(hist, pd.DataFrame) and hist.empty):
             raise_on_price_history_last_error(t, symbol, app_state.market, context="_history_with_timeout")
-        app_state.market.report_circuit_result("yfinance_history", success=True, symbol=circuit_key)
         normalized = normalize_history_frame(hist)
         if not normalized.empty:
             with app_state.yfinance_short_cache_lock:
                 app_state.yfinance_short_cache[short_cache_key] = normalized.copy()
-        return normalized
+        return normalized, "success"
     except (TimeoutError, RequestsTimeout, CurlRequestsTimeout) as timeout_exc:
-        app_state.market.report_circuit_result(
-            "yfinance_history",
-            success=False,
-            symbol=circuit_key,
-            threshold=HISTORY_CIRCUIT_BREAKER_THRESHOLD,
-            open_sec=HISTORY_CIRCUIT_BREAKER_OPEN_SEC,
-        )
         logger.debug("stock-history timeout symbol=%s err=%s", symbol, timeout_exc)
         raise
     except YFTickerMissingError as exc:
@@ -177,11 +175,11 @@ def _history_with_timeout(period_value, interval_value, symbol, market=None):
         if _is_yfinance_invalid_symbol_error(exc):
             app_state.market.mark_negative_cached_symbol(symbol, str(exc))
         suppress_yfinance_retry_reset()
-        return pd.DataFrame()
+        return pd.DataFrame(), "empty"
     except YFInvalidPeriodError as exc:
         logger.debug("stock-history invalid period symbol=%s err=%s", symbol, exc)
         suppress_yfinance_retry_reset()
-        return pd.DataFrame()
+        return pd.DataFrame(), "empty"
     except YFDataException:
         raise
     except (
@@ -211,6 +209,64 @@ def _history_with_timeout(period_value, interval_value, symbol, market=None):
             or "Timeout" in exc_name
             or "Connection" in exc_name
         ):
+            raise
+        suppress_yfinance_retry_reset()
+        return pd.DataFrame(), "empty"
+    finally:
+        if acquired:
+            app_state.market.yfinance_history_semaphore.release()
+
+
+def _history_with_timeout(period_value, interval_value, symbol, market=None):
+    now = time.time()
+    # Clean up old circuit states occasionally
+    cleanup_history_circuit_state(now_ts=now)
+
+    # Derive the key through the shared helper so the route, async task,
+    # service, and provider all count failures in the same breaker bucket.
+    circuit_key = history_circuit_key(symbol, market)
+
+    short_cache_key = _history_short_cache_key(symbol, period_value, interval_value)
+    with app_state.yfinance_short_cache_lock:
+        cached_short = app_state.yfinance_short_cache.get(short_cache_key)
+    if isinstance(cached_short, pd.DataFrame):
+        suppress_yfinance_retry_reset()
+        return cached_short.copy()
+
+    if app_state.market.is_yf_rate_limited():
+        logger.info("yfinance is currently rate-limited; skipping history fetch symbol=%s", symbol)
+        suppress_yfinance_retry_reset()
+        return pd.DataFrame()
+
+    if _is_history_probe_owned(circuit_key):
+        if app_state.market.is_circuit_open("yfinance_history", symbol=circuit_key):
+            logger.info("stock-history circuit open symbol=%s", circuit_key)
+            suppress_yfinance_retry_reset()
+            return pd.DataFrame()
+        probe_claimed = False
+    else:
+        allowed, probe_claimed, deny_reason = app_state.market.enter_circuit_call(
+            "yfinance_history", symbol=circuit_key
+        )
+        if not allowed:
+            logger.info("stock-history circuit %s symbol=%s", deny_reason or "open", circuit_key)
+            suppress_yfinance_retry_reset()
+            return pd.DataFrame()
+
+    try:
+        normalized, outcome = _history_attempt_with_retry(
+            period_value, interval_value, symbol, market, short_cache_key
+        )
+        if outcome == "success":
+            app_state.market.report_circuit_result(
+                "yfinance_history", success=True, symbol=circuit_key
+            )
+        return normalized
+    except (TimeoutError, RequestsTimeout, CurlRequestsTimeout) as timeout_exc:
+        if (
+            not isinstance(timeout_exc, _HistorySemaphoreTimeoutError)
+            and "server overloaded" not in str(timeout_exc)
+        ):
             app_state.market.report_circuit_result(
                 "yfinance_history",
                 success=False,
@@ -218,12 +274,25 @@ def _history_with_timeout(period_value, interval_value, symbol, market=None):
                 threshold=HISTORY_CIRCUIT_BREAKER_THRESHOLD,
                 open_sec=HISTORY_CIRCUIT_BREAKER_OPEN_SEC,
             )
-            raise
-        suppress_yfinance_retry_reset()
-        return pd.DataFrame()
+        raise
+    except Exception as exc:
+        exc_name = type(exc).__name__
+        if not is_yfinance_rate_limit_error(exc) and (
+            is_retriable_http_error(exc)
+            or "Timeout" in exc_name
+            or "Connection" in exc_name
+        ):
+            app_state.market.report_circuit_result(
+                "yfinance_history",
+                success=False,
+                symbol=circuit_key,
+                threshold=HISTORY_CIRCUIT_BREAKER_THRESHOLD,
+                open_sec=HISTORY_CIRCUIT_BREAKER_OPEN_SEC,
+            )
+        raise
     finally:
-        if acquired:
-            app_state.market.yfinance_history_semaphore.release()
+        if probe_claimed:
+            app_state.market.release_circuit_probe("yfinance_history", symbol=circuit_key)
 
 
 def fetch_history_sync_impl(symbol, market, period, interval="auto"):
@@ -510,7 +579,8 @@ def fetch_history_async_task(
     probe_rate_limited = False
     circuit_key = history_circuit_key(symbol, market)
     try:
-        res = fetch_history_sync_impl(symbol, market, period, interval=interval)
+        with _owned_history_probe(circuit_key, active=bool(probe)):
+            res = fetch_history_sync_impl(symbol, market, period, interval=interval)
         if isinstance(res, dict) and res.pop("local_overload", False):
             probe_local_overload = True
         if isinstance(res, dict) and res.get("error_code") == int(ErrorCode.API_RATE_LIMITED):

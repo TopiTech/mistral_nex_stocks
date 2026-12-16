@@ -118,18 +118,22 @@ def _interpolate_and_fluctuate_market(
                     if current_price_val is not None and current_price_val > 0
                     else target_price
                 )
-                diff = target_price - current_price
-                step = diff * 0.25
-
-                if is_open and _get_simulate_fluctuation() and random.random() < 0.25:  # nosec B311
-                    volatility = 0.0002
-                    step += target_price * random.uniform(-volatility, volatility)  # nosec B311
-
-                new_price = current_price + step
-                new_price = max(target_price * 0.99, min(target_price * 1.01, new_price))
-
                 is_jpy = (c_item.get("currency") == "JPY") or (sym.endswith(".T"))
                 decimals = 2 if is_jpy else 4
+
+                diff = target_price - current_price
+                fluctuate_delta = 0.0
+                if is_open and _get_simulate_fluctuation() and random.random() < 0.25:  # nosec B311
+                    volatility = 0.0002
+                    fluctuate_delta = target_price * random.uniform(-volatility, volatility)  # nosec B311
+
+                snap_threshold = 10.0 ** (-decimals)
+                if fluctuate_delta == 0.0 and abs(diff) <= snap_threshold:
+                    new_price = target_price
+                else:
+                    step = (diff * 0.25) + fluctuate_delta
+                    new_price = current_price + step
+                    new_price = max(target_price * 0.99, min(target_price * 1.01, new_price))
 
                 # Derive change from the price actually published. Computing
                 # it from the unrounded interpolation made ``price - prev_close``

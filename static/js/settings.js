@@ -1797,6 +1797,12 @@ if (
   typeof window.addEventListener === "function"
 ) {
   const cleanupSettingsResources = () => {
+    if (typeof stocksLoadGeneration === "number") {
+      stocksLoadGeneration += 1;
+    }
+    if (typeof credentialsStateGeneration === "number") {
+      credentialsStateGeneration += 1;
+    }
     if (stocksLoadRetryTimer) {
       clearTimeout(stocksLoadRetryTimer);
       stocksLoadRetryTimer = null;

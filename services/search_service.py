@@ -41,7 +41,7 @@ from utils.caching import _get_cached_value, _set_cached_value
 logger = logging.getLogger(__name__)
 
 _TRENDS_SYNC_LOCK = threading.Lock()
-_TRENDS_SYNC_INFLIGHT: dict[tuple[str, bool], threading.Event] = {}
+_TRENDS_SYNC_INFLIGHT: dict[str, threading.Event] = {}
 _TRENDS_SYNC_OUTCOMES: weakref.WeakKeyDictionary[threading.Event, list[str]] = (
     weakref.WeakKeyDictionary()
 )
@@ -513,7 +513,7 @@ def _get_market_trending_titles(
         if isinstance(cached, str) and cached.strip():
             return [t.strip() for t in re.split(r"[\n,、]+", cached) if t.strip()]
 
-    inflight_key = (cache_key, bool(force_refresh))
+    inflight_key = cache_key
     is_leader = False
     wait_event: threading.Event | None = None
     with _TRENDS_SYNC_LOCK:
@@ -526,17 +526,23 @@ def _get_market_trending_titles(
             is_leader = True
 
     if not is_leader and wait_event is not None:
-        wait_event.wait(timeout=30.0)
+        signaled = wait_event.wait(timeout=30.0)
         with _TRENDS_SYNC_LOCK:
             outcome = _TRENDS_SYNC_OUTCOMES.get(wait_event)
         if outcome is not None:
             return list(outcome)
-        if not force_refresh:
-            cached_after = _get_cached_value(cache_key, duration=300, default=None)
-            if isinstance(cached_after, list):
-                return cached_after
-            if isinstance(cached_after, str) and cached_after.strip():
-                return [t.strip() for t in re.split(r"[\n,、]+", cached_after) if t.strip()]
+        cached_after = _get_cached_value(cache_key, duration=300, default=None)
+        if isinstance(cached_after, list):
+            return cached_after
+        if isinstance(cached_after, str) and cached_after.strip():
+            return [t.strip() for t in re.split(r"[\n,、]+", cached_after) if t.strip()]
+        if not signaled:
+            logger.warning(
+                "Timed out waiting for in-flight trending build: market=%s strategy=%s",
+                market,
+                strategy,
+            )
+            return []
 
     trend_titles: list[str] = []
     try:

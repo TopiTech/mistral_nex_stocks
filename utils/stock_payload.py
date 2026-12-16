@@ -201,10 +201,18 @@ def get_stock_info_cached(symbol: str, *, cache_only: bool = False) -> dict:
             return dict(cached_short)
 
     disk_key = f"info_disk_{symbol}"
-    # Try reading from disk cache first
+    # Try reading from disk cache first without unlinking expired entries so the
+    # ignore_ttl fallback paths remain intact if rate-limited or fetch fails.
     cached_disk = None
     try:
-        cached_disk = app_state.stock_disk_cache.get(disk_key, ttl=86400)
+        from utils.disk_cache import StockDiskCache
+
+        if isinstance(app_state.stock_disk_cache, StockDiskCache):
+            cached_disk = app_state.stock_disk_cache.get(
+                disk_key, ttl=86400, unlink_expired=False
+            )
+        else:
+            cached_disk = app_state.stock_disk_cache.get(disk_key, ttl=86400)
     except (OSError, TypeError) as exc:
         logger.debug("Disk cache get failed for %s: %s", symbol, exc)
 
@@ -267,7 +275,10 @@ def get_stock_info_cached(symbol: str, *, cache_only: bool = False) -> dict:
     if _has_cached_key(neg_key, NEGATIVE_CACHE_TTL):
         return {}
 
+    expired_disk_fallback: dict[str, Any] | None = None
+
     def _fetch() -> dict:
+        nonlocal expired_disk_fallback
         try:
             from utils.market_utils import acquire_yfinance_slot
 
@@ -283,12 +294,10 @@ def get_stock_info_cached(symbol: str, *, cache_only: bool = False) -> dict:
                         and not fallback_disk.get("error")
                     ):
                         logger.info(
-                            "yfinance rate-limited/slot acquisition failed; returning expired disk cache for %s",
+                            "yfinance rate-limited/slot acquisition failed; serving expired disk cache without refreshing 24h TTL for %s",
                             symbol,
                         )
-                        with app_state.yfinance_short_cache_lock:
-                            app_state.yfinance_short_cache[short_cache_key] = dict(fallback_disk)
-                        return dict(fallback_disk)
+                        expired_disk_fallback = dict(fallback_disk)
                 except (OSError, TypeError):
                     pass
                 return {}
@@ -373,7 +382,8 @@ def get_stock_info_cached(symbol: str, *, cache_only: bool = False) -> dict:
             from constants import NEGATIVE_CACHE_TTL
 
             _set_cached_value(neg_key, True, NEGATIVE_CACHE_TTL)
-            # Try to return expired disk cache on exception
+            # Defer returning expired disk cache until outside get_cached() so
+            # stale data is never re-cached under a fresh 24h global_cache TTL.
             try:
                 fallback_disk = app_state.stock_disk_cache.get(disk_key, ignore_ttl=True)
                 if (
@@ -382,7 +392,7 @@ def get_stock_info_cached(symbol: str, *, cache_only: bool = False) -> dict:
                     and not fallback_disk.get("failed")
                     and not fallback_disk.get("error")
                 ):
-                    return dict(fallback_disk)
+                    expired_disk_fallback = dict(fallback_disk)
             except (OSError, TypeError):
                 pass
             return {}
@@ -399,6 +409,8 @@ def get_stock_info_cached(symbol: str, *, cache_only: bool = False) -> dict:
         and not partial.get("error")
     ):
         return dict(partial)
+    if expired_disk_fallback:
+        return dict(expired_disk_fallback)
     return {}
 
 

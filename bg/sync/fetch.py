@@ -127,6 +127,8 @@ def fetch_stock(
                 return invalid
 
         if hist is None or hist.empty or "Close" not in hist.columns or len(hist) < 1:
+            if app_state.market.is_negative_cached_symbol(symbol):
+                return (_BATCH_INVALID_MARKER, symbol)
             logger.warning(
                 "No valid history data found for %s after period %s",
                 symbol,
@@ -305,6 +307,21 @@ def fetch_stocks_batch(
             logger.warning(
                 "yfinance is currently rate-limited. Sourcing cached/stale data for batch fetch."
             )
+        disk_results: list[Any] = []
+        has_any_cached = False
+        for symbol, _name, market in items:
+            cached_payload = None
+            try:
+                candidate = app_state.payload_disk_cache.get(f"payload_{symbol}_{market}")
+                if isinstance(candidate, dict) and candidate:
+                    cached_payload = candidate
+                    has_any_cached = True
+            except Exception:
+                pass
+            disk_results.append(cached_payload)
+        if has_any_cached:
+            return disk_results
+        return [None] * len(items)
 
     if downloaded is None or getattr(downloaded, "empty", True):
         logger.warning("Batch fetch completely failed or empty. Preserving previous state.")

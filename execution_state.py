@@ -30,6 +30,8 @@ class ExecutionState:
         self.shutdown_event = threading.Event()
         self._shutdown_lock = threading.Lock()
         self._shutdown_done = False
+        self._shutdown_complete = threading.Event()
+        self._shutdown_owner_tid: int | None = None
         self.background_threads: list[threading.Thread] = []
         self._threads_lock = threading.RLock()
 
@@ -58,39 +60,54 @@ class ExecutionState:
         signal handler can set ``shutdown_event`` cleanly without preventing
         ``atexit`` from draining and joining executors.
         """
+        complete_evt = getattr(self, "_shutdown_complete", None)
+        is_owner = False
+        wait_for_owner = False
         with self._shutdown_lock:
             if self._shutdown_done:
-                return
-            self._shutdown_done = True
-        self.shutdown_event.set()
-        for ex in [
-            self.executor,
-            self.data_executor,
-            self.news_executor,
-            self.sync_refresh_executor,
-        ]:
-            try:
-                ex.shutdown(wait=wait, cancel_futures=not wait)
-            except TypeError:
+                owner_tid = getattr(self, "_shutdown_owner_tid", None)
+                wait_for_owner = complete_evt is not None and owner_tid != threading.get_ident()
+            else:
+                self._shutdown_done = True
+                self._shutdown_owner_tid = threading.get_ident()
+                is_owner = True
+        if not is_owner:
+            if wait_for_owner and complete_evt is not None:
+                complete_evt.wait(timeout=max(0.1, float(max_join_timeout) + 1.0))
+            return
+        try:
+            self.shutdown_event.set()
+            for ex in [
+                self.executor,
+                self.data_executor,
+                self.news_executor,
+                self.sync_refresh_executor,
+            ]:
                 try:
-                    ex.shutdown(wait=wait)
+                    ex.shutdown(wait=wait, cancel_futures=not wait)
+                except TypeError:
+                    try:
+                        ex.shutdown(wait=wait)
+                    except Exception as exc:
+                        logger.debug("Executor shutdown failed: %s", exc)
                 except Exception as exc:
                     logger.debug("Executor shutdown failed: %s", exc)
-            except Exception as exc:
-                logger.debug("Executor shutdown failed: %s", exc)
 
-        # A wall-clock deadline can stretch the join budget by hours when the
-        # system clock is adjusted (NTP/manual change) mid-shutdown; the
-        # elapsed-time budget must use a monotonic clock.
-        deadline = time.monotonic() + max_join_timeout
-        threads_to_join = self.get_background_threads()
-        for t in threads_to_join:
-            try:
-                if t.is_alive():
-                    remaining = max(0.01, deadline - time.monotonic())
-                    t.join(timeout=remaining)
-            except Exception:
-                logger.debug("Background thread join failed (expected during shutdown)")
+            # A wall-clock deadline can stretch the join budget by hours when the
+            # system clock is adjusted (NTP/manual change) mid-shutdown; the
+            # elapsed-time budget must use a monotonic clock.
+            deadline = time.monotonic() + max_join_timeout
+            threads_to_join = self.get_background_threads()
+            for t in threads_to_join:
+                try:
+                    if t.is_alive():
+                        remaining = max(0.01, deadline - time.monotonic())
+                        t.join(timeout=remaining)
+                except Exception:
+                    logger.debug("Background thread join failed (expected during shutdown)")
+        finally:
+            if complete_evt is not None:
+                complete_evt.set()
 
     def executor_stats(self, ex) -> dict:
         """Return queue saturation stats.

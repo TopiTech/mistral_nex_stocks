@@ -192,14 +192,18 @@ if (($Scope -eq 'LocalMachine') -and ((Test-DirectoryUserWritable -Dir $ScriptDi
   throw 'Cannot install with -Scope LocalMachine: the project directory or an ancestor directory is writable by Users, Everyone, or Authenticated Users, so the generated launcher/manifest would be replaceable by any local user. Re-run with -Scope CurrentUser, or move the project to a protected location (e.g. under "%ProgramFiles%") before using -Scope LocalMachine.'
 }
 $cleanIds = @()
-foreach ($id in $ExtensionIds) {
-  if (-not $id) { continue }
-  $trim = $id.Trim()
-  if (-not (Test-ExtensionId -Id $trim)) {
-    Write-Host "[ERROR] Skipping invalid extension ID: $trim" -ForegroundColor Red
-    continue
+foreach ($rawEntry in $ExtensionIds) {
+  if (-not $rawEntry) { continue }
+  foreach ($id in ($rawEntry -split ',')) {
+    if (-not $id) { continue }
+    $trim = $id.Trim()
+    if (-not $trim) { continue }
+    if (-not (Test-ExtensionId -Id $trim)) {
+      Write-Host "[ERROR] Skipping invalid extension ID: $trim" -ForegroundColor Red
+      continue
+    }
+    $cleanIds += $trim
   }
-  $cleanIds += $trim
 }
 $cleanIds = @($cleanIds | Select-Object -Unique)
 if ($cleanIds.Count -eq 0) { throw 'At least one valid extension id is required.' }

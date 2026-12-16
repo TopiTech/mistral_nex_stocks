@@ -46,7 +46,7 @@ from services.realtime.utils import (
     _scraper_market_state,
     extract_minkabu_price,
 )
-from utils.http_utils import close_response_quietly, decode_http_response_text
+from utils.http_utils import bounded_session_get, close_response_quietly, decode_http_response_text
 from utils.normalization import is_bool_like, is_jp_stock_code
 from utils.threading import DaemonThreadPoolExecutor
 
@@ -249,7 +249,7 @@ class SBISecuritiesScraper(_BaseFallbackScraper):
             sess = self._get_session()
             if sess is None or self._session_epoch_ref[0] != call_epoch:
                 return None
-            resp = sess.get(self.BASE_URL, params=params, timeout=6.0)
+            resp = bounded_session_get(sess, self.BASE_URL, params=params, timeout=6.0)
             _mark_scraper_blocked_from_status(
                 resp.status_code, propagate_to_yfinance=False, response=resp
             )
@@ -473,7 +473,7 @@ class Nikkei225JPScraper(_BaseFallbackScraper):
                 sess = self._get_session()
                 if sess is None or self._session_epoch_ref[0] != call_epoch:
                     return self._stale_adr_cache_on_error(max_age)
-                resp = sess.get(self.ADR_ALL_URL, timeout=6.0)
+                resp = bounded_session_get(sess, self.ADR_ALL_URL, timeout=6.0)
                 _mark_scraper_blocked_from_status(
                     resp.status_code, propagate_to_yfinance=False, response=resp
                 )
@@ -607,7 +607,7 @@ class Nikkei225JPScraper(_BaseFallbackScraper):
                 sess = self._get_session()
                 if sess is None or self._session_epoch_ref[0] != call_epoch:
                     return None
-                resp = sess.get(self.ADR_URL, params={"a": clean_code}, timeout=6.0)
+                resp = bounded_session_get(sess, self.ADR_URL, params={"a": clean_code}, timeout=6.0)
                 _mark_scraper_blocked_from_status(
                     resp.status_code, propagate_to_yfinance=False, response=resp
                 )
@@ -769,7 +769,7 @@ class MinkabuScraper(_BaseFallbackScraper):
             sess = self._get_session()
             if sess is None or self._session_epoch_ref[0] != call_epoch:
                 return None
-            resp = sess.get(url, timeout=5.0)
+            resp = bounded_session_get(sess, url, timeout=5.0)
             _mark_scraper_blocked_from_status(
                 resp.status_code, propagate_to_yfinance=False, response=resp
             )
@@ -1152,7 +1152,7 @@ class YahooJPRealtimeScraper:
             sess = self._get_session()
             if sess is None or self._session_epoch_ref[0] != call_epoch:
                 return None
-            resp = sess.get(url, timeout=5.0)
+            resp = bounded_session_get(sess, url, timeout=5.0)
             _mark_scraper_blocked_from_status(
                 resp.status_code, propagate_to_yfinance=False, response=resp
             )
@@ -1212,7 +1212,7 @@ class YahooJPRealtimeScraper:
             sess = self._get_session()
             if sess is None or self._session_epoch_ref[0] != call_epoch:
                 return None
-            resp = sess.get(url, timeout=5.0)
+            resp = bounded_session_get(sess, url, timeout=5.0)
             _mark_scraper_blocked_from_status(
                 resp.status_code, propagate_to_yfinance=False, response=resp
             )
@@ -1271,7 +1271,7 @@ class YahooJPRealtimeScraper:
             sess = self._get_session()
             if sess is None or self._session_epoch_ref[0] != call_epoch:
                 return None
-            resp = sess.get(url, timeout=5.0)
+            resp = bounded_session_get(sess, url, timeout=5.0)
             _mark_scraper_blocked_from_status(
                 resp.status_code, propagate_to_yfinance=True, response=resp
             )
@@ -1373,7 +1373,7 @@ class YahooJPRealtimeScraper:
             sess = self._get_session()
             if sess is None or self._session_epoch_ref[0] != call_epoch:
                 return None
-            resp = sess.get(url, timeout=5.0)
+            resp = bounded_session_get(sess, url, timeout=5.0)
             _mark_scraper_blocked_from_status(
                 resp.status_code, propagate_to_yfinance=True, response=resp
             )

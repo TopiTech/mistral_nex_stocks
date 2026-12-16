@@ -22,9 +22,15 @@ from utils.normalization import (
     market_symbol_mismatch,
     normalize_symbol,
 )
+from utils.text_utils import sanitize_log_text
 from utils.text_utils import sanitize_prompt_text as _sanitize_prompt_text
 
 logger = logging.getLogger(__name__)
+
+
+def _sanitize_single_line_text(value: Any, *, max_len: int) -> str:
+    """Strip control/newline characters and cap length for prompt metadata."""
+    return sanitize_log_text(value).strip()[:max_len]
 
 _TOOL_QUERY_MAX_LENGTH = 200
 _TOOL_TEXT_MAX_LENGTH = 2_000
@@ -482,7 +488,11 @@ def _tool_get_stock_quote(args: dict[str, Any]) -> dict[str, Any]:
         )
         return {
             "symbol": symbol,
-            "name": _first_not_none(info.get("name"), info.get("shortName")) or symbol,
+            "name": _sanitize_single_line_text(
+                str(_first_not_none(info.get("name"), info.get("shortName")) or symbol),
+                max_len=120,
+            )
+            or symbol,
             "market": market,
             "price": price,
             "change": change,
@@ -491,7 +501,11 @@ def _tool_get_stock_quote(args: dict[str, Any]) -> dict[str, Any]:
             "high": high,
             "low": low,
             "open": open_val,
-            "currency": info.get("currency", default_currency),
+            "currency": _sanitize_single_line_text(
+                str(info.get("currency") or default_currency),
+                max_len=16,
+            )
+            or default_currency,
             "updated_at": updated_at,
         }
     except Exception as exc:
@@ -516,9 +530,11 @@ def _tool_get_company_fundamentals(args: dict[str, Any]) -> dict[str, Any]:
         # every numeric field must be a real finite number (None otherwise).
         return {
             "symbol": symbol,
-            "name": info.get("name") or symbol,
-            "sector": info.get("sector", "Unknown"),
-            "industry": info.get("industry", "Unknown"),
+            "name": _sanitize_single_line_text(str(info.get("name") or symbol), max_len=120) or symbol,
+            "sector": _sanitize_single_line_text(str(info.get("sector") or "Unknown"), max_len=80)
+            or "Unknown",
+            "industry": _sanitize_single_line_text(str(info.get("industry") or "Unknown"), max_len=80)
+            or "Unknown",
             "market_cap": _first_finite_number(
                 info.get("market_cap"), info.get("marketCap")
             ),
@@ -561,6 +577,8 @@ def _tool_get_market_news(args: dict[str, Any]) -> dict[str, Any]:
     query = raw_query.strip() if isinstance(raw_query, str) else ""
     query = " ".join(query.split())
     raw_limit = args.get("limit", 5)
+    if isinstance(raw_limit, bool):
+        raw_limit = 5
     try:
         limit = max(1, min(int(5 if raw_limit is None else raw_limit), 10))
     except (ValueError, TypeError):

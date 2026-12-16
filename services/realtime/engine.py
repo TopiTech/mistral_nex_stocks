@@ -118,10 +118,11 @@ class RealtimeMarketEngine:
         self.tv_client = TradingViewWSClient(on_update_callback=self._handle_producer_update)
 
         self._bg_executor: DaemonThreadPoolExecutor | None = DaemonThreadPoolExecutor(
-            max_workers=4, thread_name_prefix="RealtimeBg"
+            max_workers=4, max_queue_size=64, thread_name_prefix="RealtimeBg"
         )
 
         self.running = False
+        self._restart_pending = False
         self._lifecycle_lock = threading.RLock()
         self._lifecycle_op_lock = threading.RLock()
         self.pts_thread: threading.Thread | None = None
@@ -1096,8 +1097,10 @@ class RealtimeMarketEngine:
         op_lock = getattr(self, "_lifecycle_op_lock", None) or nullcontext()
         state_lock = getattr(self, "_lifecycle_lock", None) or nullcontext()
         with op_lock:
+            with state_lock:
+                self._restart_pending = True
             try:
-                stopped_cleanly = self.stop()
+                stopped_cleanly = self.stop(_for_restart=True)
             except Exception as exc:
                 logger.warning("Realtime engine stop during restart failed: %s", exc)
                 stopped_cleanly = False
@@ -1152,6 +1155,7 @@ class RealtimeMarketEngine:
                 if isinstance(scraper_thread, threading.Thread) and scraper_thread.is_alive():
                     raise RuntimeError("previous YahooJP scraper worker is still running")
                 self.running = True
+                self._restart_pending = False
                 logger.info("Starting RealtimeMarketEngine producers...")
                 reg_tokens = getattr(self, "_registration_tokens", None)
                 scraper_syms = getattr(getattr(self, "yahoojp_scraper", None), "symbols", None)
@@ -1163,7 +1167,7 @@ class RealtimeMarketEngine:
                 try:
                     if self._bg_executor is None or getattr(self._bg_executor, "_shutdown", True):
                         created_executor = DaemonThreadPoolExecutor(
-                            max_workers=4, thread_name_prefix="RealtimeBg"
+                            max_workers=4, max_queue_size=64, thread_name_prefix="RealtimeBg"
                         )
                         self._bg_executor = created_executor
                     self.tv_client.start()
@@ -1217,7 +1221,7 @@ class RealtimeMarketEngine:
         tracker.wait(timeout=PTS_FETCH_DRAIN_TIMEOUT_SEC)
         return tracker.is_set()
 
-    def stop(self) -> bool:
+    def stop(self, *, _for_restart: bool = False) -> bool:
         """Stop the engine producers.
 
         Returns True when the PTS worker is fully stopped, False when it is
@@ -1232,6 +1236,8 @@ class RealtimeMarketEngine:
                     self._engine_epoch += 1
                     self._registration_tokens.clear()
                 self.running = False
+                if not _for_restart:
+                    self._restart_pending = False
                 self._pts_epoch += 1
                 thread = self.pts_thread
                 bg_executor = getattr(self, "_bg_executor", None)

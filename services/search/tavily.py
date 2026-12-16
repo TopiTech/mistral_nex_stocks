@@ -3,6 +3,7 @@ import time
 from contextvars import ContextVar
 from typing import Any
 
+import requests
 from tenacity import (
     retry,
     retry_if_exception,
@@ -13,7 +14,12 @@ from tenacity import (
 from tenacity.stop import stop_base
 
 import trend_sources as ts
-from utils.http_utils import extract_external_error_metadata as _external_error_metadata
+from utils.http_utils import (
+    close_response_quietly,
+)
+from utils.http_utils import (
+    extract_external_error_metadata as _external_error_metadata,
+)
 from utils.normalization import normalize_search_limit
 
 logger = logging.getLogger(__name__)
@@ -120,22 +126,44 @@ def _extract_tavily_status_code(exc: BaseException | None) -> int | None:
         return None
 
 
+_TAVILY_SDK_TIMEOUT_NAMES = frozenset({"TimeoutError"})
+_TAVILY_SDK_FATAL_NAMES = frozenset(
+    {
+        "InvalidAPIKeyError",
+        "MissingAPIKeyError",
+        "ForbiddenError",
+        "UsageLimitExceededError",
+        "TavilyKeylessLimitError",
+    }
+)
+
+
+def _is_tavily_sdk_exception(exc: BaseException, names: frozenset[str]) -> bool:
+    return type(exc).__module__.startswith("tavily") and type(exc).__name__ in names
+
+
 def _is_tavily_circuit_failure(exc: BaseException) -> bool:
     """True for transient/server availability failures that should advance circuit breaker."""
     status = _extract_tavily_status_code(exc)
     if status is not None:
         return status >= 500
+    if _is_tavily_sdk_exception(exc, _TAVILY_SDK_TIMEOUT_NAMES):
+        return True
+    if isinstance(exc, (TimeoutError, ConnectionError, requests.Timeout, requests.ConnectionError)):
+        return True
     msg = str(exc).lower()
     return any(
         kw in msg
         for kw in ("timeout", "timed out", "connectionerror", "connection reset", "connection aborted")
-    ) or isinstance(exc, (TimeoutError, ConnectionError))
+    )
 
 
 def _is_tavily_fatal_batch_error(exc: BaseException) -> bool:
     """True when an auth/rate-limit/quota error makes remaining queries futile."""
     status = _extract_tavily_status_code(exc)
     if status in (401, 403, 429, 432, 433):
+        return True
+    if _is_tavily_sdk_exception(exc, _TAVILY_SDK_FATAL_NAMES):
         return True
     msg = str(exc).lower()
     return any(
@@ -174,6 +202,12 @@ def _tavily_request_retryable(exc: BaseException) -> bool:
         status = getattr(exc, "status_code", None)
     if status is not None and not isinstance(status, bool):
         return status in (500, 502, 503, 504)
+    if _is_tavily_sdk_exception(exc, _TAVILY_SDK_FATAL_NAMES):
+        return False
+    if _is_tavily_sdk_exception(exc, _TAVILY_SDK_TIMEOUT_NAMES):
+        return True
+    if isinstance(exc, (TimeoutError, ConnectionError, requests.Timeout, requests.ConnectionError)):
+        return True
     msg = str(exc).lower()
     return "timeout" in msg or "timed out" in msg or "connection" in msg
 
@@ -271,6 +305,7 @@ def tavily_search(
     }
     time_range = time_range_map.get(str(timelimit).lower())
 
+    client: Any = None
     try:
         client = _get_tavily_client(api_key)
         req_timeout = _TAVILY_REQUEST_TIMEOUT_SEC if timeout is None else max(1.0, float(timeout))
@@ -312,6 +347,9 @@ def tavily_search(
             errors_out.append(exc)
         return []
     finally:
+        session = getattr(client, "session", None) if client is not None else None
+        if session is not None and getattr(client, "_external_session", None) is False:
+            close_response_quietly(session)
         if circuit_probe_claimed:
             _release_tavily_probe()
 

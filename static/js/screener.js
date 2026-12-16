@@ -806,6 +806,9 @@
   ) {
     window.addEventListener("resize", syncStaticColspanPlaceholders);
     const cleanupScreenerResources = () => {
+      if (typeof screenerRequestGeneration === "number") {
+        screenerRequestGeneration += 1;
+      }
       window.removeEventListener?.("resize", syncStaticColspanPlaceholders);
       if (fetchTimeout) {
         clearTimeout(fetchTimeout);

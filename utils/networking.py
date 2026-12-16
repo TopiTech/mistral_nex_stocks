@@ -41,15 +41,16 @@ def _normalize_extension_origin(raw):
     # a 32-char lowercase hex origin-id. Normalise everything to the
     # chrome-extension:// canonical form so internal checks are uniform.
     # Firefox uses moz-extension:// with an RFC4122 UUID.
+    lower_val = value.lower()
     for prefix in ("chrome-extension://", "extension://"):
-        if value.startswith(prefix):
-            origin_id = value[len(prefix) :].lower()
+        if lower_val.startswith(prefix):
+            origin_id = lower_val[len(prefix) :]
             if re.fullmatch(r"[a-z0-9]{32}", origin_id):
                 return f"chrome-extension://{origin_id}"
             return None
 
-    if value.startswith("moz-extension://"):
-        origin_id = value[len("moz-extension://") :].lower()
+    if lower_val.startswith("moz-extension://"):
+        origin_id = lower_val[len("moz-extension://") :]
         if re.fullmatch(
             r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}", origin_id
         ) or re.fullmatch(r"[a-z0-9]{32}", origin_id):

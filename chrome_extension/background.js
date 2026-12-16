@@ -466,23 +466,36 @@ async function addStockViaExtension(base, symbol, market) {
   throw new Error("Extension stock request retry limit reached");
 }
 
+let refreshBackendPortInflight = null;
+
 async function refreshBackendPort() {
   await backendPortHydrated;
-  try {
-    const response = await sendNativeMessage({ action: "get_backend_port" });
-    if (response && response.ok) {
-      setBackendPort(response.port);
-      backendVerified =
-        typeof response.verified === "boolean" ? response.verified : null;
-    } else {
-      backendVerified = null;
-    }
-  } catch (e) {
-    console.warn("Failed to query backend port:", e);
-    backendVerified = null;
-    BACKEND_URLS = buildBackendUrls(backendPort);
+  if (refreshBackendPortInflight) {
+    return refreshBackendPortInflight;
   }
-  return backendPort;
+  const pending = (async () => {
+    try {
+      const response = await sendNativeMessage({ action: "get_backend_port" });
+      if (response && response.ok) {
+        setBackendPort(response.port);
+        backendVerified =
+          typeof response.verified === "boolean" ? response.verified : null;
+      } else {
+        backendVerified = null;
+      }
+    } catch (e) {
+      console.warn("Failed to query backend port:", e);
+      backendVerified = null;
+      BACKEND_URLS = buildBackendUrls(backendPort);
+    } finally {
+      if (refreshBackendPortInflight === pending) {
+        refreshBackendPortInflight = null;
+      }
+    }
+    return backendPort;
+  })();
+  refreshBackendPortInflight = pending;
+  return pending;
 }
 
 async function checkHealth(retries = 1, timeoutMs = HEALTH_TIMEOUT_MS) {
@@ -588,7 +601,8 @@ async function sendNativeMessage(message, retries = 3) {
       const isDeterministicHostError =
         errMsg.includes("not found") ||
         errMsg.includes("forbidden") ||
-        errMsg.includes("invalid extension id");
+        errMsg.includes("invalid extension id") ||
+        errMsg.includes("native host has exited");
       if (!isDeterministicHostError && attempt < retries) {
         const delay = 500 * Math.pow(1.5, attempt) + Math.random() * 200;
         console.warn(
@@ -893,19 +907,42 @@ async function updateBadge() {
   }
 }
 
-// MV3 Alarm to keep background active for polling
-if (chrome.alarms) {
-  chrome.alarms.get("badgeUpdate", (alarm) => {
-    if (!alarm) {
-      chrome.alarms.create("badgeUpdate", { periodInMinutes: 3 }); // 個人利用向けに最適化
-    }
-  });
+// MV3 Alarm registration triggered via browser lifecycle events (avoid waking alarm check per message)
+function ensureBadgeAlarm() {
+  if (chrome.alarms && typeof chrome.alarms.get === "function") {
+    chrome.alarms.get("badgeUpdate", (alarm) => {
+      if (!alarm && typeof chrome.alarms.create === "function") {
+        chrome.alarms.create("badgeUpdate", { periodInMinutes: 3 }); // 個人利用向けに最適化
+      }
+    });
+  }
+}
+
+if (chrome.alarms && chrome.alarms.onAlarm) {
   chrome.alarms.onAlarm.addListener((alarm) => {
     if (alarm.name === "badgeUpdate") {
       updateBadge();
     }
   });
 }
+
+chrome.runtime?.onInstalled?.addListener?.(() => {
+  ensureBadgeAlarm();
+  try {
+    updateBadge();
+  } catch (e) {
+    console.error("Installed badge update failed:", e);
+  }
+});
+
+chrome.runtime?.onStartup?.addListener?.(() => {
+  ensureBadgeAlarm();
+  try {
+    updateBadge();
+  } catch (e) {
+    console.error("Startup badge update failed:", e);
+  }
+});
 
 // Initial update - wrap in try-catch to prevent SW registration failure
 try {
@@ -1101,6 +1138,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 }
                 if (refreshed.ok) {
                   continue;
+                }
+                if (refreshed.error) {
+                  return safeSendResponse({
+                    ok: false,
+                    error: refreshed.error,
+                  });
                 }
               }
               if (isShutdownTokenError) {

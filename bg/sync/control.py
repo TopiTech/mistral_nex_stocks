@@ -493,6 +493,10 @@ def _watchdog_restart_dead_realtime_engine(engine: Any = None) -> list[str]:
                 ", ".join(dead_names),
             )
             engine.restart()
+        elif getattr(engine, "_restart_pending", False) and not app_state.execution.shutdown_event.is_set():
+            logger.warning("Watchdog retrying deferred realtime engine restart.")
+            dead_names.append("RealtimeEngineRestartPending")
+            engine.restart()
         return dead_names
     except Exception as exc:
         logger.debug("Realtime engine watchdog check failed: %s", exc)

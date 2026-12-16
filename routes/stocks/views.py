@@ -202,6 +202,13 @@ def api_screener() -> Any:
                 else 0.0
             )
 
+    def _resolve_screener_pe(item: dict[str, Any]) -> float | None:
+        for key in ("pe_ratio", "trailingPE", "forwardPE", "pe"):
+            parsed = _parse_screener_float(item.get(key))
+            if parsed is not None:
+                return parsed
+        return None
+
     filtered = []
     for item in all_stocks:
         item_sec = str(item.get("sector") or "")
@@ -230,16 +237,7 @@ def api_screener() -> Any:
         ):
             continue
 
-        pe_val = (
-            item.get("pe_ratio")
-            if item.get("pe_ratio") is not None
-            else item.get("trailingPE")
-            if item.get("trailingPE") is not None
-            else item.get("forwardPE")
-            if item.get("forwardPE") is not None
-            else item.get("pe")
-        )
-        pe_float = _parse_screener_float(pe_val)
+        pe_float = _resolve_screener_pe(item)
         if min_pe is not None and (pe_float is None or pe_float < min_pe):
             continue
         if max_pe is not None and (pe_float is None or pe_float > max_pe or pe_float <= 0):
@@ -257,18 +255,15 @@ def api_screener() -> Any:
     reverse = sort_order != "asc"
 
     def _safe_sort_key(item: dict[str, Any], field: str) -> Any:
+        if field == "pe_ratio":
+            pe_num = _resolve_screener_pe(item)
+            if pe_num is not None:
+                return pe_num
+            return -math.inf if reverse else math.inf
         if field == "market_cap" and use_normalized_cap:
             val = item.get("market_cap_jpy", item.get("market_cap"))
         else:
             val = item.get(field)
-        if field == "pe_ratio" and val is None:
-            val = (
-                item.get("trailingPE")
-                if item.get("trailingPE") is not None
-                else item.get("forwardPE")
-                if item.get("forwardPE") is not None
-                else item.get("pe")
-            )
         if val is None or is_bool_like(val):
             return "" if field == "symbol" else -math.inf if reverse else math.inf
         if field == "symbol":

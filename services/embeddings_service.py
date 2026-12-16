@@ -30,11 +30,11 @@ def _compute_text_hash(text: str, namespace: str = "mistral:mistral-embed") -> s
 
 def _get_client(api_key: str):
     """Retrieve Mistral client instance from centralized app_state pool."""
-    if not api_key:
+    if not api_key or not isinstance(api_key, str) or not api_key.strip():
         return None
     from app_state import app_state
 
-    return app_state.ai.get_or_create_mistral_client(api_key)
+    return app_state.ai.get_or_create_mistral_client(api_key.strip())
 
 
 def get_mistral_embeddings_batch(
@@ -64,7 +64,7 @@ def get_mistral_embeddings_batch(
     if is_preview_api_key(api_key):
         return [None] * len(texts)
     openai_active = is_openai_provider()
-    if not openai_active and (not api_key or not isinstance(api_key, str)):
+    if not openai_active and (not api_key or not isinstance(api_key, str) or not api_key.strip()):
         return [None] * len(texts)
 
     try:
@@ -264,6 +264,17 @@ def get_mistral_embeddings_batch(
             if status_code == 429 or _is_mistral_capacity_error(err_payload):
                 app_state.ai.mark_mistral_429(retry_after_sec)
                 break
+            elif 400 <= status_code < 500:
+                # M8 (2026-11-07 review): a permanent client error (401/403
+                # auth, unknown model, bad request) cannot succeed on the
+                # next chunk; check BEFORE keyword matching so 4xx messages
+                # containing "timeout"/"connection" never trip the breaker.
+                logger.warning(
+                    "Mistral batch embeddings aborted after client error (status=%s); "
+                    "remaining chunks fall back to None",
+                    status_code,
+                )
+                break
             elif (
                 status_code >= 500
                 or isinstance(exc, (TimeoutError, ConnectionError, OSError, httpx.TransportError))
@@ -276,18 +287,6 @@ def get_mistral_embeddings_batch(
                 )
                 if app_state.market.is_circuit_open("mistral"):
                     break
-            elif 400 <= status_code < 500:
-                # M8 (2026-11-07 review): a permanent client error (401/403
-                # auth, unknown model, bad request) cannot succeed on the
-                # next chunk; without this branch every remaining chunk paid
-                # one doomed provider round-trip plus the min-interval pacing
-                # wait. Remaining chunks keep the existing None fallback.
-                logger.warning(
-                    "Mistral batch embeddings aborted after client error (status=%s); "
-                    "remaining chunks fall back to None",
-                    status_code,
-                )
-                break
 
     return results
 
@@ -347,14 +346,17 @@ def rank_news_by_semantic_relevance(
         return []
     if is_preview_api_key(api_key):
         return news_items
-    if not is_openai_provider() and (not api_key or not isinstance(api_key, str)):
+    if not is_openai_provider() and (not api_key or not isinstance(api_key, str) or not api_key.strip()):
         return news_items
 
-    query_text = (
-        " ".join(query_or_symbols)
-        if isinstance(query_or_symbols, list)
-        else (query_or_symbols or "")
-    ).strip()
+    if isinstance(query_or_symbols, (list, tuple)):
+        query_text = " ".join(
+            item.strip() for item in query_or_symbols if isinstance(item, str) and item.strip()
+        ).strip()
+    elif isinstance(query_or_symbols, str):
+        query_text = query_or_symbols.strip()
+    else:
+        query_text = ""
 
     if not query_text:
         return news_items

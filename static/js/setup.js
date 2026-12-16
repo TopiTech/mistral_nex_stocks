@@ -454,7 +454,7 @@ async function saveKey() {
       baseUrlInput?.focus();
       return;
     }
-    if (!baseUrl.startsWith("http://") && !baseUrl.startsWith("https://")) {
+    if (!/^https?:\/\//i.test(baseUrl)) {
       setErrorMessage(
         "OpenAI Base URLは http:// または https:// で始まっている必要があります",
       );

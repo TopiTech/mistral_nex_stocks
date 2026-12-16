@@ -720,7 +720,7 @@ def _auto_remove_invalid_symbols(
                 continue
             if _is_batch_result_invalid(result):
                 app_state.market.record_symbol_fetch_result(symbol, failed=True)
-            else:
+            elif isinstance(result, dict):
                 app_state.market.record_symbol_fetch_result(symbol, failed=False)
 
     symbols_to_remove = app_state.market.get_symbols_to_remove(threshold)

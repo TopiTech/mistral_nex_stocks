@@ -812,11 +812,12 @@ document.addEventListener("DOMContentLoaded", () => {
       $("stopBtn"),
       async () => {
         setSafeText(healthMeta, "バックエンド停止中...");
-        stopStockPolling();
         const res = await send("stopBackend");
         if (!res?.ok) throw new Error(res?.error || "停止に失敗しました");
+        stopStockPolling();
         const stopped = await waitForBackendStopped();
         if (!stopped) {
+          startStockPolling();
           throw new Error("バックエンド停止の確認がタイムアウトしました");
         }
       },

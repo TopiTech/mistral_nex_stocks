@@ -49,15 +49,29 @@ def wrap_cdata(text: str | None) -> str:
     return f"<![CDATA[{sanitize_cdata(text)}]]>"
 
 
+def sanitize_log_text(value: object) -> str:
+    """Strip C0 control characters (0x00-0x1F, 0x7F) to prevent CRLF log injection."""
+    text = str(value or "")
+    return "".join(ch for ch in text if ord(ch) >= 32 and ord(ch) != 127)
+
+
+def safe_log_message(record: logging.LogRecord) -> str:
+    """Safely format a LogRecord message even if format args are malformed."""
+    try:
+        return str(record.getMessage())
+    except Exception:
+        args = getattr(record, "args", None)
+        msg = str(getattr(record, "msg", ""))
+        return f"{msg} {args}" if args else msg
+
+
 def _short_text(value, limit=160):
     """Truncate text to a limit with ellipsis.
 
     Strips C0 control characters (0x00-0x1F, 0x7F) to prevent log injection /
     forging via crafted header values containing CR/LF/TAB etc.
     """
-    text = str(value or "")
-    text = "".join(ch for ch in text if ord(ch) >= 32 and ord(ch) != 127)
-    text = text.strip()
+    text = sanitize_log_text(value).strip()
     return text if len(text) <= limit else (text[:limit] + "...")
 
 

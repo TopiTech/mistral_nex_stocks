@@ -2173,7 +2173,14 @@ def api_analyze_v2():
                     if info.get("forwardPE") is not None
                     else pe_ratio_override
                 )
-                price_trend = " → ".join([str(d.get("price")) for d in job_chart_data[-6:]])
+                trend_points = [
+                    str(p)
+                    for d in job_chart_data[-6:]
+                    if isinstance(d, dict)
+                    and (p := (d.get("price") if d.get("price") is not None else d.get("c")))
+                    is not None
+                ]
+                price_trend = " → ".join(trend_points)
 
                 # MNS-002: sanitize every value injected into the user prompt so a
                 # crafted name/industry/sector cannot break the prompt XML structure

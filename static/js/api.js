@@ -3424,6 +3424,10 @@ async function analyzeStock(btnEl, wrapper) {
 let bulkAnalyzeCancelled = false;
 
 async function bulkAnalyzeFavorites() {
+  if (bulkAnalyzeFavorites._progressHideTimer) {
+    clearTimeout(bulkAnalyzeFavorites._progressHideTimer);
+    bulkAnalyzeFavorites._progressHideTimer = null;
+  }
   if (state.isAnalyzing || !HAS_MISTRAL_API_KEY) {
     if (!HAS_MISTRAL_API_KEY) {
       setBulkAnalyzeStatus(
@@ -3666,7 +3670,11 @@ async function bulkAnalyzeFavorites() {
       cancelBtn.classList.add("hidden");
     }
     if (progressWrapper) {
-      setTimeout(() => {
+      if (bulkAnalyzeFavorites._progressHideTimer) {
+        clearTimeout(bulkAnalyzeFavorites._progressHideTimer);
+      }
+      bulkAnalyzeFavorites._progressHideTimer = setTimeout(() => {
+        bulkAnalyzeFavorites._progressHideTimer = null;
         if (!state.isAnalyzing) {
           progressWrapper.classList.add("hidden");
         }

@@ -471,6 +471,20 @@
         ];
         document.querySelectorAll(selectors.join(",")).forEach(teardownWrapper);
       }
+      const candidateMarkets = marketHint
+        ? [marketHint]
+        : ["us", "jp", "idx", "portfolio"];
+      const candidateSymbols = [
+        symbol,
+        cached.bareSymbol,
+        cached.cleanCode ? `${cached.cleanCode}.T` : "",
+        cached.cleanCode,
+      ].filter((s) => typeof s === "string" && s);
+      candidateMarkets.forEach((mkt) => {
+        candidateSymbols.forEach((cand) => {
+          seenStockKeys.add(`${mkt}:${cand}`);
+        });
+      });
       seenStockKeys.forEach((stockKey) => {
         if (typeof window.purgeStockKeyCaches === "function") {
           window.purgeStockKeyCaches(stockKey);

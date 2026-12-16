@@ -291,7 +291,7 @@ def load_config() -> dict[str, Any]:
         if config_store.CONFIG_FILE.exists():
             # crypto_utilsの循環参照を避けるため直接 chmod を試みる
             try:
-                if not config_store._is_windows():
+                if not config_store._is_windows() and not config_store.CONFIG_FILE.is_symlink():
                     config_store.CONFIG_FILE.chmod(0o600)
             except Exception as exc:
                 logger.debug("Failed to chmod config file: %s", exc)
@@ -323,10 +323,6 @@ def load_config() -> dict[str, Any]:
                     fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
                     locked = False
                     try:
-                        if os.fstat(fd).st_size < 1:
-                            os.write(fd, b"L")
-                            os.lseek(fd, 0, os.SEEK_SET)
-
                         # LK_RLCK is a retry-based exclusive lock on Windows (Windows CRT does not support shared locks)
                         # Use a bounded non-blocking retry so a wedged peer
                         # cannot stall readers forever; on exhaustion fall
@@ -343,6 +339,12 @@ def load_config() -> dict[str, Any]:
                                 time.sleep(0.05 * (_attempt + 1))
                         if not locked:
                             raise OSError("config read lock busy")
+                        if os.fstat(fd).st_size < 1:
+                            try:
+                                os.write(fd, b"L")
+                                os.lseek(fd, 0, os.SEEK_SET)
+                            except OSError:
+                                pass
                         with open(config_store.CONFIG_FILE, "r", encoding="utf-8") as f:
                             data = json.load(f)
                             # Key the cache from the handle we just read so the
@@ -654,44 +656,49 @@ def save_config(
                 )
 
             if isinstance(existing_data, dict):
-                if transient_fallback:
-                    merged_data = copy.deepcopy(existing_data)
-                    for k, v in data.items():
-                        if k in protected_keys:
-                            continue
-                        if k == "api_credentials":
-                            existing_creds = existing_data.get("api_credentials")
-                            if isinstance(v, dict) and v:
-                                merged_creds = (
-                                    copy.deepcopy(existing_creds)
-                                    if isinstance(existing_creds, dict)
-                                    else {}
-                                )
-                                merged_creds.update(copy.deepcopy(v))
-                                merged_data["api_credentials"] = merged_creds
-                            continue
-                        if v != config_store.DEFAULT_CONFIG.get(k):
-                            merged_data[k] = copy.deepcopy(v)
-                    data = merged_data
-                else:
-                    if preserve_protected:
-                        for protected_key in protected_keys:
-                            if protected_key not in data and protected_key in existing_data:
-                                data[protected_key] = copy.deepcopy(existing_data[protected_key])
-                    # ``DEFAULT_CONFIG`` supplies an empty api_credentials dict,
-                    # so a caller that saves only preferences (without loading
-                    # first) would otherwise overwrite every stored API key with
-                    # {}. Preserve the existing credentials only when the
-                    # caller OMITS the key; an explicit {} still clears them
-                    # (clear_api_credentials relies on that contract).
-                    existing_credentials = existing_data.get("api_credentials")
-                    if (
-                        preserve_protected
-                        and "api_credentials" not in cfg
-                        and isinstance(existing_credentials, dict)
-                        and existing_credentials
-                    ):
-                        data["api_credentials"] = copy.deepcopy(existing_credentials)
+                try:
+                    if transient_fallback:
+                        merged_data = copy.deepcopy(existing_data)
+                        for k, v in data.items():
+                            if k in protected_keys:
+                                continue
+                            if k == "api_credentials":
+                                existing_creds = existing_data.get("api_credentials")
+                                if isinstance(v, dict) and v:
+                                    merged_creds = (
+                                        copy.deepcopy(existing_creds)
+                                        if isinstance(existing_creds, dict)
+                                        else {}
+                                    )
+                                    merged_creds.update(copy.deepcopy(v))
+                                    merged_data["api_credentials"] = merged_creds
+                                continue
+                            if v != config_store.DEFAULT_CONFIG.get(k):
+                                merged_data[k] = copy.deepcopy(v)
+                        data = merged_data
+                    else:
+                        if preserve_protected:
+                            for protected_key in protected_keys:
+                                if protected_key not in data and protected_key in existing_data:
+                                    data[protected_key] = copy.deepcopy(existing_data[protected_key])
+                        # ``DEFAULT_CONFIG`` supplies an empty api_credentials dict,
+                        # so a caller that saves only preferences (without loading
+                        # first) would otherwise overwrite every stored API key with
+                        # {}. Preserve the existing credentials only when the
+                        # caller OMITS the key; an explicit {} still clears them
+                        # (clear_api_credentials relies on that contract).
+                        existing_credentials = existing_data.get("api_credentials")
+                        if (
+                            preserve_protected
+                            and "api_credentials" not in cfg
+                            and isinstance(existing_credentials, dict)
+                            and existing_credentials
+                        ):
+                            data["api_credentials"] = copy.deepcopy(existing_credentials)
+                except RecursionError as rec_exc:
+                    raise ValueError(
+                        "Configuration nesting depth exceeds maximum supported limit"
+                    ) from rec_exc
 
         # 既存の設定があれば、秘密情報を除いたバックアップを作成 (.bak)
         if create_backup and isinstance(existing_data, dict):
@@ -735,7 +742,7 @@ def save_config(
 
                 if config_store._is_windows():
                     with open(backup_tmp, "w", encoding="utf-8") as f:
-                        json.dump(backup_data, f, ensure_ascii=False, indent=2)
+                        json.dump(backup_data, f, ensure_ascii=False, indent=2, allow_nan=False)
                         f.flush()
                         try:
                             os.fsync(f.fileno())
@@ -752,7 +759,7 @@ def save_config(
                         finally:
                             os.umask(old_umask)
                     with safe_fdopen(fd, "w", encoding="utf-8") as f:
-                        json.dump(backup_data, f, ensure_ascii=False, indent=2)
+                        json.dump(backup_data, f, ensure_ascii=False, indent=2, allow_nan=False)
                         f.flush()
                         try:
                             os.fsync(f.fileno())
@@ -769,7 +776,7 @@ def save_config(
                         logger.warning(
                             "Failed to set backup config file permissions: %s", chmod_exc
                         )
-            except OSError as e:
+            except (OSError, ValueError, RecursionError) as e:
                 logger.warning("Failed to create config backup: %s", e)
             finally:
                 if backup_tmp.exists():
@@ -800,6 +807,10 @@ def save_config(
                     written_key = _write_and_replace_with_lock(
                         data, tmp_file, config_store.CONFIG_FILE, lock_file
                     )
+                except RecursionError as rec_exc:
+                    raise ValueError(
+                        "Configuration nesting depth exceeds maximum supported limit"
+                    ) from rec_exc
                 except PermissionError as perm_exc:
                     logger.warning(
                         "PermissionError during config save/replace (attempt %d/%d): %s. Retrying...",

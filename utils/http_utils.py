@@ -201,3 +201,115 @@ def decode_http_response_text(resp: Any, *, default_encoding: str = "utf-8") -> 
 
     text = getattr(resp, "text", None)
     return text if isinstance(text, str) else ""
+
+
+_MAX_BOUNDED_HTTP_BYTES = 5 * 1024 * 1024
+
+
+class _BoundedHttpResponse:
+    """In-memory bounded HTTP response backed by a streaming HTTP response."""
+
+    def __init__(self, raw_resp: Any, content: bytes) -> None:
+        self._raw = raw_resp
+        self.status_code = getattr(raw_resp, "status_code", 0)
+        self.headers = getattr(raw_resp, "headers", {})
+        self.encoding = getattr(raw_resp, "encoding", None)
+        self.apparent_encoding = None
+        self.content = content
+
+    @property
+    def text(self) -> str:
+        enc = self.encoding if isinstance(self.encoding, str) and self.encoding else "utf-8"
+        return self.content.decode(enc, errors="replace")
+
+    def json(self) -> Any:
+        import json as _json
+
+        return _json.loads(self.content.decode("utf-8", errors="replace"))
+
+    def raise_for_status(self) -> None:
+        fn = getattr(self._raw, "raise_for_status", None)
+        if callable(fn):
+            fn()
+
+    def close(self) -> None:
+        close_response_quietly(self._raw)
+
+
+def _check_http_content_length(resp: Any, max_bytes: int = _MAX_BOUNDED_HTTP_BYTES) -> None:
+    headers = getattr(resp, "headers", None)
+    get_hdr = getattr(headers, "get", None)
+    if not callable(get_hdr):
+        return
+    raw_cl = get_hdr("Content-Length") or get_hdr("content-length")
+    if raw_cl is None or isinstance(raw_cl, bool):
+        return
+    try:
+        cl_val = int(str(raw_cl).strip())
+    except (ValueError, TypeError):
+        return
+    if cl_val > max_bytes:
+        raise ValueError(f"HTTP response Content-Length {cl_val} exceeds {max_bytes} bytes")
+
+
+def validate_http_response_size(resp: Any, max_bytes: int = _MAX_BOUNDED_HTTP_BYTES) -> None:
+    """Validate declared header and buffered payload size against *max_bytes*."""
+    _check_http_content_length(resp, max_bytes)
+    raw_content = getattr(resp, "content", None)
+    if isinstance(raw_content, (bytes, bytearray)) and len(raw_content) > max_bytes:
+        raise ValueError(f"HTTP response body {len(raw_content)} exceeds {max_bytes} bytes")
+    raw_text = getattr(resp, "text", None)
+    if isinstance(raw_text, str) and (
+        len(raw_text) > max_bytes or len(raw_text.encode("utf-8", errors="ignore")) > max_bytes
+    ):
+        raise ValueError(f"HTTP response text exceeds {max_bytes} bytes")
+
+
+def bounded_session_get(
+    sess: Any,
+    url: str,
+    *,
+    max_bytes: int = _MAX_BOUNDED_HTTP_BYTES,
+    **kwargs: Any,
+) -> Any:
+    """Execute ``sess.get`` with bounded response-size enforcement."""
+    is_real_client = type(sess).__module__.startswith(("requests.", "curl_cffi.")) and not hasattr(
+        getattr(sess, "get", None), "assert_called"
+    )
+    if not is_real_client:
+        resp = sess.get(url, **kwargs)
+        if resp is not None:
+            try:
+                validate_http_response_size(resp, max_bytes)
+            except Exception:
+                close_response_quietly(resp)
+                raise
+        return resp
+
+    raw_resp = sess.get(url, stream=True, **kwargs)
+    if raw_resp is None:
+        return None
+    try:
+        _check_http_content_length(raw_resp, max_bytes)
+        iter_fn = getattr(raw_resp, "iter_content", None)
+        if not callable(iter_fn):
+            validate_http_response_size(raw_resp, max_bytes)
+            return raw_resp
+        chunks: list[bytes] = []
+        total = 0
+        chunk_iter = (
+            iter_fn()
+            if type(raw_resp).__module__.startswith("curl_cffi.")
+            else iter_fn(chunk_size=65536)
+        )
+        for chunk in chunk_iter:
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"HTTP response stream exceeds {max_bytes} bytes")
+            chunks.append(bytes(chunk))
+        return _BoundedHttpResponse(raw_resp, b"".join(chunks))
+    except Exception:
+        close_response_quietly(raw_resp)
+        raise

@@ -1019,13 +1019,17 @@ class Nikkei225JPProvider(_CurlCffiSessionProvider):
     def _stale_index_cache_on_error(self, max_age: float) -> dict[int, list[str]]:
         if max_age <= 0:
             return {}
+        now_ts = time.time()
         with self._cache_lock:
-            if (
-                self._index_cache
-                and (time.time() - self._index_cache_time) <= self._MAX_STALE_ON_ERROR_SEC
-            ):
-                return self._index_cache
-        return {}
+            if not self._index_cache:
+                return {}
+            filtered = {
+                code: row
+                for code, row in self._index_cache.items()
+                if (now_ts - self._index_cache_times.get(code, self._index_cache_time))
+                <= self._MAX_STALE_ON_ERROR_SEC
+            }
+            return filtered
 
     def _refresh_adr_cache(
         self, client: Any, is_session: bool, max_age: float = 10.0

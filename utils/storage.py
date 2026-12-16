@@ -628,7 +628,11 @@ def load_user_stocks(force=False):
         with app_state.market.user_stocks_lock:
             if getattr(app_state.market, "user_stocks_save_pending", 0) > 0:
                 return
-            if not force and app_state.market.user_stocks_rev == app_state.market.last_loaded_rev:
+            if (
+                not force
+                and not app_state.market.user_stocks_load_error
+                and app_state.market.user_stocks_rev == app_state.market.last_loaded_rev
+            ):
                 return
             start_rev = app_state.market.user_stocks_rev
 
@@ -725,7 +729,9 @@ def load_user_stocks(force=False):
             app_state.market.user_idx.update(idx)
             snapshot_us_keys = list(us.keys())
             snapshot_jp_keys = list(jp.keys())
-            _update_market_usdjpy_rate(fx_rate, fx_rate_ts)
+            cur_fx_rate, cur_fx_ts = _snapshot_market_usdjpy_rate()
+            if cur_fx_ts <= 0.0 or fx_rate_ts >= cur_fx_ts or cur_fx_rate <= 0.0:
+                _update_market_usdjpy_rate(fx_rate, fx_rate_ts)
             app_state.market.last_loaded_rev = app_state.market.user_stocks_rev
         # register_symbols acquires yahoojp_scraper.lock which can deadlock
         # against _pts_worker_loop's yahoojp_scraper.lock -> user_stocks_lock

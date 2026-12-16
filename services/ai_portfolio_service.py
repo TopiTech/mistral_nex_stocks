@@ -348,7 +348,7 @@ def _write_saved_ai_portfolios(
     try:
         if _is_windows():
             with open(temp_path, "w", encoding="utf-8") as file_obj:
-                json.dump(envelope, file_obj, ensure_ascii=False, indent=2)
+                json.dump(envelope, file_obj, ensure_ascii=False, indent=2, allow_nan=False)
                 file_obj.flush()
                 try:
                     os.fsync(file_obj.fileno())
@@ -360,7 +360,7 @@ def _write_saved_ai_portfolios(
                 try:
                     fd = os.open(str(temp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                     with safe_fdopen(fd, "w", encoding="utf-8") as file_obj:
-                        json.dump(envelope, file_obj, ensure_ascii=False, indent=2)
+                        json.dump(envelope, file_obj, ensure_ascii=False, indent=2, allow_nan=False)
                         file_obj.flush()
                         try:
                             os.fsync(file_obj.fileno())
@@ -1194,12 +1194,16 @@ def generate_ai_portfolio_by_theme(
                             payload = None
                 if payload is not None:
                     try:
+                        candidate_payload = (
+                            sanitize_ai_portfolio(payload) if isinstance(payload, dict) else payload
+                        )
                         parsed_result = AiPortfolioResponseSchema.model_validate(
-                            payload
+                            candidate_payload
                         ).model_dump()
                     except Exception as ve:
                         logger.warning(
-                            "Pydantic validation failed for AI portfolio payload: %s", ve
+                            "Pydantic validation failed for AI portfolio payload error_type=%s",
+                            type(ve).__name__,
                         )
                         parsed_result = None
 

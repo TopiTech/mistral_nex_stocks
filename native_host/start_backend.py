@@ -239,39 +239,64 @@ def _pid_is_backend_process(pid: int) -> bool | None:
         if isinstance(APP, (str, os.PathLike))
         else None
     )
-    expected_app_norm = (
-        os.path.normcase(str(expected_app_resolved))
+    expected_entry_norms = (
+        {
+            os.path.normcase(str(expected_app_resolved)),
+            os.path.normcase(str(expected_app_resolved.with_name("wsgi.py"))),
+        }
+        if expected_app_resolved is not None
+        else None
+    )
+    expected_dir_norm = (
+        os.path.normcase(str(expected_app_resolved.parent))
         if expected_app_resolved is not None
         else None
     )
     proc_cwd: str | None = None
     proc_cwd_checked = False
+
+    def _resolve_proc_cwd() -> str | None | object:
+        nonlocal proc_cwd, proc_cwd_checked
+        if not proc_cwd_checked:
+            proc_cwd_checked = True
+            try:
+                raw_cwd = proc.cwd()
+                if isinstance(raw_cwd, str) and raw_cwd:
+                    proc_cwd = raw_cwd
+            except psutil.NoSuchProcess:
+                return False
+            except (psutil.AccessDenied, OSError):
+                return None
+        if not proc_cwd:
+            return False
+        return proc_cwd
+
     for idx, arg in enumerate(cmdline):
         if idx == 0 and len(cmdline) > 1:
             continue
         try:
-            arg_path = Path(arg)
-            if arg_path.name.lower() != "app.py":
+            if isinstance(arg, str) and arg.strip().lower() == "wsgi:app":
+                if expected_dir_norm is None:
+                    return True
+                cwd_state = _resolve_proc_cwd()
+                if cwd_state is False or cwd_state is None:
+                    return cwd_state
+                if os.path.normcase(str(Path(str(cwd_state)).resolve())) == expected_dir_norm:
+                    return True
                 continue
-            if expected_app_norm is None:
+            arg_path = Path(arg)
+            if arg_path.name.lower() not in ("app.py", "wsgi.py"):
+                continue
+            if expected_entry_norms is None:
                 return True
             if arg_path.is_absolute():
                 candidate = arg_path.resolve()
             else:
-                if not proc_cwd_checked:
-                    proc_cwd_checked = True
-                    try:
-                        raw_cwd = proc.cwd()
-                        if isinstance(raw_cwd, str) and raw_cwd:
-                            proc_cwd = raw_cwd
-                    except psutil.NoSuchProcess:
-                        return False
-                    except (psutil.AccessDenied, OSError):
-                        return None
-                if not proc_cwd:
-                    return False
-                candidate = (Path(proc_cwd) / arg_path).resolve()
-            if os.path.normcase(str(candidate)) == expected_app_norm:
+                cwd_state = _resolve_proc_cwd()
+                if cwd_state is False or cwd_state is None:
+                    return cwd_state
+                candidate = (Path(str(cwd_state)) / arg_path).resolve()
+            if os.path.normcase(str(candidate)) in expected_entry_norms:
                 return True
         except (TypeError, ValueError, OSError):
             continue
@@ -315,20 +340,21 @@ def get_backend_verification(port: int | None = None) -> bool | None:
     pid_source = PID_FILE if PID_FILE.exists() else _LEGACY_PID_FILE
     if not pid_source.exists():
         return None
+    corrupt_pid = False
     try:
         pid = int(pid_source.read_text(encoding="utf-8").strip())
     except (OSError, TypeError, ValueError):
-        return False
-    identity = _pid_is_backend_process(pid)
-    stale_pid = identity is False and not is_running(pid)
-    if identity is False and not stale_pid:
-        return False
+        pid = -1
+        corrupt_pid = True
+    identity = False if corrupt_pid else _pid_is_backend_process(pid)
+    stale_pid = corrupt_pid or (identity is False and not is_running(pid))
+    reused_pid = identity is False and not stale_pid
     if identity is None:
         return None
     try:
         connections = psutil.net_connections(kind="inet")
     except (psutil.AccessDenied, OSError):
-        return None
+        return False if reused_pid else None
     unknown_owner = False
     saw_matching_port = False
     for connection in connections:
@@ -347,13 +373,18 @@ def get_backend_verification(port: int | None = None) -> bool | None:
         if connection_pid is None:
             unknown_owner = True
             continue
-        if stale_pid:
-            # Stale .backend.pid from an earlier crash/kill: verify the live
-            # listener directly so a manually restarted backend is not blocked.
+        if stale_pid or reused_pid:
+            # Stale, corrupt, or OS-reused .backend.pid: verify the live
+            # listener on target_port directly so a verified running backend
+            # isn't masked while a foreign/reused process remains False.
+            if reused_pid and connection_pid == pid:
+                return False
             listener_identity = _pid_is_backend_process(connection_pid)
             if listener_identity is True:
                 return True
             if listener_identity is None:
+                if reused_pid:
+                    return False
                 unknown_owner = True
                 continue
             return False

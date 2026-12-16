@@ -136,6 +136,9 @@ def create_app(config_override: dict | None = None, skip_bootstrap: bool = False
         app.extensions["_mns_config_override"] = dict(config_override)
     app.config.setdefault("MNS_SKIP_BOOTSTRAP", skip_bootstrap)
 
+    # -- Logging (before ProxyFix/SecretKey/Security so startup warnings never attach Flask default_handler) --
+    init_logging(app)
+
     # -- ProxyFix --
     _apply_proxy_fix(app)
 
@@ -152,9 +155,6 @@ def create_app(config_override: dict | None = None, skip_bootstrap: bool = False
 
     # -- Static file cache buster --
     _configure_static_cache_buster(app)
-
-    # -- Logging --
-    init_logging(app)
 
     # R3: Local rate-limit bypass is a conscious relaxation for personal use,
     # but it removes the guard that keeps runaway frontend loops from hammering

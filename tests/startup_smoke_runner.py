@@ -38,12 +38,17 @@ def main() -> None:
         import config_store
         import session_manager
         from app_state import app_state
+        from native_host import start_backend
+        from services import ai_portfolio_service
         from services.realtime_engine import realtime_market_engine
         from utils import storage
 
         # Never inspect or migrate any workspace-local state during the smoke.
         config_store.LEGACY_CONFIG_FILE = temp_path / "legacy-config.json"
         storage.LEGACY_USER_STOCKS_FILE = str(temp_path / "legacy-user-stocks.json")
+        ai_portfolio_service.AI_PORTFOLIO_STORAGE_FILE = temp_path / "ai_portfolios.json"
+        start_backend._LEGACY_PID_FILE = temp_path / ".backend.pid"
+        start_backend._LEGACY_STARTUP_LOCK_FILE = temp_path / ".backend.start.lock"
         app_state.shutdown_manager.token_file = temp_path / ".mns_shutdown_token"
         app_state.shutdown_manager.used_marker = temp_path / ".mns_shutdown_token.used"
 

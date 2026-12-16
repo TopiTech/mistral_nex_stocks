@@ -50,7 +50,7 @@ class _RestrictiveRotatingFileHandler(RotatingFileHandler):
 from pathlib import Path
 
 from app_state import BackendLogFilter, PollingFilter
-from utils.text_utils import _sanitize_error_message, sanitize_log_record_data
+from utils.text_utils import _sanitize_error_message, safe_log_message, sanitize_log_record_data
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -185,7 +185,7 @@ class WarningDeduplicationFilter(logging.Filter):
         # R17-16: use the whole message (bounded) as the key. Truncating at
         # 200 chars made messages that differ only after char 200 (symbol,
         # value) collide and get suppressed as one.
-        msg = record.getMessage().strip()
+        msg = safe_log_message(record).strip()
         if len(msg) > 2000:
             msg = msg[:2000]
 
@@ -227,10 +227,7 @@ class URLMaskingFilter(logging.Filter):
         if record.args and isinstance(record.msg, str) and "%" in record.msg:
             masked_template = mask_sensitive_url(record.msg)
             if masked_template.count("%") != record.msg.count("%"):
-                try:
-                    formatted = record.getMessage()
-                except Exception:
-                    formatted = f"{record.msg} {record.args}"
+                formatted = safe_log_message(record)
                 record.msg = mask_sensitive_url(formatted)
                 record.args = ()
                 return True
@@ -318,7 +315,7 @@ class YFinanceNoFundamentalsFilter(logging.Filter):
             record.name == "yfinance" or record.name.startswith("yfinance.")
         ):
             return True
-        msg = record.getMessage()
+        msg = safe_log_message(record)
         # Suppress yfinance batch download list headers and individual ticker lists
         if "Failed download" in msg:
             return False
@@ -368,6 +365,18 @@ def _create_restricted_file_handlers(
         raise
 
 
+def _remove_flask_default_handler(app: Any) -> None:
+    """Ensure Flask's fallback stderr handler never bypasses sanitized logging."""
+    try:
+        from flask.logging import default_handler
+    except ImportError:
+        return
+    app_logger = getattr(app, "logger", None)
+    handlers = getattr(app_logger, "handlers", None)
+    if app_logger is not None and isinstance(handlers, list) and default_handler in handlers:
+        app_logger.removeHandler(default_handler)
+
+
 def init_logging(app) -> None:
     """Configure structured logging with rotation, sanitisation, and filters.
 
@@ -375,6 +384,7 @@ def init_logging(app) -> None:
     Guarded so re-imports / repeated calls (tests, app factory) don't stack
     duplicate root handlers (which would multiply log lines).
     """
+    _remove_flask_default_handler(app)
     root = logging.getLogger()
     for h in root.handlers:
         if getattr(h, "_mns_logging_initialized", False):

@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Mapping
 
 from flask import Flask
 from werkzeug.security import safe_join
@@ -169,7 +170,11 @@ def _register_signal_handlers(app: Flask) -> None:
     and the Werkzeug dev server (no gunicorn/uWSGI loaded) keeps the custom
     handler, which is the one environment where it is actually needed.
     """
-    if _is_testing():
+    app_config = getattr(app, "config", None)
+    if _is_testing() or (
+        isinstance(app_config, Mapping)
+        and (bool(app_config.get("TESTING")) or bool(app_config.get("MNS_SKIP_BOOTSTRAP")))
+    ):
         return
     if "gunicorn" in sys.modules or "uwsgi" in sys.modules:
         logger.debug(

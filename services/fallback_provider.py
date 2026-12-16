@@ -64,8 +64,12 @@ class _BoundedFallbackResponse:
 
     @property
     def text(self) -> str:
-        enc = self.encoding if isinstance(self.encoding, str) and self.encoding else "utf-8"
-        return self.content.decode(enc, errors="replace")
+        # Same charset-safety contract as utils.http_utils._BoundedHttpResponse:
+        # an unknown charset must fall back instead of raising LookupError, and
+        # an empty body must not delegate back into decode_http_response_text.
+        if not self.content:
+            return ""
+        return decode_http_response_text(self)
 
     def json(self) -> Any:
         return json.loads(self.content.decode("utf-8", errors="replace"))

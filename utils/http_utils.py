@@ -219,8 +219,14 @@ class _BoundedHttpResponse:
 
     @property
     def text(self) -> str:
-        enc = self.encoding if isinstance(self.encoding, str) and self.encoding else "utf-8"
-        return self.content.decode(enc, errors="replace")
+        # Reuse the charset-safe decoder: a server-supplied ``charset=`` may
+        # name an unknown codec, and calling ``bytes.decode(enc)`` directly
+        # then raises LookupError instead of falling back to UTF-8. Empty
+        # bodies must return "" here because decode_http_response_text falls
+        # back to ``resp.text`` for responses without raw bytes (recursion).
+        if not self.content:
+            return ""
+        return decode_http_response_text(self)
 
     def json(self) -> Any:
         import json as _json

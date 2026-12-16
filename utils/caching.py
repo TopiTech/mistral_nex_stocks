@@ -172,6 +172,24 @@ class _CacheFetching:
 CACHE_FETCHING = _CacheFetching()
 
 
+def _passes_cache_validator(valid_func: Any, value: Any, safe_key: str) -> bool:
+    """Apply a caller-supplied cache validator without leaking its failures.
+
+    A validator that raises or returns a falsy value treats the value as
+    invalid (miss), matching the historical hit-path contract. All cache
+    read/write paths share this helper so waiters cannot return a value the
+    hit path would reject, and a fresh fetch whose validator raises is still
+    returned to the caller (just not cached).
+    """
+    if valid_func is None:
+        return True
+    try:
+        return bool(valid_func(value))
+    except Exception as exc:
+        logger.debug("Cache validator failed for key=%s: %s", safe_key, exc)
+        return False
+
+
 def get_cached(key, fetch_func, duration=CACHE_DURATION, valid_func=None):
     """キャッシュ取得かつスタンペード防止"""
     safe_key = sanitize_cache_key(key)
@@ -197,11 +215,7 @@ def get_cached(key, fetch_func, duration=CACHE_DURATION, valid_func=None):
             candidate = sentinel
         if candidate is not sentinel:
             cached_value = candidate
-            try:
-                cache_hit = valid_func is None or bool(valid_func(cached_value))
-            except Exception as exc:  # pragma: no cover - defensive for caller validators
-                logger.debug("Cache validator failed for key=%s: %s", safe_key, exc)
-                cache_hit = False
+            cache_hit = _passes_cache_validator(valid_func, cached_value, safe_key)
             if not cache_hit:
                 # A direct cache write or an older application version may have
                 # left an invalid value in the bucket. Do not keep serving it
@@ -235,15 +249,27 @@ def get_cached(key, fetch_func, duration=CACHE_DURATION, valid_func=None):
         signaled = ev.wait(timeout=10)
         with global_cache.fetch_events_lock:
             was_invalidated = ev in global_cache.invalidated_events
+        waiter_value: Any = None
+        waiter_hit = False
         with global_cache.cache_lock:
             cache = global_cache.caches.get(duration)
             if cache is not None:
                 try:
-                    return cache[safe_key]
+                    waiter_value = cache[safe_key]
+                    waiter_hit = True
                 except KeyError:
                     # The entry expired while this caller waited for the
                     # fetcher; fall through to the no-data result.
                     pass
+                if waiter_hit and not _passes_cache_validator(
+                    valid_func, waiter_value, safe_key
+                ):
+                    # Mirror the hit path: never return a value the validator
+                    # rejects, and evict it so the next lookup fetches fresh.
+                    cache.pop(safe_key, None)
+                    waiter_hit = False
+        if waiter_hit:
+            return waiter_value
         # Timed out, or the awaited in-flight fetch was invalidated before
         # completion: return CACHE_FETCHING so callers do not treat an
         # invalidated wait as a negative-cache failure.
@@ -255,7 +281,7 @@ def get_cached(key, fetch_func, duration=CACHE_DURATION, valid_func=None):
 
     try:
         result = fetch_func()
-        if valid_func is None or valid_func(result):
+        if _passes_cache_validator(valid_func, result, safe_key):
             with global_cache.cache_lock:
                 # Only populate the cache if no invalidation cleared this key while
                 # ``fetch_func()`` was executing in-flight.

@@ -35,7 +35,7 @@ from constants import (
     TREND_SOURCE_RESULT_TIMEOUT_SEC,
     TREND_SYMBOL_QUERY_LIMIT,
 )
-from utils.http_utils import close_response_quietly
+from utils.http_utils import close_response_quietly, decode_http_response_text
 from utils.networking import create_pinned_outbound_httpx_transport
 from utils.threading import DaemonThreadPoolExecutor
 
@@ -734,11 +734,16 @@ class _PinnedTrendResponse(requests.Response):
             )
 
     def json(self, **kwargs: Any) -> Any:
-        return json.loads(self.content.decode(self.encoding or "utf-8", errors="replace"), **kwargs)
+        return json.loads(self.text, **kwargs)
 
     @property
     def text(self) -> str:
-        return self.content.decode(self.encoding or "utf-8", errors="replace")
+        # The pinned transport copies the upstream charset into ``encoding``;
+        # an unknown codec must fall back like normal requests responses rather
+        # than raising LookupError (empty bodies must not recurse either).
+        if not self.content:
+            return ""
+        return decode_http_response_text(self)
 
     def close(self) -> None:
         return None

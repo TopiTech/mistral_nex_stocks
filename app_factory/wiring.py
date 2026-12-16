@@ -53,9 +53,20 @@ def _apply_proxy_fix(app: Flask) -> None:
     if _use_proxy_fix:
         from werkzeug.middleware.proxy_fix import ProxyFix
 
+        # validate_remote_api_configuration() enforces the same bound in
+        # remote mode; clamp here as well so a non-remote ProxyFix setup
+        # cannot trust an inflated hop count either.
+        _x_for = _env_int("MNS_PROXY_FIX_X_FOR", 1, min_value=0)
+        if _x_for > 10:
+            logger.warning(
+                "MNS_PROXY_FIX_X_FOR=%s exceeds the trusted hop limit (10); clamping. "
+                "ProxyFix trusts that many rightmost X-Forwarded-For entries.",
+                _x_for,
+            )
+            _x_for = 10
         app.wsgi_app = ProxyFix(  # type: ignore[method-assign]
             app.wsgi_app,
-            x_for=_env_int("MNS_PROXY_FIX_X_FOR", 1, min_value=0),
+            x_for=_x_for,
             x_proto=_env_int("MNS_PROXY_FIX_X_PROTO", 1, min_value=0),
             x_host=_env_int("MNS_PROXY_FIX_X_HOST", 1, min_value=0),
             x_port=_env_int("MNS_PROXY_FIX_X_PORT", 0, min_value=0),
@@ -77,6 +88,15 @@ def _configure_secret_key(app: Flask) -> None:
         else None
     )
     if isinstance(existing_secret, (str, bytes)) and existing_secret:
+        # A pre-set app.config SECRET_KEY must obey the same minimum-strength
+        # rule as the environment path below; otherwise a weak key configured
+        # through app.config silently bypasses the 32-character floor.
+        _existing_len = len(existing_secret)
+        if _existing_len < 32:
+            raise ValueError(
+                "SECRET_KEY configured via app.config must be at least 32 characters "
+                f"for security (got {_existing_len})."
+            )
         app.secret_key = existing_secret
         return
 

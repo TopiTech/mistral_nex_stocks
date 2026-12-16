@@ -330,7 +330,9 @@ vm.runInContext(bgSrc, ctx);
   const stopReqIdx = stopBtnBlock.indexOf('const res = await send("stopBackend");');
   const stopCheckIdx = stopBtnBlock.indexOf("if (!res?.ok)");
   const stopPollIdx = stopBtnBlock.indexOf("stopStockPolling();");
-  const startPollIdx = stopBtnBlock.indexOf("startStockPolling();");
+  // U-03 (2026-12-16): the timeout resume must pass the resolved backend
+  // base instead of calling startStockPolling() with an undefined base.
+  const startPollIdx = stopBtnBlock.indexOf("startStockPolling(currentBackendBase");
   assert(stopReqIdx > -1 && stopCheckIdx > stopReqIdx && stopPollIdx > stopCheckIdx && startPollIdx > stopPollIdx, "stopStockPolling must run only after stopBackend succeeds");
 })();
 """

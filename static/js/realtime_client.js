@@ -522,6 +522,11 @@
           this._applyRemovalTombstone(symbol, rawData);
           return;
         }
+        // U-05 (complete): while hidden, sync state only. DOM text updates
+        // are deferred to the visibility-restore reconciliation
+        // (index_main renderStocks from state), matching api.js hidden
+        // snapshot handling. Tombstones above still apply (card removal
+        // must not leave a stale card on return).
 
         const rawPrice = rawData.price;
         const isExplicitClear =
@@ -544,6 +549,11 @@
           normalizedPtsPrice,
           rawData.market,
         );
+        if (document.hidden) {
+          // U-05: state is synced; PTS element text/hash updates wait for
+          // the visibility-restore full re-render from state.
+          return;
+        }
         const syncedWrappers = new Set(
           Array.isArray(cached.wrappers) ? cached.wrappers : [],
         );
@@ -796,6 +806,17 @@
         }
 
         // 2. Stock card wrappers
+        // U-05 (complete): while hidden, window.state was merged above;
+        // skip card DOM writes and portfolio re-render. On return,
+        // index_main re-renders from state once (hiddenUpdatesPending
+        // path), so no stale prices survive. Tombstones were handled
+        // earlier in this loop iteration.
+        if (document.hidden) {
+          if (cached.wrappers.length > 0) {
+            hasStockUpdate = true;
+          }
+          return;
+        }
         cached.wrappers.forEach((wrapper) => {
           const currentStock = wrapper.__stockData
             ? { ...wrapper.__stockData, ...sanitizedDelta, is_realtime: true }
@@ -885,6 +906,7 @@
       if (
         hasStockUpdate &&
         typeof document !== "undefined" &&
+        !document.hidden &&
         document.querySelector?.(".tab.active")?.id === "tab-portfolio" &&
         typeof window !== "undefined" &&
         typeof window.debouncedRenderPortfolio === "function"

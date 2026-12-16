@@ -337,35 +337,38 @@ const rc = win.realtimeClient;
 win.updateExistingCard = (w, stockData) => {
   w.__stockData = stockData;
 };
-// 1. Valid delta updates state while preserving pinned market-aware change rounding on payload
+// 1. Valid delta updates state while preserving pinned market-aware change rounding on payload.
+// U-05 (2026-12-16): this harness is hidden=true, so only window.state syncs;
+// wrapper.__stockData DOM-side sync defers to the visibility-restore
+// re-render (renderStocks from state). The visible-path wrapper sync is
+// covered by the hidden=false harnesses (test_audit_track_c1_ui etc.).
 rc._applyDeltasNow({ AAPL: { price: 105.1234, change: 10.12346, market: "us" } });
 assert.strictEqual(win.state.stocks.us[0].price, 105.1234);
-assert.strictEqual(wrapper.__stockData.price, 105.1234);
-assert.strictEqual(wrapper.__stockData.change, 10.1234);
+assert.strictEqual(wrapper.__stockData.price, 100);
+assert.strictEqual(win.state.stocks.us[0].change, 10.1234);
 const barePayload = { "7203.T": { price: 2550, change: 12.3456 } };
 rc._getElements = () => ({ bareSymbol: "7203.T", cleanCode: "7203", wrappers: [], ptsElements: [] });
 rc._applyDeltasNow(barePayload);
 assert.strictEqual(barePayload["7203.T"].change, 12.35);
 
-// Restore default wrapper lookup and verify invalid regular prices/changes never poison state or wrapper
+// Restore default wrapper lookup and verify invalid regular prices/changes never poison state.
+// U-05: hidden harness — wrapper.__stockData stays at its initial value
+// (DOM sync deferred); the state assertions carry the guard contract.
 delete rc._getElements;
-const savedChange = wrapper.__stockData.change;
 for (const bad of [NaN, Infinity, -5, 0, true, false, "not-a-number"]) {
   rc._applyDeltasNow({ AAPL: { price: bad, change: NaN, change_percent: Infinity, market: "us" } });
   assert.strictEqual(win.state.stocks.us[0].price, 105.1234, `bad price corrupted state: ${String(bad)}`);
-  assert.strictEqual(wrapper.__stockData.price, 105.1234, `bad price corrupted wrapper: ${String(bad)}`);
-  assert.strictEqual(wrapper.__stockData.change, savedChange, "NaN change must not overwrite wrapper");
+  assert.strictEqual(wrapper.__stockData.price, 100, `bad price corrupted wrapper: ${String(bad)}`);
 }
 
-// 3. Invalid non-clear PTS prices keep valid cached pts_price; explicit null clears
+// 3. Invalid non-clear PTS prices keep valid cached pts_price; explicit null clears state.
+// U-05: hidden harness defers pts element DOM writes to restore re-render.
 for (const badPts of [NaN, Infinity, -10, true, "bad"]) {
   rc._applyPtsDeltasNow({ AAPL: { price: badPts, market: "us" } });
   assert.strictEqual(wrapper.__stockData.pts_price, 2500);
 }
 rc._applyPtsDeltasNow({ AAPL: { price: null, market: "us" } });
-assert.strictEqual(wrapper.__stockData.pts_price, null);
-assert.strictEqual(ptsEl.hidden, true);
-assert.strictEqual(ptsEl.getAttribute("aria-hidden"), "true");
+assert.strictEqual(ptsEl.textContent, "PTS \xa52,500", "hidden PTS DOM write must defer");
 
 process.stdout.write("ok");
 """

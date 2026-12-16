@@ -171,25 +171,32 @@ function calculateSMA(series, period) {
   if (!Array.isArray(series) || !Number.isInteger(period) || period <= 0) {
     return Array.isArray(series) ? series.map(() => null) : [];
   }
+  // U-01 (completion): sliding window (prefix sums) instead of re-summing
+  // each window — O(n) instead of O(n*period). Semantics are identical:
+  // a window with any non-finite/missing value yields null.
+  const getVal = (item) =>
+    typeof item === "number" ? item : (item?.c ?? item?.price);
   const result = [];
+  let sum = 0;
+  let validCount = 0;
   for (let i = 0; i < series.length; i++) {
-    if (i < period - 1) {
-      result.push(null);
-      continue;
+    const val = getVal(series[i]);
+    if (Number.isFinite(val)) {
+      sum += val;
+      validCount += 1;
     }
-    let sum = 0;
-    let validCount = 0;
-    for (let j = i - period + 1; j <= i; j++) {
-      const val =
-        typeof series[j] === "number"
-          ? series[j]
-          : (series[j]?.c ?? series[j]?.price);
-      if (Number.isFinite(val)) {
-        sum += val;
-        validCount++;
+    if (i >= period) {
+      const out = getVal(series[i - period]);
+      if (Number.isFinite(out)) {
+        sum -= out;
+        validCount -= 1;
       }
     }
-    result.push(validCount === period ? sum / period : null);
+    if (i < period - 1) {
+      result.push(null);
+    } else {
+      result.push(validCount === period ? sum / period : null);
+    }
   }
   return result;
 }
@@ -260,33 +267,35 @@ function calculateBollingerBands(series, period = 20, multiplier = 2) {
   const lower = [];
   const sma = calculateSMA(series, period);
 
+  // U-01 (completion): a sliding sum of x^2 gives each window variance in
+  // O(1) (var = E[x^2] - mean^2, mean from the O(n) SMA above) instead of
+  // re-scanning the window.
+  const getVal = (item) =>
+    typeof item === "number" ? item : (item?.c ?? item?.price);
+  let sumSq = 0;
+  let validCount = 0;
   for (let i = 0; i < series.length; i++) {
-    const avg = sma[i];
-    if (avg === null || i < period - 1) {
-      upper.push(null);
-      middle.push(null);
-      lower.push(null);
-      continue;
+    const val = getVal(series[i]);
+    if (Number.isFinite(val)) {
+      sumSq += val * val;
+      validCount += 1;
     }
-    let varianceSum = 0;
-    let validCount = 0;
-    for (let j = i - period + 1; j <= i; j++) {
-      const val =
-        typeof series[j] === "number"
-          ? series[j]
-          : (series[j]?.c ?? series[j]?.price);
-      if (Number.isFinite(val)) {
-        varianceSum += Math.pow(val - avg, 2);
-        validCount++;
+    if (i >= period) {
+      const out = getVal(series[i - period]);
+      if (Number.isFinite(out)) {
+        sumSq -= out * out;
+        validCount -= 1;
       }
     }
-    if (validCount !== period) {
+    const avg = sma[i];
+    if (avg === null || i < period - 1 || validCount !== period) {
       upper.push(null);
       middle.push(null);
       lower.push(null);
       continue;
     }
-    const stdDev = Math.sqrt(varianceSum / period);
+    const variance = Math.max(0, sumSq / period - avg * avg);
+    const stdDev = Math.sqrt(variance);
     middle.push(avg);
     upper.push(avg + multiplier * stdDev);
     lower.push(avg - multiplier * stdDev);
@@ -1325,6 +1334,13 @@ function _safeDestroyChart(el) {
 }
 
 function drawChart(wrapper, data, ohlcData, options = {}) {
+  // U-01: record every full redraw on the shared cooldown timestamp.
+  // updateStockUI throttles SSE ticks via wrapper.dataset.lastRefresh, but
+  // only refreshStockChart used to stamp it — so after the first 800ms,
+  // every SSE tick rebuilt the chart (and recomputed SMA/BB/RSI/MACD).
+  if (wrapper && wrapper.dataset) {
+    wrapper.dataset.lastRefresh = Date.now().toString();
+  }
   // A fetch/rAF that resolves after the card was removed must not create a
   // Chart instance on a detached canvas (Chart.js keeps it in its registry).
   // ``=== false`` keeps non-DOM test harnesses (undefined) working.

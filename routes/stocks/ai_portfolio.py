@@ -404,7 +404,17 @@ def api_get_ai_portfolios() -> Any:
     if not ok:
         return error_response(ErrorCode.FORBIDDEN, details={"reason": reason}, status_code=403)
 
-    saved = load_saved_ai_portfolios()
+    try:
+        saved = load_saved_ai_portfolios(strict=True)
+    except PortfolioStorageError as exc:
+        # P-09: a corrupt/undecryptable saved-portfolio store must surface as
+        # an explicit 503, not as an empty list that looks like every saved
+        # portfolio was deleted. Generation/deletion already fail closed.
+        return _portfolio_storage_error_response(
+            exc,
+            "list_saved",
+            "保存済みポートフォリオを読み込めませんでした。しばらくしてから再試行してください。",
+        )
     return ok_response(
         {
             "presets": DEFAULT_PRESET_CONFIGS,
@@ -539,12 +549,18 @@ def api_generate_ai_portfolio() -> Any:
             finally:
                 with ai_portfolio_fetch_lock:
                     ai_portfolio_fetch_inflight.pop(inflight_key, None)
-                    ai_portfolio_result_cache[inflight_key] = (
-                        time.time(),
-                        result_holder["result"],
-                        result_holder["error"],
-                    )
-                    ai_portfolio_result_provider_sigs[inflight_key] = current_sig
+                    # P-07: credentials/model may have changed while this job
+                    # ran (which clears the caches). Re-check the provider
+                    # signature before writing back, otherwise the stale
+                    # result is resurrected for up to the cache TTL.
+                    latest_sig = _current_ai_portfolio_provider_sig(api_key)
+                    if latest_sig == current_sig:
+                        ai_portfolio_result_cache[inflight_key] = (
+                            time.time(),
+                            result_holder["result"],
+                            result_holder["error"],
+                        )
+                        ai_portfolio_result_provider_sigs[inflight_key] = current_sig
                 result_holder["done"].set()
 
         submit_err = _submit_ai_portfolio_job(
@@ -710,24 +726,29 @@ def api_rebalance_ai_portfolio() -> Any:
             finally:
                 with ai_portfolio_fetch_lock:
                     ai_portfolio_fetch_inflight.pop(inflight_key, None)
-                    entry_ts = time.time()
-                    entry = (
-                        entry_ts,
-                        result_holder["result"],
-                        result_holder["error"],
-                    )
-                    ai_portfolio_result_cache[inflight_key] = entry
-                    ai_portfolio_result_provider_sigs[inflight_key] = current_sig
-                    for tok in list(result_holder.get("tokens") or ()):
-                        ai_portfolio_token_results[f"{inflight_key}:{tok}"] = entry
-                    if result_holder["error"] is None and result_holder["result"] is not None:
-                        generate_key = f"generate:{conversation_scope}:{theme}"
-                        ai_portfolio_result_cache[generate_key] = (
+                    # P-07: see _run_ai_portfolio_job — do not resurrect a
+                    # stale-signature result after a credential/model change
+                    # cleared the caches while this job was running.
+                    latest_sig = _current_ai_portfolio_provider_sig(api_key)
+                    if latest_sig == current_sig:
+                        entry_ts = time.time()
+                        entry = (
                             entry_ts,
                             result_holder["result"],
-                            None,
+                            result_holder["error"],
                         )
-                        ai_portfolio_result_provider_sigs[generate_key] = current_sig
+                        ai_portfolio_result_cache[inflight_key] = entry
+                        ai_portfolio_result_provider_sigs[inflight_key] = current_sig
+                        for tok in list(result_holder.get("tokens") or ()):
+                            ai_portfolio_token_results[f"{inflight_key}:{tok}"] = entry
+                        if result_holder["error"] is None and result_holder["result"] is not None:
+                            generate_key = f"generate:{conversation_scope}:{theme}"
+                            ai_portfolio_result_cache[generate_key] = (
+                                entry_ts,
+                                result_holder["result"],
+                                None,
+                            )
+                            ai_portfolio_result_provider_sigs[generate_key] = current_sig
                 result_holder["done"].set()
 
         submit_err = _submit_ai_portfolio_job(

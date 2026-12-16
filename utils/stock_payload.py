@@ -1014,7 +1014,12 @@ def build_stock_payload(
         AttributeError,
         TypeError,
         ValueError,
+        OverflowError,
+        IndexError,
     ) as exc:
+        # P-05: OverflowError (e.g. float(10**400) on provider data) and
+        # IndexError must fold to a per-symbol None here. Letting them escape
+        # aborts the whole sync batch for one bad symbol.
         logger.error("Stock payload build failed (%s): %s", symbol, exc)
         return None
 

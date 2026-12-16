@@ -610,8 +610,33 @@ function stopStockPolling() {
   }
 }
 
+let healthRetryTimer = null;
+
+function scheduleHealthRetry() {
+  // U-04: while offline, keep a low-frequency health re-check alive so the
+  // panel recovers on its own once the backend comes back, instead of
+  // requiring the user to press "再確認".
+  if (healthRetryTimer) return;
+  healthRetryTimer = setTimeout(async () => {
+    healthRetryTimer = null;
+    try {
+      await refresh();
+    } catch (_) {
+      scheduleHealthRetry();
+    }
+  }, 15000);
+}
+
+function clearHealthRetry() {
+  if (healthRetryTimer) {
+    clearTimeout(healthRetryTimer);
+    healthRetryTimer = null;
+  }
+}
+
 function setHealth(health) {
   if (health?.ok) {
+    clearHealthRetry();
     backendPortResolvedByLiveCheck = true;
     currentBackendBase = health.base || fallbackBackendBase();
     setSafeText(healthPill, "起動済み");
@@ -624,6 +649,7 @@ function setHealth(health) {
     $("stopBtn").classList.remove("hidden");
     startStockPolling(health.base);
   } else {
+    scheduleHealthRetry();
     setSafeText(healthPill, "未起動");
     healthPill.className = "pill ng";
     setSafeText(healthMeta, "バックエンドに接続できません");
@@ -817,7 +843,10 @@ document.addEventListener("DOMContentLoaded", () => {
         stopStockPolling();
         const stopped = await waitForBackendStopped();
         if (!stopped) {
-          startStockPolling();
+          // U-03: resume against the last resolved backend base. Calling
+          // startStockPolling() with no argument polled "undefined/api/stocks"
+          // forever and the stock list could never recover.
+          startStockPolling(currentBackendBase || fallbackBackendBase());
           throw new Error("バックエンド停止の確認がタイムアウトしました");
         }
       },

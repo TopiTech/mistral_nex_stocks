@@ -477,11 +477,19 @@ def _load_saved_ai_portfolios_strict(*, master_key: str | None = None) -> list[d
         raise PortfolioStorageError("saved AI portfolio database cannot be read") from exc
 
 
-def load_saved_ai_portfolios() -> list[dict[str, Any]]:
-    """Load portfolios for display, returning no data when storage is unavailable."""
+def load_saved_ai_portfolios(*, strict: bool = False) -> list[dict[str, Any]]:
+    """Load portfolios for display, returning no data when storage is unavailable.
+
+    ``strict=False`` (default) preserves the legacy display fallback to ``[]``.
+    ``strict=True`` re-raises :class:`PortfolioStorageError` so API routes can
+    surface an explicit 503 instead of making a corrupt store look like every
+    saved portfolio was deleted (P-09).
+    """
     try:
         return _load_saved_ai_portfolios_strict()
     except PortfolioStorageError as exc:
+        if strict:
+            raise
         logger.warning("Failed to load saved AI portfolios: %s", exc)
         return []
 

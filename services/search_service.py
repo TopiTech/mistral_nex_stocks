@@ -360,7 +360,8 @@ def collect_market_trending_titles(
     """Retrieve trending market titles for UI display."""
     try:
         c = int(count)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # int(float("inf")) raises OverflowError, not ValueError.
         c = 10
     capped = max(1, min(c, 15))
     strategy = _determine_search_strategy(tavily_api_key, langsearch_api_key)

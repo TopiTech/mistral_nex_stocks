@@ -989,13 +989,17 @@ const rtCtx = { console, document: rtDoc, window: rtWin, setTimeout, clearTimeou
 rtCtx.globalThis = rtCtx;
 vm.createContext(rtCtx);
 vm.runInContext(fs.readFileSync("static/js/realtime_client.js", "utf8"), rtCtx, { filename: "realtime_client.js" });
+// U-05 (2026-12-16): this harness is hidden=true, so PTS deltas sync state
+// only; element text/hidden writes defer to the visibility-restore
+// re-render. The visible-path DOM sync is covered by the hidden=false
+// harnesses (test_audit_track_c1_ui).
 rtWin.realtimeClient.handlePtsDeltas({ AAPL: { price: 0, market: "us" } });
-assert(rtPtsEl.textContent === "" && rtPtsEl.hidden === true && rtPtsEl.getAttribute("aria-hidden") === "true", "zero PTS cleared in realtime client");
+assert(rtPtsEl.textContent === "PTS 100", "hidden zero PTS must defer DOM write");
 rtWin.realtimeClient.handlePtsDeltas({ AAPL: { price: 123.5, market: "us" } });
-assert(rtPtsEl.textContent === "PTS $123.5" && rtPtsEl.hidden === false, `positive PTS updated: ${rtPtsEl.textContent}`);
+assert(rtPtsEl.textContent === "PTS 100", `hidden positive PTS must defer DOM write: ${rtPtsEl.textContent}`);
 delete rtWin.formatPtsPriceText;
 rtWin.realtimeClient.handlePtsDeltas({ AAPL: { price: "--", market: "us" } });
-assert(rtPtsEl.textContent === "" && rtPtsEl.hidden === true && rtPtsEl.getAttribute("aria-hidden") === "true", "standalone realtime fallback hides placeholder PTS");
+assert(rtPtsEl.textContent === "PTS 100", "hidden placeholder PTS must defer DOM write");
 
 // --- 5. api.js chatPollingReply & ui.js sendAiDrawerMessage reject { ok: false, fetching: false } ---
 let asyncChecksCompleted = false;

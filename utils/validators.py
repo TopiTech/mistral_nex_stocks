@@ -235,28 +235,6 @@ class DefaultSymbolsSchema(BaseModel):
     idx: list[str]
 
 
-def _normalize_content_list_for_history(content: list) -> list:
-    """Normalize assistant content chunks for serializable history storage.
-
-    Keeps both text and thinking chunks so reasoning-capable models can replay
-    the full assistant message on subsequent turns. Non-serializable objects are
-    converted to string values as a safe fallback.
-    """
-    normalized = []
-    for chunk in content:
-        if isinstance(chunk, dict):
-            normalized.append(chunk)
-            continue
-        if isinstance(chunk, str):
-            normalized.append({"type": "text", "text": chunk})
-            continue
-        if hasattr(chunk, "model_dump"):
-            normalized.append(chunk.model_dump())
-            continue
-        normalized.append({"type": "text", "text": str(chunk)})
-    return normalized
-
-
 def _clean_reasoning_tags(text: str, preserve_for_history: bool = False) -> str:
     """Clean reasoning/thinking tags (XML or brackets) from output unless explicitly preserved."""
     if preserve_for_history or not text or not isinstance(text, str):

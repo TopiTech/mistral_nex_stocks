@@ -28,8 +28,10 @@ def test_fundamental_sanitizer_handles_nested_and_numpy_values() -> None:
 
     clean = sanitize_fundamental_dict(raw)
 
+    # P-08 (2026-12-16): unusable list elements become JSON null placeholders
+    # so parallel-array positions stay aligned instead of shifting.
     assert clean == {
-        "nested": [{"valid": 12.5}, [7]],
+        "nested": [{"valid": 12.5}, [7, None, None]],
         "plain": "Technology",
     }
     assert json.loads(json.dumps(clean, allow_nan=False)) == clean

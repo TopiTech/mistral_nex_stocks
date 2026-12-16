@@ -2684,6 +2684,20 @@ def api_ai_technical_lines():
     period = parsed_tl.period
     history_data = parsed_tl.history_data
 
+    # P-06: fetch empty history BEFORE acquiring the scarce generation slot.
+    # Holding a slot across a network fetch_stock call let two slow fetches
+    # block the whole feature (immediate 503 for everyone else).
+    if not history_data:
+        try:
+            stock = fetch_stock(symbol, None, market)
+            if isinstance(stock, dict):
+                history_data = stock.get("ohlc_data") or stock.get("chart_data") or []
+            else:
+                history_data = []
+        except Exception as exc:
+            current_app.logger.warning("Failed to fetch history for tech lines: %s", exc)
+            history_data = []
+
     if not tech_lines_slots.acquire(blocking=False):
         return error_response(
             ErrorCode.TOO_MANY_REQUESTS,
@@ -2691,17 +2705,6 @@ def api_ai_technical_lines():
             status_code=503,
         )
     try:
-        if not history_data:
-            try:
-                stock = fetch_stock(symbol, None, market)
-                if isinstance(stock, dict):
-                    history_data = stock.get("ohlc_data") or stock.get("chart_data") or []
-                else:
-                    history_data = []
-            except Exception as exc:
-                current_app.logger.warning("Failed to fetch history for tech lines: %s", exc)
-                history_data = []
-
         res = generate_ai_technical_lines(api_key, symbol, market, period, history_data)
     finally:
         tech_lines_slots.release()

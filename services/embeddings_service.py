@@ -69,9 +69,11 @@ def get_mistral_embeddings_batch(
 
     try:
         parsed_batch_size = int(batch_size)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         parsed_batch_size = 32
-    effective_batch_size = max(1, parsed_batch_size)
+    # P-15: bound the single-request batch; an unbounded value would send one
+    # giant embeddings request. 128 matches the provider batching guidance.
+    effective_batch_size = max(1, min(parsed_batch_size, 128))
 
     if openai_active:
         norm_base = normalize_openai_base_url_for_compare(get_openai_base_url() or "")
@@ -312,11 +314,17 @@ def cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
             or not (isinstance(a, (int, float)) and isinstance(b, (int, float)))
         ):
             return 0.0
-        if not (math.isfinite(a) and math.isfinite(b)):
+        try:
+            fa = float(a)
+            fb = float(b)
+        except (TypeError, ValueError, OverflowError):
+            # Huge ints (e.g. 10**400) are unrepresentable as floats.
             return 0.0
-        dot_product += float(a) * float(b)
-        sum_sq_a += float(a) * float(a)
-        sum_sq_b += float(b) * float(b)
+        if not (math.isfinite(fa) and math.isfinite(fb)):
+            return 0.0
+        dot_product += fa * fb
+        sum_sq_a += fa * fa
+        sum_sq_b += fb * fb
 
     norm_a = math.sqrt(sum_sq_a)
     norm_b = math.sqrt(sum_sq_b)

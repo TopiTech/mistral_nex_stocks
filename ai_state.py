@@ -69,6 +69,14 @@ class AIState:
         "mistral-embed": {"prompt": 0.10, "completion": 0.00},
     }
 
+    # Fallback rates (per 1M tokens, USD) for models missing from the table
+    # above and for model-less residual tokens. H-3 (2026-12-16): pricing an
+    # unknown model at the cheapest known rate understated Large-class usage
+    # by ~20x. Use the Small-class rates — the most common tier — and mark
+    # such rows with ``pricing_estimated`` so the dashboard never presents
+    # them as exact. The table itself is the single source of truth.
+    _UNKNOWN_MODEL_PRICING: ClassVar[dict[str, float]] = {"prompt": 0.10, "completion": 0.30}
+
     def __init__(self):
         self.mistral_call_semaphore = threading.Semaphore(3)
         self.mistral_stream_semaphore = threading.Semaphore(STREAM_CHAT_MAX_CONCURRENT)
@@ -195,7 +203,9 @@ class AIState:
             for m_name, m_data in self.mistral_model_usage.items():
                 p_toks = m_data["prompt_tokens"]
                 c_toks = m_data["completion_tokens"]
-                pricing = self._MISTRAL_PRICING.get(m_name, {"prompt": 0.10, "completion": 0.30})
+                known_pricing = self._MISTRAL_PRICING.get(m_name)
+                pricing_estimated = known_pricing is None
+                pricing = known_pricing if known_pricing is not None else self._UNKNOWN_MODEL_PRICING
                 cost = (p_toks / 1_000_000.0 * pricing["prompt"]) + (
                     c_toks / 1_000_000.0 * pricing["completion"]
                 )
@@ -209,6 +219,7 @@ class AIState:
                     "completion_tokens": c_toks,
                     "total_tokens": p_toks + c_toks,
                     "estimated_cost_usd": round(cost, 6),
+                    "pricing_estimated": pricing_estimated,
                 }
 
             # M11 (2026-11-07 review): the totals accrue every call while
@@ -221,8 +232,12 @@ class AIState:
             residual_completion = self.mistral_total_completion_tokens - by_model_completion
             residual_calls = self.mistral_call_count - by_model_calls
             if residual_prompt > 0 or residual_completion > 0 or residual_calls > 0:
-                residual_cost = (max(0, residual_prompt) / 1_000_000.0 * 0.10) + (
-                    max(0, residual_completion) / 1_000_000.0 * 0.30
+                residual_cost = (
+                    max(0, residual_prompt) / 1_000_000.0 * self._UNKNOWN_MODEL_PRICING["prompt"]
+                ) + (
+                    max(0, residual_completion)
+                    / 1_000_000.0
+                    * self._UNKNOWN_MODEL_PRICING["completion"]
                 )
                 total_cost_usd += residual_cost
                 by_model_out["unknown"] = {
@@ -231,6 +246,7 @@ class AIState:
                     "completion_tokens": max(0, residual_completion),
                     "total_tokens": max(0, residual_prompt) + max(0, residual_completion),
                     "estimated_cost_usd": round(residual_cost, 6),
+                    "pricing_estimated": True,
                 }
 
             # M11: convert using the tracked USD/JPY rate instead of a hard

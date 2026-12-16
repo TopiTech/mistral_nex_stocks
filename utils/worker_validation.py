@@ -25,6 +25,11 @@ _WORKER_ENV_NAMES = (
 )
 _GUNICORN_WORKER_OPTIONS = ("--workers",)
 _UWSGI_PROCESS_OPTIONS = ("--processes", "--workers", "--cheaper-initial")
+# Upper bound for trusted ProxyFix hops. Real deployments sit behind at most a
+# handful of proxies; no legitimate setup trusts dozens. The bound keeps a
+# misconfigured/attacker-influenced value from letting spoofed
+# X-Forwarded-For entries on the left become REMOTE_ADDR.
+_MAX_PROXY_FIX_HOPS = 10
 
 
 class MultiWorkerConfigurationError(RuntimeError):
@@ -79,6 +84,14 @@ def validate_remote_api_configuration(
         raise RemoteApiConfigurationError(
             "FATAL: MNS_ALLOW_REMOTE_API requires MNS_PROXY_FIX_X_FOR >= 1. "
             "The trusted proxy hop count must be at least 1 when remote mode is enabled."
+        )
+    if proxy_hops > _MAX_PROXY_FIX_HOPS:
+        raise RemoteApiConfigurationError(
+            f"FATAL: MNS_PROXY_FIX_X_FOR={proxy_hops} exceeds the maximum trusted hop "
+            f"count of {_MAX_PROXY_FIX_HOPS}. ProxyFix trusts that many rightmost "
+            "X-Forwarded-For entries as the real client; an inflated value lets a "
+            "remote attacker spoof REMOTE_ADDR and bypass loopback/admin gates. "
+            "Reduce MNS_PROXY_FIX_X_FOR to the actual number of trusted proxies."
         )
 
 

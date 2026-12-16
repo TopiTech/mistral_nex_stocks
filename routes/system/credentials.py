@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 import re
 import time
@@ -18,7 +17,6 @@ import httpx
 from flask import current_app, g, request
 
 import routes.api_system
-from ai_state import AIState
 from constants import AGENT_ID_RE
 from error_codes import ErrorCode
 from mistral_compat import HAS_AGENTS_SDK, load_sdk_agent, mistral_agents
@@ -642,24 +640,15 @@ def api_credentials_verify():
     def _latency_ms() -> int:
         return max(0, int((time.monotonic() - start_mono) * 1000))
 
+    # P-13: a verify-only key (different from the stored key) must not leave
+    # its client pooled forever, but force-closing a client that concurrent
+    # chats/verifies are using races them. Scope the close to verify-only
+    # keys by checking the pool under its lock in ``finally``: only evict+
+    # close when the pooled object is still the exact client this verify
+    # created and the key is not the stored one. Pooled clients for the
+    # stored key are never touched here; the pool owns their lifecycle.
     stored_mistral_key = str(get_mistral_api_key() or "").strip()
-    cache_key = hashlib.sha256(api_key.encode("utf-8", errors="ignore")).hexdigest()[:16]
-    ai_obj = getattr(routes.api_system.app_state, "ai", None)
-    mistral_pool = getattr(ai_obj, "mistral_clients", None)
-    mistral_lock = getattr(ai_obj, "mistral_clients_lock", None)
-    was_cached = False
-    if mistral_pool is not None and hasattr(mistral_pool, "__contains__"):
-        try:
-            if mistral_lock is not None:
-                with mistral_lock:
-                    was_cached = cache_key in mistral_pool
-            else:
-                was_cached = cache_key in mistral_pool
-        except Exception:
-            was_cached = False
-
     client: Any = None
-    verified_ok = False
     try:
         client = routes.api_system.app_state.ai.get_or_create_mistral_client(api_key)
         if client is None:
@@ -680,7 +669,6 @@ def api_credentials_verify():
                 models_response = client.models.list()
                 latency_ms = _latency_ms()
                 raw_list = getattr(models_response, "data", []) or []
-                verified_ok = True
                 return ok_response(
                     {
                         "valid": True,
@@ -753,7 +741,6 @@ def api_credentials_verify():
             latency_ms = _latency_ms()
             agent_model = getattr(agent, "model", None) if agent else ""
             agent_name = getattr(agent, "name", None) if agent else ""
-            verified_ok = True
             return ok_response(
                 {
                     "valid": True,
@@ -786,7 +773,6 @@ def api_credentials_verify():
         recommended_model = "mistral-medium-2604" if has_large else "mistral-small-2603"
         recommended_label = "Mistral Medium 3.5" if has_large else "Mistral Small 4"
 
-        verified_ok = True
         return ok_response(
             {
                 "valid": True,
@@ -854,20 +840,35 @@ def api_credentials_verify():
             extra_fields={"code": "INVALID_API_KEY", "valid": False, "latency_ms": latency_ms},
         )
     finally:
-        if (
-            client is not None
-            and not was_cached
-            and (not verified_ok or api_key != stored_mistral_key)
-        ):
+        # P-13: close only a verify-only client (key differs from the stored
+        # key). When the pool still holds that exact object for this key,
+        # evict it under the pool lock first so no later borrower can pick
+        # up a closing client; when the pool does not hold it (already
+        # retired/replaced by another thread, or a test double that bypassed
+        # the pool), close the object this verify borrowed directly. The
+        # stored key's pooled client is never touched here.
+        if client is not None and api_key != stored_mistral_key:
             evicted = None
-            if mistral_pool is not None and hasattr(mistral_pool, "pop"):
+            ai_obj = getattr(routes.api_system.app_state, "ai", None)
+            mistral_pool = getattr(ai_obj, "mistral_clients", None)
+            mistral_lock = getattr(ai_obj, "mistral_clients_lock", None)
+            if mistral_pool is not None and hasattr(mistral_pool, "get"):
+                import hashlib as _hashlib
+
+                _fp = _hashlib.sha256(
+                    api_key.encode("utf-8", errors="ignore")
+                ).hexdigest()[:16]
                 try:
                     if mistral_lock is not None:
                         with mistral_lock:
-                            evicted = mistral_pool.pop(cache_key, None)
-                    else:
-                        evicted = mistral_pool.pop(cache_key, None)
+                            if mistral_pool.get(_fp) is client:
+                                evicted = mistral_pool.pop(_fp, None)
+                    elif mistral_pool.get(_fp) is client:
+                        evicted = mistral_pool.pop(_fp, None)
                 except Exception:
                     evicted = None
-            target_close = evicted if evicted is not None else client
-            AIState._close_client_safely(target_close, "verify_mistral")
+            from ai_state import AIState
+
+            AIState._close_client_safely(
+                evicted if evicted is not None else client, "verify_mistral"
+            )

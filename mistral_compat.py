@@ -334,6 +334,11 @@ def load_sdk_agent(
                 # error or log. The caller's credential is authoritative (it is
                 # the same key the non-agents paths pass explicitly to the
                 # client), so overwrite and log the replacement fingerprint.
+                # The write is scoped to Agent construction and restored in
+                # ``finally``: leaving the caller's key in the process
+                # environment would leak it to child processes / later code
+                # paths and let a "deleted" stored key resurrect through the
+                # credential_manager env fallback.
                 previous = os.environ.get("MISTRAL_API_KEY")
                 if previous is not None and previous != api_key:
                     logger.warning(
@@ -344,6 +349,16 @@ def load_sdk_agent(
                         len(api_key),
                     )
                 os.environ["MISTRAL_API_KEY"] = api_key
+                try:
+                    return mistral_agents.Agent(
+                        model=chosen_model,
+                        instructions=instructions,
+                    )
+                finally:
+                    if previous is None:
+                        os.environ.pop("MISTRAL_API_KEY", None)
+                    else:
+                        os.environ["MISTRAL_API_KEY"] = previous
             return mistral_agents.Agent(
                 model=chosen_model,
                 instructions=instructions,

@@ -994,7 +994,14 @@ controller.waitForNewsRetry = async () => {};
 
 
 def test_bug20_pts_delta_syncs_window_state_and_render_hash():
-    """BUG-20: _applyPtsDeltasNow must sync window.state.stocks and dataset.lastDataHash."""
+    """BUG-20: _applyPtsDeltasNow must sync window.state.stocks and dataset.lastDataHash.
+
+    U-05 (2026-12-16 completion): this harness runs with hidden=true, so
+    only the state-sync half applies — window.state must update, while PTS
+    element text and lastDataHash wait for the visibility-restore
+    re-render. The visible-tab DOM/hash sync is covered by the
+    test_audit_track_c1_ui PTS tests (hidden=false harness).
+    """
     node_script = r"""
 const fs = require("fs");
 const path = require("path");
@@ -1047,10 +1054,9 @@ client._getElements = () => ({
 });
 client._applyPtsDeltasNow({ "7203": { price: 3055.5 } });
 
-assert(ptsEl.textContent === "PTS JPY 3055.5", "unexpected PTS text: " + ptsEl.textContent);
-assert(wrapper.__stockData.pts_price === 3055.5, "wrapper.__stockData.pts_price not synced");
 assert(stateStock.pts_price === 3055.5, "window.state.stocks pts_price not synced");
-assert(wrapper.dataset.lastDataHash === "3000|pts:3055.5", "lastDataHash not synced: " + wrapper.dataset.lastDataHash);
+assert(ptsEl.textContent === "", "hidden-tab PTS DOM must defer to restore re-render: " + ptsEl.textContent);
+assert(wrapper.dataset.lastDataHash === "stale-hash", "hidden-tab lastDataHash must defer: " + wrapper.dataset.lastDataHash);
 console.log("ok");
 """
     _run_node_script(node_script)

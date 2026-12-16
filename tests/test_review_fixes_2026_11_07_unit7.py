@@ -240,15 +240,18 @@ W.realtimeClient.handlePtsDeltas({ AAPL: { price: 12345.67 } });
 if (rafCalls !== 1) throw new Error(`visible path bypassed rAF: ${rafCalls}`);
 if (ptsEl.textContent !== "") throw new Error("visible path applied synchronously");
 
-// Hidden tab: rAF callbacks never fire — deltas must apply synchronously.
+// Hidden tab (U-05 complete, 2026-12-16): rAF never fires while hidden, so
+// deltas sync state synchronously WITHOUT touching card DOM; the visible
+// text is reconciled on tab return by index_main's renderStocks from state.
+// window.state is absent in this harness, so only the no-DOM-write/no-rAF
+// half of the contract is observable here.
 document.hidden = true;
 ptsEl.textContent = "";
 W.realtimeClient.handlePtsDeltas({ AAPL: { price: 12345.67 } });
 if (rafCalls !== 1) throw new Error(`hidden path scheduled rAF: ${rafCalls}`);
-if (!ptsEl.textContent.startsWith("PTS 12345")) {
-  throw new Error(`hidden path did not apply delta: ${JSON.stringify(ptsEl.textContent)}`);
+if (ptsEl.textContent !== "") {
+  throw new Error(`hidden path wrote card DOM instead of deferring: ${JSON.stringify(ptsEl.textContent)}`);
 }
-if (ptsEl.hidden !== false) throw new Error("pts element stayed hidden");
 
 // Same contract for the main realtime delta path.
 rafCalls = 0;

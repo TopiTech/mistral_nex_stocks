@@ -90,6 +90,7 @@ class APIClient {
   private _openChainToken: object | null = null;
   private _sseOpened: boolean;
   private _sseConnectStartedAt: number;
+  private _mainChannelParseFailures: number;
 
   constructor(baseURL = "/api", config: APIClientConfig = {}) {
     this.baseURL = baseURL;
@@ -116,6 +117,7 @@ class APIClient {
     this._offlineHandler = null;
     this._sseOpened = false;
     this._sseConnectStartedAt = 0;
+    this._mainChannelParseFailures = 0;
     this._setupEventListeners();
   }
 
@@ -672,16 +674,38 @@ class APIClient {
       };
       eventSource.onmessage = (event: MessageEvent<string>) => {
         this._sseOpened = true;
-        this.sseReconnectAttempt = 0;
         if (event && event.lastEventId) {
           this.lastEventId = Number(event.lastEventId) || 0;
         }
         this._resetHeartbeatTimer(onError);
         try {
           const data: unknown = JSON.parse(event.data);
+          this._mainChannelParseFailures = 0;
+          this.sseReconnectAttempt = 0;
           onMessage(data);
         } catch (error: unknown) {
+          // U-02: the main channel previously reset its reconnect counter
+          // and heartbeat BEFORE parsing, so a stream of corrupt frames
+          // looked healthy forever and the UI froze on a stale snapshot
+          // with no fallback polling. Count consecutive parse failures;
+          // at the threshold, surface onError and reconnect (which also
+          // triggers the api.js fallback polling transition), instead of
+          // silently swallowing the frame.
+          this._mainChannelParseFailures += 1;
           _log.error("SSE: Data parse error", error);
+          if (this._mainChannelParseFailures >= 3) {
+            this._mainChannelParseFailures = 0;
+            try {
+              onError(
+                new Error(
+                  "SSE: Repeated corrupt frames on the main channel; reconnecting",
+                ),
+              );
+            } catch (cbErr) {
+              _log.error("SSE: onError callback threw an exception", cbErr);
+            }
+            this._handleReconnect(onError);
+          }
         }
       };
       eventSource.addEventListener("heartbeat", (event: Event) => {

@@ -874,22 +874,30 @@ class RealtimeMarketEngine:
         ``use_primary=False`` honours the primary source's per-symbol pause
         while still consulting the other providers.
         """
+        # P-12: the PTS chain previously had no aggregate deadline; four
+        # sequential slow providers could occupy the PTS worker for ~20s+.
+        # Bound the whole chain; a hop only starts with >1s remaining.
+        deadline = time.monotonic() + 12.0
+
+        def _remaining() -> float:
+            return deadline - time.monotonic()
+
         payload = self.yahoojp_scraper.fetch_pts_symbol(symbol) if use_primary else None
-        if not payload:
+        if not payload and _remaining() > 1.0:
             try:
                 payload = self.sbi_scraper.fetch_pts_quote(symbol)
                 if payload:
                     logger.debug("[Realtime Engine] SBI PTS fallback quote for %s", symbol)
             except Exception as exc:
                 logger.debug("SBI PTS fallback failed for %s: %s", symbol, exc)
-        if not payload:
+        if not payload and _remaining() > 1.0:
             try:
                 payload = self.nikkei225jp_scraper.fetch_pts_quote(symbol)
                 if payload:
                     logger.debug("[Realtime Engine] Nikkei225JP PTS fallback quote for %s", symbol)
             except Exception as exc:
                 logger.debug("Nikkei225JP PTS fallback failed for %s: %s", symbol, exc)
-        if not payload:
+        if not payload and _remaining() > 1.0:
             try:
                 payload = self.minkabu_scraper.fetch_pts_quote(symbol)
                 if payload:

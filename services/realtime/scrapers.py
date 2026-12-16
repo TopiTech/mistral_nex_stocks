@@ -520,7 +520,9 @@ class Nikkei225JPScraper(_BaseFallbackScraper):
             for url in (self.INDEX_MID_URL, self.INDEX_BTM_URL):
                 resp: Any = None
                 try:
-                    resp = session.get(url, timeout=6.0)
+                    # P-11: bounded read like every sibling fetch; a bare
+                    # session.get would buffer an unbounded response body.
+                    resp = bounded_session_get(session, url, timeout=6.0)
                     _mark_scraper_blocked_from_status(
                         resp.status_code, propagate_to_yfinance=False, response=resp
                     )
@@ -544,7 +546,7 @@ class Nikkei225JPScraper(_BaseFallbackScraper):
             if not blocked_during_refresh and not _is_scraper_blocked():
                 resp_ndy: Any = None
                 try:
-                    resp_ndy = session.get(self.INDEX_NDY_URL, timeout=6.0)
+                    resp_ndy = bounded_session_get(session, self.INDEX_NDY_URL, timeout=6.0)
                     _mark_scraper_blocked_from_status(
                         resp_ndy.status_code, propagate_to_yfinance=False, response=resp_ndy
                     )

@@ -653,6 +653,10 @@ class YahooWebScraperProvider(_CurlCffiSessionProvider):
                 flags=re.IGNORECASE,
             )
         if not m_price:
+            # P-10: a regularMarketPrice tag without a data-symbol attribute
+            # cannot be attributed to this symbol (the page may carry many
+            # tickers/widgets). Require an explicit symbol match; the only
+            # symbol-less fallback left is the single qsp-price marker below.
             for tag_match in re.finditer(
                 r'<[^>]*data-field=["\']regularMarketPrice["\'][^>]*value=["\']([^"\']+)["\'][^>]*>',
                 resp_text,
@@ -660,7 +664,9 @@ class YahooWebScraperProvider(_CurlCffiSessionProvider):
             ):
                 tag_str = tag_match.group(0)
                 sym_attr = re.search(r'data-symbol=["\']([^"\']+)["\']', tag_str, flags=re.IGNORECASE)
-                if sym_attr and sym_attr.group(1).strip().upper() != symbol.strip().upper():
+                if sym_attr is None:
+                    continue
+                if sym_attr.group(1).strip().upper() != symbol.strip().upper():
                     continue
                 m_price = tag_match
                 break
@@ -1365,8 +1371,19 @@ class CompositeFallbackProvider:
         # timeouts stay unchanged so an early hop still gets its full window.
         deadline = time.monotonic() + _COMPOSITE_QUOTE_BUDGET_SEC
 
+        _hop_index = 0
+
         def _budget_remains() -> bool:
-            return time.monotonic() < deadline
+            # P-12: a hop started just before the deadline previously ran its
+            # full per-hop timeout (10s/6s), blowing the aggregate budget.
+            # The first hop always runs (documented SVC-13 contract, incl.
+            # sub-second test budgets); later hops need a minimum remaining
+            # window. Per-hop timeouts are unchanged.
+            nonlocal _hop_index
+            _hop_index += 1
+            if _hop_index <= 1:
+                return True
+            return (deadline - time.monotonic()) > 1.0
 
         from utils.normalization import is_jp_stock_code
 
@@ -1379,6 +1396,7 @@ class CompositeFallbackProvider:
         is_jp_symbol = sym_upper.endswith(".T") or is_jp_stock_code(symbol)
 
         if not is_index_or_fx and not is_jp_symbol:
+            _budget_remains()  # first hop always runs; counts for later hops
             quote = self.alpha_vantage.get_latest_quote(symbol)
             if quote:
                 quote.setdefault("source", "alphavantage")

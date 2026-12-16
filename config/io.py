@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import math
 import os
 import time
 import uuid
@@ -593,9 +594,29 @@ def save_config(
                 "extension_api_token",
                 "extension_api_token_created",
             )
+            def _protected_value_usable(key: str, value: object) -> bool:
+                # A protected trust anchor is only usable when it carries a
+                # real value. ``None``/``""`` must be treated like a missing
+                # key: persisting them would make the next
+                # ``get_or_create_master_key()`` mint a fresh key and orphan
+                # every ciphertext encrypted under the old one. The created
+                # timestamp is numeric by contract (finite healing lives in
+                # credential_manager), so accept finite positive numbers and
+                # non-empty strings for it; secret keys must be strings.
+                if key == "extension_api_token_created":
+                    if isinstance(value, bool):
+                        return False
+                    if isinstance(value, (int, float)):
+                        return math.isfinite(float(value))
+                    return isinstance(value, str) and bool(value.strip())
+                return isinstance(value, str) and bool(value.strip())
+
             missing_protected = preserve_protected and (
                 transient_fallback
-                or any(k not in data for k in protected_keys)
+                or any(
+                    k not in data or not _protected_value_usable(k, data.get(k))
+                    for k in protected_keys
+                )
                 or ("api_credentials" not in cfg)
             )
             last_read_exc: OSError | None = None
@@ -679,7 +700,12 @@ def save_config(
                     else:
                         if preserve_protected:
                             for protected_key in protected_keys:
-                                if protected_key not in data and protected_key in existing_data:
+                                if (
+                                    protected_key not in data
+                                    or not _protected_value_usable(
+                                        protected_key, data.get(protected_key)
+                                    )
+                                ) and protected_key in existing_data:
                                     data[protected_key] = copy.deepcopy(existing_data[protected_key])
                         # ``DEFAULT_CONFIG`` supplies an empty api_credentials dict,
                         # so a caller that saves only preferences (without loading

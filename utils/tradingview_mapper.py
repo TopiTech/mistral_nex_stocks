@@ -80,12 +80,6 @@ US_STOCK_EXCHANGE_MAP: dict[str, str] = {
     # Custom manual overrides can be added here if needed
 }
 
-# Major JP stock overrides if special handling is needed
-JP_STOCK_EXCHANGE_MAP: dict[str, str] = {
-    # Default is TSE for Japanese tickers ending in .T
-}
-
-
 _MAX_TICKER_EXCHANGE_CACHE_SIZE = 4096
 
 # Thread-safe bounded LRU cache for dynamic ticker -> exchange mapping

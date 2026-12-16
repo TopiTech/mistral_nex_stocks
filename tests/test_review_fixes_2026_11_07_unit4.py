@@ -152,10 +152,19 @@ def test_load_sdk_agent_overrides_conflicting_env_key(monkeypatch):
 
     monkeypatch.setenv("MISTRAL_API_KEY", "stale-op-key")
     fake_agent = SimpleNamespace(model="x")
-    with patch.object(mistral_compat.mistral_agents, "Agent", return_value=fake_agent):
+    seen_at_construction = {}
+
+    def _agent_factory(**kwargs):
+        seen_at_construction["key"] = os.environ.get("MISTRAL_API_KEY")
+        return fake_agent
+
+    with patch.object(mistral_compat.mistral_agents, "Agent", side_effect=_agent_factory):
         agent = mistral_compat.load_sdk_agent(api_key="fresh-configured-key")
     assert agent is fake_agent
-    assert os.environ["MISTRAL_API_KEY"] == "fresh-configured-key"
+    # P-04 (2026-12-16): the caller's key is visible during construction,
+    # then the previous environment value is restored (no permanent leak).
+    assert seen_at_construction["key"] == "fresh-configured-key"
+    assert os.environ["MISTRAL_API_KEY"] == "stale-op-key"
 
 
 def test_load_sdk_agent_without_conflict_still_sets_key(monkeypatch):
@@ -168,9 +177,17 @@ def test_load_sdk_agent_without_conflict_still_sets_key(monkeypatch):
 
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     fake_agent = SimpleNamespace(model="y")
-    with patch.object(mistral_compat.mistral_agents, "Agent", return_value=fake_agent):
+    seen_at_construction = {}
+
+    def _agent_factory(**kwargs):
+        seen_at_construction["key"] = os.environ.get("MISTRAL_API_KEY")
+        return fake_agent
+
+    with patch.object(mistral_compat.mistral_agents, "Agent", side_effect=_agent_factory):
         mistral_compat.load_sdk_agent(api_key="brand-new-key")
-    assert os.environ["MISTRAL_API_KEY"] == "brand-new-key"
+    # P-04: visible during construction, removed afterwards (was: leaked).
+    assert seen_at_construction["key"] == "brand-new-key"
+    assert "MISTRAL_API_KEY" not in os.environ
 
 
 # ---------------------------------------------------------------------------

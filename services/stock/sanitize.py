@@ -77,11 +77,21 @@ def _sanitize_fundamental_value(
                 return clean_dict
             clean_list: list[Any] = []
             for item in value:
+                # P-08: list positions carry meaning (e.g. parallel arrays),
+                # so an unusable scalar element becomes JSON null instead of
+                # being dropped. The one exception is a back-reference to an
+                # ancestor container (cycle): it must be omitted entirely,
+                # matching the long-standing sanitizer contract for cyclic
+                # structures, otherwise a self-referencing list would gain a
+                # spurious trailing null.
+                if isinstance(item, (dict, list, tuple)) and id(item) in _seen:
+                    continue
                 clean_item = _sanitize_fundamental_value(
                     item, _seen=_seen, _depth=_depth + 1
                 )
-                if clean_item is not _DROP_FUNDAMENTAL_VALUE:
-                    clean_list.append(clean_item)
+                clean_list.append(
+                    None if clean_item is _DROP_FUNDAMENTAL_VALUE else clean_item
+                )
             return clean_list
         finally:
             _seen.discard(obj_id)

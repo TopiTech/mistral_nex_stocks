@@ -875,13 +875,18 @@ function isSparklineHidden(wrapper) {
 
 function getSparklineSignature(data) {
   if (!Array.isArray(data) || data.length === 0) return "";
-  return data
-    .map((point) => {
-      const x = Number(point?.x);
-      const price = Number(point?.price);
-      return `${Number.isFinite(x) ? x : ""}:${Number.isFinite(price) ? price : ""}`;
-    })
-    .join("|");
+  // U-06: signature over the tail only (plus length / first point). Joining
+  // every point on each tick is O(n) string building per SSE update; the
+  // sparkline redraw decision only needs to know whether the visible tail
+  // moved, and a full-history change that keeps the same tail renders the
+  // same sparkline anyway.
+  const fmt = (point) => {
+    const x = Number(point?.x);
+    const price = Number(point?.price);
+    return `${Number.isFinite(x) ? x : ""}:${Number.isFinite(price) ? price : ""}`;
+  };
+  const tail = data.slice(-5).map(fmt).join("|");
+  return `${data.length}#${fmt(data[0])}#${tail}`;
 }
 
 function isElementInViewport(el) {

@@ -1,5 +1,5 @@
 # Type-checking — see pyproject.toml dependency-groups.typecheck
-pyrefly==1.5.2
+pyrefly==1.5.3
 mypy==2.4.1
 types-requests==2.33.0.20261030
 types-cachetools==7.0.0.20260713

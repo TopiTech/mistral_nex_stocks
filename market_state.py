@@ -637,7 +637,7 @@ class MarketDataState:
                         for variant in variants:
                             self.previous_close_cache[variant] = num
                         return
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, OverflowError):
                     pass
             for variant in variants:
                 self.previous_close_cache.pop(variant, None)

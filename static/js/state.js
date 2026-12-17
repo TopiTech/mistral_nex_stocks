@@ -873,20 +873,44 @@ function isSparklineHidden(wrapper) {
   return sparkline.getAttribute("aria-hidden") === "true";
 }
 
+const _sparklineSigBuffer = new ArrayBuffer(8);
+const _sparklineSigFloat = new Float64Array(_sparklineSigBuffer);
+const _sparklineSigWords = new Uint32Array(_sparklineSigBuffer);
+
+function _mixSparklineHash(hash, word) {
+  return Math.imul(hash ^ (word >>> 0), 0x01000193) >>> 0;
+}
+
 function getSparklineSignature(data) {
   if (!Array.isArray(data) || data.length === 0) return "";
-  // U-06: signature over the tail only (plus length / first point). Joining
-  // every point on each tick is O(n) string building per SSE update; the
-  // sparkline redraw decision only needs to know whether the visible tail
-  // moved, and a full-history change that keeps the same tail renders the
-  // same sparkline anyway.
-  const fmt = (point) => {
-    const x = Number(point?.x);
-    const price = Number(point?.price);
-    return `${Number.isFinite(x) ? x : ""}:${Number.isFinite(price) ? price : ""}`;
-  };
-  const tail = data.slice(-5).map(fmt).join("|");
-  return `${data.length}#${fmt(data[0])}#${tail}`;
+  // U-06: O(n) numeric fingerprint over every point without building one
+  // string per point. Hashing the whole series (not only the head/tail) is
+  // required because drawSparkline() renders every price: a change in the
+  // middle of the history must trigger a redraw. Accept the same point shapes
+  // and precedence (price, then c; numeric entries) as drawSparkline() and
+  // hasValidSparklineData(). Non-finite values hash as the canonical NaN
+  // bit pattern so identical broken inputs still compare equal.
+  let hashA = 0x811c9dc5;
+  let hashB = 0x9e3779b9;
+  let validPrices = 0;
+  for (let i = 0; i < data.length; i += 1) {
+    const point = data[i];
+    const rawPrice =
+      typeof point === "number" ? point : (point?.price ?? point?.c);
+    const price =
+      typeof rawPrice === "number" && Number.isFinite(rawPrice)
+        ? rawPrice
+        : NaN;
+    if (Number.isFinite(price)) validPrices += 1;
+    _sparklineSigFloat[0] = price;
+    const low = _sparklineSigWords[0];
+    const high = _sparklineSigWords[1];
+    hashA = _mixSparklineHash(hashA, low);
+    hashA = _mixSparklineHash(hashA, high);
+    hashB = _mixSparklineHash(hashB, low ^ 0x85ebca6b);
+    hashB = _mixSparklineHash(hashB, high ^ 0xc2b2ae35);
+  }
+  return `${data.length}:${validPrices}:${hashA.toString(16)}:${hashB.toString(16)}`;
 }
 
 function isElementInViewport(el) {

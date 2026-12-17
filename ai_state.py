@@ -490,6 +490,44 @@ class AIState:
                 break
         return None
 
+    def retire_mistral_client_if_managed(self, api_key: str, client: Any) -> bool:
+        """Retire a pool-owned Mistral client for deferred closing.
+
+        A verify-only key borrows a pooled client for one request. Evicting it
+        from the pool is necessary so it does not stay cached forever, but
+        closing it immediately would break another concurrent request that
+        already borrowed the same object. When ``client`` is still pooled for
+        ``api_key``, move it to the retired queue (closed after a grace period
+        by ``_prune_retired_clients_locked``). When it is already in the
+        retired queue, do nothing: the first caller owns the close.
+
+        Returns ``True`` when the pool owns the client (the caller must not
+        close it), ``False`` when the client is not pool-managed (for example
+        a test double) and the caller should close it directly.
+        """
+        if client is None or not isinstance(api_key, str) or not api_key:
+            return False
+        import hashlib
+
+        cache_key = hashlib.sha256(api_key.encode("utf-8", errors="ignore")).hexdigest()[:16]
+        with self.mistral_clients_lock:
+            if self.mistral_clients.get(cache_key) is client:
+                self.mistral_clients.pop(cache_key, None)
+                self._retired_mistral_clients.append((time.monotonic(), client))
+                max_retired = max(int(getattr(self.mistral_clients, "maxsize", 128)) * 2, 64)
+                self._prune_retired_clients_locked(
+                    self._retired_mistral_clients,
+                    max_retired=max_retired,
+                    label="Mistral retired",
+                )
+                return True
+            if self._is_client_closed(client):
+                return True
+            for _ts, retired_client in self._retired_mistral_clients:
+                if retired_client is client:
+                    return True
+        return False
+
     def get_or_create_mistral_client(self, api_key: str):
         # R17-12: never use the plaintext key as a cache key (it stays in the
         # LRUCache and the retired queue for the grace window and would be

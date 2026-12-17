@@ -209,7 +209,7 @@ def extract_batch_history(
                         next(part for part in col if part != symbol) for col in matching_cols
                     ]
                     return normalize_history_frame(extracted)
-            except (KeyError, IndexError, TypeError, StopIteration, ValueError):
+            except (KeyError, IndexError, TypeError, StopIteration, ValueError, OverflowError):
                 pass
 
             return pd.DataFrame()
@@ -217,7 +217,14 @@ def extract_batch_history(
             return normalize_history_frame(downloaded)
         else:
             return pd.DataFrame()
-    except (KeyError, IndexError, ValueError, TypeError, AttributeError) as exc:
+    except (
+        KeyError,
+        IndexError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        OverflowError,
+    ) as exc:
         logger.debug("extract_batch_history error for %s: %s", symbol, exc)
         return pd.DataFrame()
 
@@ -293,6 +300,7 @@ def fetch_stocks_batch(
             ValueError,
             TypeError,
             KeyError,
+            OverflowError,
             OSError,
             YFTickerMissingError,
             YFRateLimitError,
@@ -354,7 +362,13 @@ def fetch_stocks_batch(
                         snapshot_ts_ms=snapshot_ts_ms,
                         lightweight=lightweight,
                     )
-            except (KeyError, IndexError, ValueError, TypeError) as extract_exc:
+            except (
+                KeyError,
+                IndexError,
+                ValueError,
+                TypeError,
+                OverflowError,
+            ) as extract_exc:
                 logger.debug("Failed to extract %s from batch: %s", symbol, extract_exc)
 
         if payload is not None:
@@ -428,6 +442,7 @@ def fetch_stocks_batch(
                 TypeError,
                 KeyError,
                 IndexError,
+                OverflowError,
                 OSError,
                 AttributeError,
                 RuntimeError,

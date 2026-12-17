@@ -581,7 +581,7 @@ def _tool_get_market_news(args: dict[str, Any]) -> dict[str, Any]:
         raw_limit = 5
     try:
         limit = max(1, min(int(5 if raw_limit is None else raw_limit), 10))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         limit = 5
     if not query:
         return {"error": "query is required"}
@@ -710,7 +710,7 @@ def _tool_calculate_technical_levels(args: dict[str, Any]) -> dict[str, Any]:
             try:
                 num = float(value)
                 return num if math.isfinite(num) else None
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, OverflowError):
                 return None
 
         closes = history_df["Close"].dropna().map(_safe_float).dropna()

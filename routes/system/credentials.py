@@ -641,12 +641,11 @@ def api_credentials_verify():
         return max(0, int((time.monotonic() - start_mono) * 1000))
 
     # P-13: a verify-only key (different from the stored key) must not leave
-    # its client pooled forever, but force-closing a client that concurrent
-    # chats/verifies are using races them. Scope the close to verify-only
-    # keys by checking the pool under its lock in ``finally``: only evict+
-    # close when the pooled object is still the exact client this verify
-    # created and the key is not the stored one. Pooled clients for the
-    # stored key are never touched here; the pool owns their lifecycle.
+    # its client pooled forever, but closing a client that concurrent
+    # chats/verifies are still using races them. Pooled clients for the stored
+    # key are never touched here; the pool owns their lifecycle. In ``finally``
+    # a verify-only client is retired via the pool's grace-period queue when
+    # the pool owns it, and closed directly only when it is unmanaged.
     stored_mistral_key = str(get_mistral_api_key() or "").strip()
     client: Any = None
     try:
@@ -840,35 +839,27 @@ def api_credentials_verify():
             extra_fields={"code": "INVALID_API_KEY", "valid": False, "latency_ms": latency_ms},
         )
     finally:
-        # P-13: close only a verify-only client (key differs from the stored
-        # key). When the pool still holds that exact object for this key,
-        # evict it under the pool lock first so no later borrower can pick
-        # up a closing client; when the pool does not hold it (already
-        # retired/replaced by another thread, or a test double that bypassed
-        # the pool), close the object this verify borrowed directly. The
-        # stored key's pooled client is never touched here.
+        # P-13: a verify-only client (key differs from the stored key) must
+        # leave the pool without closing a client that another request may
+        # already be using. ``retire_mistral_client_if_managed`` removes it
+        # from the pool under the pool lock and defers the close until the
+        # retirement grace period expires; an already-retired object is left
+        # to the caller that retired it. The stored key's pooled client is
+        # never touched here. Clients the pool does not own (e.g. test
+        # doubles that bypassed the pool) are closed directly as before.
         if client is not None and api_key != stored_mistral_key:
-            evicted = None
+            retired = False
             ai_obj = getattr(routes.api_system.app_state, "ai", None)
-            mistral_pool = getattr(ai_obj, "mistral_clients", None)
-            mistral_lock = getattr(ai_obj, "mistral_clients_lock", None)
-            if mistral_pool is not None and hasattr(mistral_pool, "get"):
-                import hashlib as _hashlib
-
-                _fp = _hashlib.sha256(
-                    api_key.encode("utf-8", errors="ignore")
-                ).hexdigest()[:16]
+            retire_fn = getattr(ai_obj, "retire_mistral_client_if_managed", None)
+            if callable(retire_fn):
                 try:
-                    if mistral_lock is not None:
-                        with mistral_lock:
-                            if mistral_pool.get(_fp) is client:
-                                evicted = mistral_pool.pop(_fp, None)
-                    elif mistral_pool.get(_fp) is client:
-                        evicted = mistral_pool.pop(_fp, None)
-                except Exception:
-                    evicted = None
-            from ai_state import AIState
+                    retired = bool(retire_fn(api_key, client))
+                except Exception as retire_exc:
+                    current_app.logger.debug(
+                        "Failed to retire verify-only Mistral client: %s",
+                        sanitize_upstream_log_message(retire_exc),
+                    )
+            if not retired:
+                from ai_state import AIState
 
-            AIState._close_client_safely(
-                evicted if evicted is not None else client, "verify_mistral"
-            )
+                AIState._close_client_safely(client, "verify_mistral")

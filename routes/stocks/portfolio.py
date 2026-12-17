@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import math
 from typing import Any
 
 from flask import Blueprint, current_app, request
@@ -264,7 +265,12 @@ def api_update_portfolio() -> Any:
         persisted_fx_rate: float | None = None
         raw_fx = written_snapshot.get("avg_fx_rate") if isinstance(written_snapshot, dict) else None
         if isinstance(raw_fx, (int, float)) and not is_bool_like(raw_fx):
-            persisted_fx_rate = float(raw_fx)
+            try:
+                fx_candidate = float(raw_fx)
+            except (TypeError, ValueError, OverflowError):
+                fx_candidate = None
+            if fx_candidate is not None and math.isfinite(fx_candidate) and fx_candidate > 0:
+                persisted_fx_rate = fx_candidate
         persisted_name = (
             str(written_snapshot.get("name") or "") if isinstance(written_snapshot, dict) else ""
         ) or _stock_display_name(symbol, market)

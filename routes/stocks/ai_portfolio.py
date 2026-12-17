@@ -988,7 +988,7 @@ def api_copy_ai_portfolio_to_my() -> Any:
         else:
             try:
                 resolved_usdjpy_rate = float(raw_rate)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 resolved_usdjpy_rate = DEFAULT_USDJPY_RATE
                 rate_is_valid = False
         if not math.isfinite(resolved_usdjpy_rate) or resolved_usdjpy_rate <= 0:
@@ -999,7 +999,7 @@ def api_copy_ai_portfolio_to_my() -> Any:
         else:
             try:
                 usdjpy_rate_ts = float(raw_ts or 0.0)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 usdjpy_rate_ts = 0.0
         now = time.time()
         is_stale = (

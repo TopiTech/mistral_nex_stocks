@@ -1480,7 +1480,7 @@ def _chat_error_response(
                 parsed_retry = float(raw_retry_after)
                 if math.isfinite(parsed_retry) and parsed_retry > 0:
                     retry_after_sec = parsed_retry
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 retry_after_sec = None
         if retry_after_sec is None:
             parsed_header_retry = parse_retry_after(exc)
@@ -1640,7 +1640,7 @@ def api_news():
             candidate_ts = float(raw_ts or 0.0)
             if math.isfinite(candidate_ts):
                 last_update_ts = candidate_ts
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             last_update_ts = 0.0
     now = time.time()
     needs_revalidate = (not is_preview) and (

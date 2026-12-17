@@ -602,14 +602,39 @@ def save_config(
                 # every ciphertext encrypted under the old one. The created
                 # timestamp is numeric by contract (finite healing lives in
                 # credential_manager), so accept finite positive numbers and
-                # non-empty strings for it; secret keys must be strings.
+                # non-empty strings for it. Secret keys are stored as
+                # protected-entry dicts (``scheme`` + value/keyring state) by
+                # protect_data/_encode_secret; legacy installs/tests may still
+                # carry a non-empty plain string. Accept both shapes so a save
+                # of a freshly generated/rotated secret is never overwritten
+                # with the previous on-disk entry.
                 if key == "extension_api_token_created":
                     if isinstance(value, bool):
                         return False
                     if isinstance(value, (int, float)):
-                        return math.isfinite(float(value))
+                        try:
+                            numeric = float(value)
+                        except OverflowError:
+                            # An int too large for IEEE-754 (e.g. 10**400) is
+                            # unusable as a timestamp; treat it like any other
+                            # invalid value so the existing anchor is kept.
+                            return False
+                        return math.isfinite(numeric) and numeric > 0
                     return isinstance(value, str) and bool(value.strip())
-                return isinstance(value, str) and bool(value.strip())
+                if isinstance(value, str):
+                    return bool(value.strip())
+                if isinstance(value, dict):
+                    raw_scheme = value.get("scheme")
+                    if not isinstance(raw_scheme, str) or not raw_scheme.strip():
+                        return False
+                    scheme = raw_scheme.strip().lower()
+                    if scheme == "plaintext":
+                        return False
+                    if scheme in ("keyring", "ephemeral"):
+                        return True
+                    raw_value = value.get("value")
+                    return isinstance(raw_value, str) and bool(raw_value.strip())
+                return False
 
             missing_protected = preserve_protected and (
                 transient_fallback

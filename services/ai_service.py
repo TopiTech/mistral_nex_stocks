@@ -851,7 +851,7 @@ def _error_body_status_code(err: dict[str, Any]) -> int:
         return 0
     try:
         return int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
@@ -1283,7 +1283,7 @@ def _extract_mistral_error_status(exc: BaseException) -> int:
                 parsed_resp = int(raw_resp_status)
                 if parsed_resp > 0:
                     return parsed_resp
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, OverflowError):
                 pass
     if isinstance(
         exc,
@@ -1303,7 +1303,7 @@ def _extract_mistral_error_status(exc: BaseException) -> int:
         try:
             parsed = int(raw_status)
             return max(0, parsed)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             pass
     return 0
 
@@ -2492,8 +2492,8 @@ def generate_ai_technical_lines(api_key, symbol, market, period, history_data):
             and not isinstance(raw_ts, bool)
             and raw_ts > 0
         ):
-            ts_sec = raw_ts / 1000.0 if raw_ts > 1e11 else float(raw_ts)
             try:
+                ts_sec = raw_ts / 1000.0 if raw_ts > 1e11 else float(raw_ts)
                 date_str = datetime.fromtimestamp(ts_sec, tz=UTC).strftime("%Y-%m-%d")
             except (ValueError, OSError, OverflowError):
                 date_str = _sanitize_prompt_text(d.get("date", d.get("d", "")))

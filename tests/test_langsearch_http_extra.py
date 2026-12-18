@@ -35,6 +35,21 @@ class RequestJsonPostTestCase(unittest.TestCase):
         self.assertEqual(out, {"code": 200, "data": {}})
         mock_post.assert_called_once()
 
+    def test_nonfinite_application_code_does_not_escape(self):
+        """json.loads('1e400') yields inf; int() must not leak OverflowError."""
+        resp = self._resp(200, {"code": float("inf"), "msg": "bad"})
+        with patch.object(ls.curl_requests, "post", return_value=resp):
+            out = ls._request_json_post("http://x", {}, {})
+        self.assertEqual(out, {"code": float("inf"), "msg": "bad"})
+        self.assertFalse(math.isfinite(out["code"]))
+
+        # The public search path treats it as a data gap, not a raised error.
+        with (
+            patch.object(ls, "_langsearch_acquire_slot", lambda deadline: None),
+            patch.object(ls.curl_requests, "post", return_value=resp),
+        ):
+            self.assertEqual(ls.langsearch_search("q", "ls-key"), [])
+
     def test_non_ok_with_msg(self):
         resp = self._resp(400, {"msg": "bad query"})
         with patch.object(ls.curl_requests, "post", return_value=resp):

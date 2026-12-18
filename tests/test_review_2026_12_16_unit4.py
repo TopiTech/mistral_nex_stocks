@@ -181,6 +181,34 @@ def test_d5_3_and_d5_4_tavily_session_cleanup_and_sdk_exceptions() -> None:
     fake_session.close.assert_called_once()
 
 
+@pytest.mark.parametrize("bad_status", [float("inf"), float("-inf"), float("nan"), 10**400])
+def test_d5_tavily_nonfinite_status_does_not_escape_classifiers(bad_status: Any) -> None:
+    """Malformed provider statuses degrade to unknown instead of raising.
+
+    Non-finite floats raise OverflowError when coerced to int; huge
+    integers (``10**400``) are already integers and must instead be treated
+    as non-HTTP status values. Both classifiers must stay non-throwing so a
+    malformed response can still reach the normal retry/failure path.
+    """
+
+    class ProviderError(RuntimeError):
+        status_code = bad_status
+        response = None
+
+    exc = ProviderError("provider failure")
+    if isinstance(bad_status, int):
+        # Python integers never overflow int(); they simply are not HTTP statuses.
+        assert tavily_mod._extract_tavily_status_code(exc) == bad_status
+        assert tavily_mod._is_tavily_circuit_failure(exc) is True
+    else:
+        # Non-finite floats must degrade to an unknown status instead of
+        # raising OverflowError from int().
+        assert tavily_mod._extract_tavily_status_code(exc) is None
+        assert tavily_mod._is_tavily_circuit_failure(exc) is False
+    assert tavily_mod._tavily_request_retryable(exc) is False
+    assert tavily_mod._is_tavily_fatal_batch_error(exc) is False
+
+
 def test_d5_5_ai_portfolio_sanitizes_before_validation_and_redacts_logs(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

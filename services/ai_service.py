@@ -2036,7 +2036,9 @@ def call_mistral_chat_with_tools(
     # value must not turn the agent loop into an unbounded request generator.
     try:
         normalized_iterations = int(max_tool_iterations)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # Non-finite floats (inf/-inf) raise OverflowError, just like the
+        # OpenAI twin's normalization boundary.
         normalized_iterations = 5
     safe_tool_iterations: int = max(1, min(normalized_iterations, MAX_TOOL_ITERATIONS))
 

@@ -66,7 +66,7 @@ cryptography==51.0.1
     #   mistral-nex-stocks
     #   pyjwt
     #   secretstorage
-curl-cffi==0.17.0
+curl-cffi==0.17.1
     # via
     #   mistral-nex-stocks
     #   yfinance
@@ -146,7 +146,7 @@ jinja2==3.1.6
     # via flask
 joserfc==1.8.0 ; python_full_version >= '3.12'
     # via authlib
-jsonpatch==1.48 ; python_full_version >= '3.12'
+jsonpatch==1.49 ; python_full_version >= '3.12'
     # via
     #   mistralai-vibe-harness
     #   mistralai-workflows
@@ -378,7 +378,7 @@ soupsieve==2.10 ; python_full_version < '3.11.5'
     # via beautifulsoup4
 soupsieve==4.1.2 ; python_full_version >= '3.11.5'
     # via beautifulsoup4
-sse-starlette==3.7.1 ; python_full_version >= '3.12'
+sse-starlette==3.8.0 ; python_full_version >= '3.12'
     # via mcp
 starlette==1.10.0 ; python_full_version >= '3.12'
     # via
@@ -448,7 +448,7 @@ urllib3==2.8.0
     # via
     #   mistralai-workflows
     #   requests
-uvicorn==0.56.0 ; python_full_version >= '3.12' and sys_platform != 'emscripten'
+uvicorn==0.57.0 ; python_full_version >= '3.12' and sys_platform != 'emscripten'
     # via mcp
 websocket-client==1.9.2
     # via mistral-nex-stocks

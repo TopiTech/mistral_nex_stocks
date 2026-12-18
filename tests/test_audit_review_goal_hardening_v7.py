@@ -285,6 +285,46 @@ def test_api_heatmap_disk_cached_envelope(heatmap_app):
         assert data["ok"] is True
         assert data["success"] is True
         assert data["stocks"] == disk_payload["stocks"]
+        # Disk entries are served past their TTL: the client must be able to
+        # tell they are stale and keep polling while the refresh runs.
+        assert data["stale"] is True
+        assert data["fetching"] is True
+
+
+def test_api_heatmap_disk_cached_without_refresh_is_stale_but_not_fetching(heatmap_app):
+    """A failed refresh submit still labels the disk payload stale, never fetching."""
+    import queue
+
+    from app_state import app_state
+
+    client = heatmap_app.test_client()
+    disk_payload = {
+        "stocks": [{"symbol": "AAPL", "change_percent": 1.0}],
+        "updated_at": 123.0,
+    }
+    with app_state.heatmap_fetch_lock:
+        app_state.heatmap_fetch_inflight.discard("heatmap_us")
+        app_state.heatmap_fetch_start_times.pop("heatmap_us", None)
+
+    with (
+        patch("routes.stocks.views._get_cached_value_if_present", return_value=(False, None)),
+        patch.object(app_state.payload_disk_cache, "get", return_value=disk_payload),
+        patch.object(
+            app_state.execution.data_executor,
+            "submit",
+            side_effect=queue.Full("heatmap queue full"),
+        ),
+        patch("routes.stocks.views.require_trusted_or_admin", return_value=(True, None)),
+    ):
+        res = client.get("/api/heatmap?market=us")
+
+    assert res.status_code == 200
+    data = res.get_json()
+    assert data["ok"] is True
+    assert data["stale"] is True
+    assert "fetching" not in data
+    assert data["updated_at"] == 123.0
+    assert data["stocks"] == disk_payload["stocks"]
 
 
 def test_api_heatmap_fetching_fallback_envelope(heatmap_app):
@@ -299,11 +339,18 @@ def test_api_heatmap_fetching_fallback_envelope(heatmap_app):
         patch.object(app_state.execution.data_executor, "submit"),
         patch("routes.stocks.views.require_trusted_or_admin", return_value=(True, None)),
     ):
-        res = client.get("/api/heatmap?market=us")
-        assert res.status_code == 200
-        data = res.get_json()
-        assert data["ok"] is True
-        assert data["success"] is True
-        assert data["fetching"] is True
-        assert data["stocks"] == []
-        assert "message" in data
+        try:
+            res = client.get("/api/heatmap?market=us")
+            assert res.status_code == 200
+            data = res.get_json()
+            assert data["ok"] is True
+            assert data["success"] is True
+            assert data["fetching"] is True
+            assert data["stocks"] == []
+            assert "message" in data
+        finally:
+            # The submit is mocked, so the background job never runs its
+            # finally: clear the in-flight marker this request registered.
+            with app_state.heatmap_fetch_lock:
+                app_state.heatmap_fetch_inflight.discard("heatmap_us")
+                app_state.heatmap_fetch_start_times.pop("heatmap_us", None)

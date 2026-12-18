@@ -862,3 +862,55 @@ def test_error_extraction_prioritizes_details_reason():
 """
     )
     _run_node(node_script, "ERROR EXTRACT PASS")
+
+def test_sector_chart_missing_fx_rate_shows_pending_state_not_empty_holdings():
+    """A pending FX rate must not be reported as "no holdings" for the sector pie."""
+    node_script = (
+        _NODE_PRELUDE
+        + r"""
+(async () => {
+  const uiSrc = readRel("static/js/ui.js");
+  const isUsdBlock = extractNamedBlock(uiSrc, "function isUsdHolding(stock)");
+  const sectorBlock = extractNamedBlock(uiSrc, "function drawSectorPieChart(holdings, usdJpyRate, chartAnimationControl)");
+
+  const canvas = makeElement("canvas");
+  canvas.getContext = () => ({ clearRect() {} });
+  const container = makeElement("div");
+  canvas.parentElement = container;
+
+  const uiCtx = {
+    Number,
+    Math,
+    Object,
+    Array,
+    Set,
+    Map,
+    DOM: { get: (id) => (id === "pf-sector-canvas" ? canvas : null) },
+    document: {
+      getElementById: () => canvas,
+      createElement: (tag) => makeElement(tag),
+    },
+    pfSectorChartInstance: null,
+    Chart: function () {},
+  };
+  vm.runInNewContext(
+    isUsdBlock + "\n" + sectorBlock + "; this.drawSectorPieChart = drawSectorPieChart;",
+    uiCtx,
+  );
+  uiCtx.drawSectorPieChart(
+    [{ symbol: "AAPL", market: "us", currency: "USD", shares: 1, price: 110, sector: "Tech" }],
+    null,
+    null,
+  );
+
+  const messageEl = container.children[container.children.length - 1];
+  assert(messageEl, "pending state element must be created");
+  assert.strictEqual(messageEl.textContent, "為替データ取得中...");
+  assert.notStrictEqual(messageEl.textContent, "保有銘柄が登録されていません");
+  assert.strictEqual(canvas.style.display, "none");
+  __finished = true;
+  console.log("SECTOR PENDING PASS");
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+    )
+    _run_node(node_script, "SECTOR PENDING PASS")

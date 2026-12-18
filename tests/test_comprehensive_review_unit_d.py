@@ -364,7 +364,8 @@ assert.strictEqual(widgetMounts, 0, "stale async onload after clearContainer mus
 // D-5 & D-7 structural verification on ui.js and settings.js.
 const uiSrc = fs.readFileSync("static/js/ui.js", "utf8");
 assert(uiSrc.includes("function _destroyPortfolioCharts()"), "ui.js must clean up portfolio Chart instances");
-assert(uiSrc.includes("drawSectorPieChart([], null, chartAnimationControl)"), "missing FX must clear stale sector pie");
+assert(uiSrc.includes("drawSectorPieChart(holdings, null, chartAnimationControl)"), "missing FX must keep holdings for the pending sector state");
+assert(uiSrc.includes('setMessage("為替データ取得中...")'), "missing FX must show a pending message, not the empty-holdings state");
 assert(uiSrc.includes("chatSection.dataset.drawerPrevShow"), "drawer open/close must restore prior chatSection visibility");
 
 const settingsSrc = fs.readFileSync("static/js/settings.js", "utf8");

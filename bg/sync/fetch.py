@@ -24,7 +24,7 @@ from bg.sync.state import (
     _get_app_bg_attr,
     _get_logger,
 )
-from services.stock_provider import YFRateLimitError, YFTickerMissingError
+from services.stock_provider import YFException, YFRateLimitError, YFTickerMissingError
 from utils.http_utils import parse_retry_after
 from utils.market_utils import is_market_open
 from utils.normalization import (
@@ -117,6 +117,7 @@ def fetch_stock(
             KeyError,
             IndexError,
             OSError,
+            YFException,
             YFTickerMissingError,
             YFRateLimitError,
         ) as e:
@@ -162,6 +163,7 @@ def fetch_stock(
         IndexError,
         OverflowError,
         OSError,
+        YFException,
         YFTickerMissingError,
         YFRateLimitError,
     ) as exc:
@@ -302,6 +304,7 @@ def fetch_stocks_batch(
             KeyError,
             OverflowError,
             OSError,
+            YFException,
             YFTickerMissingError,
             YFRateLimitError,
         ) as exc:
@@ -446,6 +449,7 @@ def fetch_stocks_batch(
                 OSError,
                 AttributeError,
                 RuntimeError,
+                YFException,
                 YFRateLimitError,
                 YFTickerMissingError,
             ) as exc:
@@ -531,6 +535,7 @@ def fetch_index_data(key: str, symbol: str) -> tuple[str, dict[str, Any]] | None
         IndexError,
         OverflowError,
         OSError,
+        YFException,
         YFTickerMissingError,
         YFRateLimitError,
     ) as exc:

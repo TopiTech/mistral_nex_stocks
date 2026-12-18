@@ -278,13 +278,22 @@ def _try_acquire_atomic_lock(lock_path: Path, pid: int) -> bool:
                     pass
                 _set_leader_lock_file(None)
             try:
+                if raw_bytes is None:
+                    # Nothing could be read back, so no positive identity of the
+                    # stale marker exists. Never unlink an unverified lock: a
+                    # fresh leader may have created it in the meantime.
+                    return False
                 if st_before is not None:
                     st_now = lock_path.stat()
                     if (st_now.st_dev, st_now.st_ino) != (
                         st_before.st_dev,
                         st_before.st_ino,
-                    ) or (raw_bytes is not None and lock_path.read_bytes() != raw_bytes):
+                    ):
                         continue
+                if lock_path.read_bytes() != raw_bytes:
+                    # The marker changed since it was judged stale (another
+                    # process reclaimed or renewed leadership): leave it alone.
+                    continue
                 lock_path.unlink()
             except FileNotFoundError:
                 continue

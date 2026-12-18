@@ -401,7 +401,16 @@ def _ledger_write(fd: int, payload: dict) -> None:
     # message.
     data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     os.lseek(fd, 0, os.SEEK_SET)
-    os.write(fd, data)
+    # os.write may write fewer bytes than requested (disk full, interrupted
+    # call). Truncating to the full length afterwards would zero-pad the file
+    # into invalid JSON, silently resetting both sliding windows, so keep
+    # writing until complete and let the caller disable the ledger on failure.
+    written = 0
+    while written < len(data):
+        chunk = os.write(fd, data[written:])
+        if chunk <= 0:
+            raise OSError("short write while persisting the rate-limit ledger")
+        written += chunk
     os.ftruncate(fd, len(data))
 
 

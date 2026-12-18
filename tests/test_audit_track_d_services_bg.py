@@ -212,6 +212,62 @@ def test_bg001_wedged_lock_rotation_prevents_permanent_lockout() -> None:
             app_state.market.is_syncing = orig_syncing
 
 
+def test_bg001_superseded_lock_is_released_without_running_a_second_sync() -> None:
+    """A takeover waiter that acquires the pre-rotation lock must not run a sync.
+
+    When a takeover timeout rotates the global lock, another sync can start
+    under the new lock. A waiter still blocked on the old lock would otherwise
+    acquire it later and run concurrently. The post-acquire identity check
+    releases the superseded lock (and keeps forced intent for the next run).
+    """
+    import bg.sync.control as sync_control_module
+
+    superseded = MagicMock()
+    # Non-blocking acquire fails (wedged) -> takeover path; the timed acquire
+    # then succeeds on the old lock after its holder finally released it.
+    superseded.acquire.side_effect = [False, True]
+    current = MagicMock()
+    fetch_calls = 0
+
+    def _fake_fetch(items, **kwargs):
+        nonlocal fetch_calls
+        fetch_calls += 1
+        return []
+
+    with app_state.market.sync_schedule_lock:
+        orig_pending = app_state.market.sync_pending
+        orig_forced = app_state.market.sync_forced
+        app_state.market.sync_pending = False
+        app_state.market.sync_forced = False
+    try:
+        with (
+            patch.object(
+                sync_control_module,
+                "_get_sync_execution_lock",
+                side_effect=[superseded, superseded, current],
+            ),
+            patch.object(
+                sync_control_module, "_recover_stale_sync_state_if_needed", return_value=False
+            ),
+            patch.object(sync_control_module, "_consume_stale_takeover_pending", return_value=False),
+            patch.object(sync_control_module, "_is_wedged_sync_lock", return_value=True),
+            patch.object(sync_control_module, "SYNC_STALE_LOCK_WAIT_SEC", 0.01),
+            patch.object(app_bg, "SYNC_STALE_LOCK_WAIT_SEC", 0.01),
+            patch("app_bg.fetch_stocks_batch", side_effect=_fake_fetch),
+        ):
+            sync_control_module.sync_all_stocks_now(force_fetch=True)
+
+        superseded.release.assert_called_once()
+        assert fetch_calls == 0
+        with app_state.market.sync_schedule_lock:
+            assert app_state.market.sync_pending is True
+            assert app_state.market.sync_forced is True
+    finally:
+        with app_state.market.sync_schedule_lock:
+            app_state.market.sync_pending = orig_pending
+            app_state.market.sync_forced = orig_forced
+
+
 # ---------------------------------------------------------------------------
 # CFG-001: umask critical section serialization in ai_portfolio_service
 # ---------------------------------------------------------------------------
@@ -659,7 +715,7 @@ def test_svc009_news_force_refresh_updates_llm_bundle_cache() -> None:
     """get_synchronized_market_news(force_refresh=True) refreshes cache for subsequent normal calls."""
     import hashlib
 
-    llm_hash = hashlib.sha256(b"US context|JP context|- Nvidia rally").hexdigest()
+    llm_hash = hashlib.sha256(b"10:US context|10:JP context|14:- Nvidia rally").hexdigest()
     cached_store: dict[str, object] = {
         f"news_bundle_llm_{llm_hash}": {
             "us": "Stale US summary line.",
@@ -1015,6 +1071,25 @@ def test_bg002_error_handling_and_full_length_batch_results() -> None:
             app_state.market.yfinance_429_streak = orig_streak
             app_state.market.yfinance_rate_limit_until = orig_until
             app_state.market.is_yfinance_rate_limited = orig_limited
+
+
+def test_fetch_stock_treats_yfdata_exception_as_transient() -> None:
+    """YFDataException (Yahoo data-layer outage) must not abort the sync cycle."""
+    from services.stock.errors import YFDataException
+
+    with (
+        patch("bg.sync_worker.acquire_yfinance_slot", return_value=True),
+        patch.object(
+            app_state.stock_provider,
+            "get_history",
+            side_effect=YFDataException("YAHOO! FINANCE IS CURRENTLY DOWN!"),
+        ),
+        patch.object(app_state.payload_disk_cache, "get", return_value=None),
+        patch("bg.sync.fetch._handle_yfinance_error") as mock_err,
+    ):
+        assert sync_fetch.fetch_stock("AAPL", "Apple", "us") is None
+    mock_err.assert_called_once()
+    assert app_state.market.is_negative_cached_symbol("AAPL") is False
 
 
 # ---------------------------------------------------------------------------

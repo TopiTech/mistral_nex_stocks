@@ -175,6 +175,69 @@ process.stdout.write("settings_beforeunload_ok");
     assert _run_node(script) == "settings_beforeunload_ok"
 
 
+def test_settings_bfcache_pagehide_preserves_inflight_loads() -> None:
+    """A pagehide entering bfcache must not abort loads the restored page needs."""
+    script = r"""
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+
+const source = fs.readFileSync(path.join(process.cwd(), "static", "js", "settings.js"), "utf8");
+
+let timerCleared = false;
+let abortCount = 0;
+const windowListeners = new Map();
+class MockAbortController {
+  constructor() { this.signal = { aborted: false }; }
+  abort() { this.signal.aborted = true; abortCount += 1; }
+}
+const context = {
+  console,
+  setTimeout: () => 7,
+  clearTimeout: (id) => { if (id === 7) timerCleared = true; },
+  AbortController: MockAbortController,
+  document: {
+    getElementById: () => null,
+    createElement: () => ({ classList: { add() {}, remove() {} }, setAttribute() {}, appendChild() {} }),
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+  },
+  window: { addEventListener: (event, handler) => windowListeners.set(event, handler) },
+  localStorage: { getItem: () => null, setItem: () => {} },
+  DEFAULT_SYMBOLS: { us: [], jp: [], idx: [] },
+  APP_CONFIG: {},
+  showToast: () => {},
+  logger: { error() {}, info() {}, warn() {} },
+};
+vm.createContext(context);
+vm.runInContext(source, context);
+
+const pagehide = windowListeners.get("pagehide");
+if (typeof pagehide !== "function") {
+  console.error("pagehide handler not registered in settings.js");
+  process.exit(1);
+}
+
+vm.runInContext(
+  "stocksLoadRetryTimer = 7; stocksLoadAbortController = new AbortController(); credentialsAbortController = new AbortController();",
+  context,
+);
+pagehide({ persisted: true });
+if (timerCleared || abortCount !== 0) {
+  console.error(`bfcache pagehide must keep resources: timerCleared=${timerCleared} abortCount=${abortCount}`);
+  process.exit(1);
+}
+
+pagehide({ persisted: false });
+if (!timerCleared || abortCount !== 2) {
+  console.error(`real pagehide must clean up: timerCleared=${timerCleared} abortCount=${abortCount}`);
+  process.exit(1);
+}
+process.stdout.write("settings_bfcache_ok");
+"""
+    assert _run_node(script) == "settings_bfcache_ok"
+
+
 def test_screener_beforeunload_lifecycle() -> None:
     """Verify beforeunload in screener.js clears fetchTimeout and aborts screenerAbortController."""
     script = r"""

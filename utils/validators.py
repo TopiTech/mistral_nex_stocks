@@ -844,20 +844,42 @@ def extract_json_payload(content, required_fields=None):
     def _reject_nonfinite(const_str: str) -> Any:
         raise ValueError(f"Non-finite JSON constant not allowed: {const_str}")
 
+    def _reject_nonfinite_float(num_str: str) -> float:
+        """Reject numeric literals that overflow to inf (e.g. ``1e999``).
+
+        ``parse_constant`` only sees ``NaN``/``Infinity`` literals, so a finite-
+        looking literal that overflows ``float`` would otherwise enter the
+        payload as ``inf`` and later fail ``json.dumps(..., allow_nan=False)``
+        (or reach a consumer as a non-finite number).
+        """
+        parsed = float(num_str)
+        if not math.isfinite(parsed):
+            raise ValueError(f"Non-finite JSON number not allowed: {num_str}")
+        return parsed
+
     def _try_json_parse(s: str):
         if not s:
             return None, s
         s = _clean_json_str(s)
         # 1. Standard json.loads
         try:
-            obj = json.loads(s, parse_constant=_reject_nonfinite)
+            obj = json.loads(
+                s,
+                parse_constant=_reject_nonfinite,
+                parse_float=_reject_nonfinite_float,
+            )
             return obj, s
         except (ValueError, TypeError, RecursionError):
             pass
 
         # 2. strict=False (allows raw newlines inside string literals)
         try:
-            obj = json.loads(s, strict=False, parse_constant=_reject_nonfinite)
+            obj = json.loads(
+                s,
+                strict=False,
+                parse_constant=_reject_nonfinite,
+                parse_float=_reject_nonfinite_float,
+            )
             return obj, json.dumps(obj, ensure_ascii=False, allow_nan=False)
         except (ValueError, TypeError, RecursionError):
             pass
@@ -865,7 +887,12 @@ def extract_json_payload(content, required_fields=None):
         # 3. Single quote keys fix (string-aware to protect quotes inside double-quoted values)
         try:
             sq_fixed = _replace_single_quoted_keys(s)
-            obj = json.loads(sq_fixed, strict=False, parse_constant=_reject_nonfinite)
+            obj = json.loads(
+                sq_fixed,
+                strict=False,
+                parse_constant=_reject_nonfinite,
+                parse_float=_reject_nonfinite_float,
+            )
             return obj, json.dumps(obj, ensure_ascii=False, allow_nan=False)
         except (ValueError, TypeError, RecursionError):
             pass
@@ -873,7 +900,12 @@ def extract_json_payload(content, required_fields=None):
         # 4. Escape unescaped newlines inside strings (R7: linear scan, no ReDoS)
         try:
             escaped = _escape_newlines_linear(s)
-            obj = json.loads(escaped, strict=False, parse_constant=_reject_nonfinite)
+            obj = json.loads(
+                escaped,
+                strict=False,
+                parse_constant=_reject_nonfinite,
+                parse_float=_reject_nonfinite_float,
+            )
             return obj, json.dumps(obj, ensure_ascii=False, allow_nan=False)
         except (ValueError, TypeError, RecursionError):
             pass

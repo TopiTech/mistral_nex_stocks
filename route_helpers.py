@@ -326,14 +326,31 @@ def _is_polling_token_inflight(token: str) -> bool:
                     return False
 
         from routes.stocks.ai_portfolio import (
+            ai_portfolio_fetch_inflight,
             ai_portfolio_fetch_lock,
+            ai_portfolio_result_cache,
             ai_portfolio_token_records,
         )
 
         with ai_portfolio_fetch_lock:
             token_record = ai_portfolio_token_records.get(token)
             if token_record is not None:
-                return not token_record[1]
+                if token_record[1]:
+                    return False
+                fingerprint = token_record[0]
+                if isinstance(fingerprint, tuple) and len(fingerprint) == 3:
+                    operation_key = f"{fingerprint[0]}:{fingerprint[1]}:{fingerprint[2]}"
+                    # The polling exemption exists for an in-flight operation or
+                    # its short-lived cached result. Once both are gone (TTL /
+                    # 128-entry eviction), a same-token request would start a NEW
+                    # paid generation, so it must consume the endpoint quota
+                    # instead of bypassing it.
+                    if (
+                        operation_key not in ai_portfolio_fetch_inflight
+                        and operation_key not in ai_portfolio_result_cache
+                    ):
+                        return False
+                return True
     except Exception as exc:
         logger.warning("Failed to check polling token inflight state: %s", type(exc).__name__)
         return False

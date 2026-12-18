@@ -552,6 +552,7 @@
         if (document.hidden) {
           // U-05: state is synced; PTS element text/hash updates wait for
           // the visibility-restore full re-render from state.
+          this._markHiddenUpdatesPending();
           return;
         }
         const syncedWrappers = new Set(
@@ -602,6 +603,21 @@
         });
       });
     }
+    /**
+     * Mark that hidden-tab updates skipped DOM writes.
+     *
+     * The visibility-restore reconciliation in index_main is gated on
+     * ``sseState.hiddenUpdatesPending``, which the api.js snapshot/diff path
+     * sets. The realtime hidden branches below also skip DOM writes, so they
+     * must mark it too; otherwise a quiet or closed market leaves stale cards
+     * until the next stream frame.
+     */
+    _markHiddenUpdatesPending() {
+      if (typeof sseState !== "undefined" && sseState) {
+        sseState.hiddenUpdatesPending = true;
+      }
+    }
+
     /**
      * Apply realtime price deltas to matching DOM elements.
      * @param {Object} deltas - Map of symbol -> { price, change, ... }
@@ -815,6 +831,7 @@
           if (cached.wrappers.length > 0) {
             hasStockUpdate = true;
           }
+          this._markHiddenUpdatesPending();
           return;
         }
         cached.wrappers.forEach((wrapper) => {

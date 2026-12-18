@@ -334,9 +334,18 @@ class NewsService:
             '{"us":"1行目\\n2行目","jp":"1行目\\n2行目","trends":"1行目\\n2行目"}'
         )
 
-        llm_hash_src = f"{us_context}|{jp_context}|{trends_context}".encode(
-            "utf-8", errors="ignore"
-        )
+        # Length-prefix each context so different partitions cannot collide:
+        # plain "|".join would make us="A|B", jp="C" and us="A", jp="B|C"
+        # hash identically and serve a summary attributed to the wrong market.
+        def _length_prefixed(value: str) -> str:
+            text = value or ""
+            return f"{len(text)}:{text}"
+
+        llm_hash_src = (
+            f"{_length_prefixed(us_context)}|"
+            f"{_length_prefixed(jp_context)}|"
+            f"{_length_prefixed(trends_context)}"
+        ).encode("utf-8", errors="ignore")
         llm_hash = hashlib.sha256(llm_hash_src).hexdigest()
         logger.info("News bundle refresh context_hash=%s", llm_hash[:12])
         logger.info(

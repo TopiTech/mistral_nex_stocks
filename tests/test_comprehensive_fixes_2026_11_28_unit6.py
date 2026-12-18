@@ -72,6 +72,40 @@ def test_native_host_posix_temp_dir_scoping_and_ledger_nofollow(
     assert captured_flags[0] & 0x20000
 
 
+def test_ledger_write_handles_short_and_failed_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A short os.write must be completed, not zero-padded to invalid JSON."""
+    import json
+
+    from native_host import native_host as nh
+
+    ledger_path = tmp_path / "ledger.json"
+    fd = os.open(ledger_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        real_write = os.write
+        calls: list[int] = []
+
+        def _short_write(target_fd: int, data: bytes) -> int:
+            calls.append(len(data))
+            return real_write(target_fd, bytes(data[:3]))
+
+        monkeypatch.setattr(nh.os, "write", _short_write)
+        nh._ledger_write(fd, {"ipc": [1.5, 2.5], "token": [3.5]})
+        monkeypatch.undo()
+
+        assert len(calls) > 1, "expected the write to be split across calls"
+        os.lseek(fd, 0, os.SEEK_SET)
+        stored = json.loads(os.read(fd, 65536).decode("utf-8"))
+        assert stored == {"ipc": [1.5, 2.5], "token": [3.5]}
+
+        monkeypatch.setattr(nh.os, "write", lambda _fd, _data: 0)
+        with pytest.raises(OSError, match="short write"):
+            nh._ledger_write(fd, {"ipc": [1.0]})
+    finally:
+        os.close(fd)
+
+
 def test_background_js_startup_session_hydration_does_not_resurrect_rejected_token() -> None:
     node = shutil.which("node")
     assert node is not None, "Node.js is required for extension tests"

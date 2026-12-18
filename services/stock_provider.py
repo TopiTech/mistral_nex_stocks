@@ -23,6 +23,7 @@ import time  # noqa: F401 -- patch 対象 (`services.stock_provider.time`)
 import yfinance as yf  # noqa: F401 -- patch 対象 (`services.stock_provider.yf`)
 
 from services.stock.errors import (  # noqa: F401
+    YFException,
     YFPricesMissingError,
     YFRateLimitError,
     YFTickerMissingError,

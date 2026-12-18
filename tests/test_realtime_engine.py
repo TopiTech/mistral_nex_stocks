@@ -584,6 +584,30 @@ def test_tradingview_ws_opcode_8_handled_as_info():
         assert "clean close" in mock_logger.info.call_args[0][0]
 
 
+def test_tradingview_ws_upstream_text_is_sanitized_before_logging():
+    """Remote close reasons / exception text must not forge log lines or ANSI."""
+    import services.realtime.tv_client as tv_client_module
+
+    client = TradingViewWSClient()
+    hostile = "boom\r\nFAKE LOG LINE\x1b[31m" + "x" * 500
+
+    with patch.object(tv_client_module, "logger") as mock_logger:
+        client._on_ws_close(MagicMock(), 1006, hostile)
+
+    rendered = " ".join(str(arg) for arg in mock_logger.info.call_args[0])
+    assert "\r" not in rendered
+    assert "\n" not in rendered
+    assert "\x1b" not in rendered
+    assert "FAKE LOG LINE" in rendered
+    # Bounded so one frame cannot flood the log.
+    assert "x" * 300 not in rendered
+
+    with patch("services.realtime_engine.logger") as mock_logger:
+        client._on_ws_error(MagicMock(), "network\nINJECTED LINE")
+    err_rendered = " ".join(str(arg) for arg in mock_logger.info.call_args[0])
+    assert "\n" not in err_rendered
+
+
 def test_yahoo_jp_scraper_startup_ready_gate():
     """Scrapers must wait for initial yfinance sync completion and rendering window."""
     scraper = YahooJPRealtimeScraper()

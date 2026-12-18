@@ -56,7 +56,7 @@ from constants import (
     SSE_YAHOO_FETCH_MARKET_OPEN_SLEEP,
     SSE_YAHOO_FETCH_NO_LISTENER_SLEEP,
 )
-from services.stock_provider import YFRateLimitError, YFTickerMissingError
+from services.stock_provider import YFException, YFRateLimitError, YFTickerMissingError
 from utils.market_utils import is_market_open
 from utils.threading import DaemonThreadPoolExecutor
 
@@ -98,6 +98,23 @@ def sync_all_stocks_now(force_fetch: bool = False) -> None:
             # the next scheduled run still honours it instead of dropping the
             # request silently. Non-forced calls need no marker: the periodic
             # fetch loop would perform the same work anyway.
+            if force_fetch:
+                with app_state.market.sync_schedule_lock:
+                    app_state.market.sync_pending = True
+                    app_state.market.sync_forced = True
+            return
+        if lock is not _get_sync_execution_lock():
+            # A concurrent waiter timed out during our wait and rotated the
+            # global lock. Another sync may already run under the new lock, so
+            # never enter the sync body holding a superseded one (it would run
+            # concurrently with it).
+            try:
+                lock.release()
+            except RuntimeError:
+                pass
+            logger.warning(
+                "Sync lock was rotated while waiting; deferring to the new lock owner."
+            )
             if force_fetch:
                 with app_state.market.sync_schedule_lock:
                     app_state.market.sync_pending = True
@@ -258,6 +275,7 @@ def sync_all_stocks_now(force_fetch: bool = False) -> None:
         KeyError,
         OSError,
         RuntimeError,
+        YFException,
         YFTickerMissingError,
         YFRateLimitError,
     ):

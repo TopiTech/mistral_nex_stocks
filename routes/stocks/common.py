@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import numbers
+import time
 from contextlib import nullcontext
 from typing import Any, Protocol, runtime_checkable
 
@@ -366,7 +367,11 @@ def _fetch_heatmap_cached(
         )
         if res and isinstance(res, dict) and res.get("stocks"):
             try:
-                app_state.payload_disk_cache.set(cache_key, res)
+                # Record the snapshot time so a later cold start can label the
+                # disk-cached tiles honestly instead of stamping them "now".
+                app_state.payload_disk_cache.set(
+                    cache_key, {**res, "updated_at": time.time()}
+                )
             except Exception as exc:
                 logger.debug("Failed to save heatmap payload to disk cache: %s", exc)
     except Exception:

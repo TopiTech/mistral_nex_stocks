@@ -418,6 +418,54 @@ def test_ui_002_pts_currency_and_hidden_sync() -> None:
     _run_node_script(script)
 
 
+def test_ui_004_hidden_realtime_deltas_mark_visibility_reconciliation() -> None:
+    """Hidden realtime/PTS deltas must set hiddenUpdatesPending like SSE frames.
+
+    The visibility-restore handler in index_main re-renders from state only when
+    that flag is set; the realtime hidden branches skip DOM writes, so without
+    marking it a quiet stream leaves stale cards until the next frame.
+    """
+    script = _SHARED_NODE_HELPERS + r"""
+(async () => {
+  let onReady = null;
+  const rootDoc = {
+    hidden: true,
+    querySelectorAll() { return []; },
+    addEventListener(t, fn) { if (t === "DOMContentLoaded") onReady = fn; },
+  };
+  const sseState = { hiddenUpdatesPending: false };
+  const rtCtx = {
+    window: { requestAnimationFrame(fn) { fn(); }, cancelAnimationFrame() {} },
+    document: rootDoc,
+    sseState,
+    console: { log() {}, warn() {}, error() {} },
+    setTimeout,
+    clearTimeout,
+  };
+  rtCtx.window.window = rtCtx.window;
+  vm.createContext(rtCtx);
+  vm.runInContext(readRel("static/js/realtime_client.js"), rtCtx);
+  if (typeof onReady === "function") onReady();
+
+  const rc = rtCtx.window.realtimeClient || new rtCtx.window.RealtimeStockClient();
+  rc.handleDeltas({ AAPL: { price: 123.4 } });
+  assert(
+    sseState.hiddenUpdatesPending === true,
+    "hidden price delta must mark pending visibility reconciliation",
+  );
+
+  sseState.hiddenUpdatesPending = false;
+  rc.handlePtsDeltas({ AAPL: { price: 124.0 } });
+  assert(
+    sseState.hiddenUpdatesPending === true,
+    "hidden PTS delta must mark pending visibility reconciliation",
+  );
+  process.stdout.write("ok");
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+    _run_node_script(script)
+
+
 def test_ui_003_escape_priority_and_layering() -> None:
     """UI-003: Escape closes strictly one topmost visible overlay by z-index priority."""
     script = _SHARED_NODE_HELPERS + r"""

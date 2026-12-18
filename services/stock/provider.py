@@ -1886,6 +1886,10 @@ class YFinanceProvider(BaseStockProvider):
             quotes = getattr(s, "quotes", []) or []
             results = []
             for item in quotes[:eff_max]:
+                # Provider JSON is not schema-checked: one malformed entry
+                # must be skipped, not abort the whole batch.
+                if not isinstance(item, dict):
+                    continue
                 sym = item.get("symbol")
                 if not sym:
                     continue
@@ -1944,6 +1948,8 @@ class YFinanceProvider(BaseStockProvider):
             quotes = data.get("quotes", []) or []
             results = []
             for item in quotes[:eff_max]:
+                if not isinstance(item, dict):
+                    continue
                 sym = item.get("symbol")
                 if not sym:
                     continue

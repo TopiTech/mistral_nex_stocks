@@ -31,6 +31,7 @@ from routes.stocks.ai_portfolio import (
     ai_portfolio_fetch_inflight,
     ai_portfolio_fetch_lock,
     ai_portfolio_result_cache,
+    ai_portfolio_token_records,
 )
 
 TOKEN = "polling-token-0123456789abcdef"
@@ -62,6 +63,7 @@ def _reset_state() -> None:
     with ai_portfolio_fetch_lock:
         ai_portfolio_fetch_inflight.clear()
         ai_portfolio_result_cache.clear()
+        ai_portfolio_token_records.clear()
     with _rate_limit_lock:
         _rate_limit_store.clear()
         _rate_limit_window_by_key.clear()
@@ -157,6 +159,29 @@ def test_rebalance_polls_with_one_token_never_return_429(client):
                 assert body.get("fetching") is True
 
     assert set(statuses) == {200}, statuses
+
+
+def test_token_no_longer_skips_quota_after_cached_result_is_gone(client):
+    """The polling exemption ends when both the job and its cached result are gone.
+
+    A surviving token record (256-entry TTL cache) can outlive the result cache
+    (128 entries); without this check the stale token kept bypassing the quota
+    and a poll could start a fresh paid generation for free.
+    """
+    from route_helpers import _is_polling_token_inflight
+
+    theme = "evicted_theme"
+    _seed_cached_result("generate", theme, {"id": "x", "theme": theme, "items": []})
+    inflight_key = f"generate:{SCOPE}:{theme}"
+    with ai_portfolio_fetch_lock:
+        ai_portfolio_token_records[TOKEN] = (("generate", SCOPE, theme), False)
+
+    assert _is_polling_token_inflight(TOKEN) is True
+
+    with ai_portfolio_fetch_lock:
+        ai_portfolio_result_cache.pop(inflight_key, None)
+
+    assert _is_polling_token_inflight(TOKEN) is False
 
 
 def test_distinct_operation_tokens_still_consume_the_quota(client):

@@ -349,6 +349,22 @@ class YFinanceProviderTestCase(unittest.TestCase):
         results = self.provider.search("test", max_results=5)
         self.assertEqual(results, [])
 
+    @patch("services.stock_provider.yf.Search")
+    def test_search_skips_non_dict_quote_entries(self, mock_search):
+        """Provider JSON の壊れた要素はスキップし、有効な結果を失わない"""
+        mock_instance = MagicMock()
+        mock_instance.quotes = [
+            None,
+            "not-a-dict",
+            ["also", "not", "a", "dict"],
+            {"symbol": "AAPL", "shortname": "Apple Inc.", "exchange": "NMS"},
+        ]
+        mock_search.return_value = mock_instance
+
+        results = self.provider.search("apple", max_results=5)
+
+        self.assertEqual([r["symbol"] for r in results], ["AAPL"])
+
     # --- Fallback tests (yfinance < 0.2.51) ---
 
     @patch.object(yf, "Search", None)  # Simulate older yfinance without Search
@@ -448,6 +464,27 @@ class YFinanceProviderTestCase(unittest.TestCase):
         ):
             results = self.provider._search_fallback("test", 5, MagicMock())
             self.assertEqual(results, [])
+
+    def test_search_fallback_skips_non_dict_quote_entries(self):
+        """フォールバック: 壊れた要素をスキップして有効な結果を返す"""
+        mock_response = MagicMock()
+        mock_response.json.return_value = {
+            "quotes": [
+                None,
+                "not-a-dict",
+                {"symbol": "AAPL", "shortname": "Apple Inc.", "exchange": "NMS"},
+            ]
+        }
+        mock_response.raise_for_status.return_value = None
+        mock_session = MagicMock()
+        mock_session.get.return_value = mock_response
+
+        with patch(
+            "services.stock_provider.yf_session_manager.get_session", return_value=mock_session
+        ):
+            results = self.provider._search_fallback("test", 5, MagicMock())
+
+        self.assertEqual([r["symbol"] for r in results], ["AAPL"])
 
     def test_search_fallback_handles_http_error(self):
         """フォールバック: HTTPエラー時に空リストを返す"""

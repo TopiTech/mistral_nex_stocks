@@ -212,6 +212,25 @@ def test_g2_07_fetch_index_data_rejects_non_positive_prev_close() -> None:
         assert sync_fetch.fetch_index_data("nk225", "^N225") is None
 
 
+def test_fetch_index_data_isolates_yfdata_exception() -> None:
+    """A yfinance data-layer outage is transient per symbol, not a cycle abort."""
+    from bg.sync import fetch as sync_fetch
+    from services.stock.errors import YFDataException
+
+    fake_shim = type("Shim", (), {"acquire_yfinance_slot": staticmethod(lambda: True)})()
+    with (
+        patch.object(sync_fetch, "_shim", return_value=fake_shim),
+        patch.object(
+            sync_fetch.app_state.stock_provider,
+            "get_history",
+            side_effect=YFDataException("YAHOO! FINANCE IS CURRENTLY DOWN!"),
+        ),
+        patch.object(sync_fetch, "_handle_yfinance_error") as mock_err,
+    ):
+        assert sync_fetch.fetch_index_data("nk225", "^N225") is None
+    mock_err.assert_called_once()
+
+
 def test_g2_08_none_market_list_and_bool_price_guards() -> None:
     """G2-08: _build_sse_diff/_raw_announce handle None market slots; _attach_portfolio_fields ignores bool price."""
     from bg.common import _build_sse_diff

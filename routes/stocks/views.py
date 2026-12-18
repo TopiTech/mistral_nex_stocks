@@ -757,11 +757,13 @@ def api_heatmap() -> Any:
             app_state.heatmap_fetch_inflight.add(cache_key)
             app_state.heatmap_fetch_start_times[cache_key] = now
 
+    refresh_in_progress = already_fetching
     if not already_fetching:
         try:
             future = app_state.execution.data_executor.submit(
                 _fetch_heatmap_cached, cache_key, market, symbols, now
             )
+            refresh_in_progress = True
 
             def _handle_cancelled_heatmap_fetch(done_future: Any) -> None:
                 if not done_future.cancelled():
@@ -801,7 +803,14 @@ def api_heatmap() -> Any:
                 )
 
     if has_usable_disk_cache and isinstance(disk_cached, dict):
-        return ok_response(disk_cached)
+        # Disk entries are served regardless of TTL, so they must be labelled
+        # as stale (the client was stamping them with the current time) and
+        # polled while a refresh is actually running.
+        payload = dict(disk_cached)
+        payload["stale"] = True
+        if refresh_in_progress:
+            payload["fetching"] = True
+        return ok_response(payload)
 
     return ok_response(
         stocks=[],

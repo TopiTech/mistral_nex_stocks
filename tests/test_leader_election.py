@@ -46,6 +46,39 @@ class TestLeaderElectionAndCacheSync(unittest.TestCase):
         with open(self.lock_path, "r", encoding="utf-8") as f:
             self.assertEqual(f.read().strip(), str(pid))
 
+    def test_atomic_lock_reclaim_never_unlinks_unverified_marker(self):
+        """A failed stat must not skip identity verification before unlink.
+
+        If the marker content changed between the stale read and the delete,
+        the fresh leader marker must survive; otherwise two processes could
+        both believe they are leader.
+        """
+        lock_path = self.lock_path
+        lock_path.write_text("99999", encoding="utf-8")
+        real_read_bytes = Path.read_bytes
+        reads: list[bytes] = []
+
+        def _racing_read_bytes(path_obj):
+            data = real_read_bytes(path_obj)
+            reads.append(data)
+            # First read is the stale identity snapshot; afterwards a new
+            # leader has rewritten the marker.
+            return data if len(reads) == 1 else b"12345"
+
+        def _failing_stat(path_obj, *args, **kwargs):
+            raise OSError("transient stat failure")
+
+        with (
+            patch.object(Path, "stat", _failing_stat),
+            patch.object(Path, "read_bytes", _racing_read_bytes),
+            patch("bg.leader_election._pid_is_alive", side_effect=[False, True]),
+        ):
+            acquired = app_bg._try_acquire_atomic_lock(lock_path, 4242)
+
+        self.assertFalse(acquired)
+        self.assertTrue(lock_path.exists())
+        self.assertEqual(lock_path.read_text(encoding="utf-8"), "99999")
+
     def test_try_acquire_leader_lock_truncation_prevention_and_sharing(self):
         pid_a = 10001
         pid_b = 10002

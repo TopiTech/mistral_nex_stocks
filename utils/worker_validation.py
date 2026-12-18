@@ -177,18 +177,41 @@ def _counts_from_command_tokens(tokens: Sequence[str], *, server: str) -> list[i
     return counts
 
 
+def _argv_server_name(argv: Sequence[str]) -> str | None:
+    """Identify the WSGI server explicitly named by *argv*, or ``None``.
+
+    An explicit server executable is the strongest evidence. The ``python -m
+    gunicorn`` / ``python -m uwsgi`` invocation forms are recognised too: when
+    the argv[0] executable is a generic interpreter, letting an installed-but-
+    unused ``uwsgi`` module decide the grammar would parse Gunicorn's ``-w``
+    as unknown (fail-open single-worker verdict) and its ``-p`` pidfile option
+    as a uWSGI process count (spurious abort).
+    """
+    if not argv:
+        return None
+    executable = os.path.basename(argv[0]).lower()
+    if executable.startswith("gunicorn"):
+        return "gunicorn"
+    if executable.startswith("uwsgi"):
+        return "uwsgi"
+    for index, token in enumerate(argv[:-1]):
+        if token != "-m":
+            continue
+        module = os.path.basename(argv[index + 1]).lower()
+        if module.startswith("gunicorn"):
+            return "gunicorn"
+        if module.startswith("uwsgi"):
+            return "uwsgi"
+    return None
+
+
 def _argv_is_uwsgi(argv: Sequence[str], uwsgi_module: Any) -> bool:
     """Identify an actual uWSGI command without guessing from generic flags."""
-    if argv:
-        executable = os.path.basename(argv[0]).lower()
-        # An explicit server executable is stronger evidence than an imported
-        # module (which may merely be installed in the environment).  In
-        # particular, do not let an available ``uwsgi`` module reinterpret
-        # Gunicorn's ``-p`` pidfile flag as a process-count option.
-        if executable.startswith("gunicorn"):
-            return False
-        if executable.startswith("uwsgi"):
-            return True
+    server = _argv_server_name(argv)
+    if server is not None:
+        return server == "uwsgi"
+    # No server is named by argv: fall back to the native module, which is the
+    # only signal available when uWSGI embeds the application (e.g. --ini).
     return uwsgi_module is not None
 
 
@@ -319,7 +342,9 @@ def detect_configured_worker_count(
     counts.extend(
         _counts_from_command_tokens(_tokens_from_env(source, "UWSGI_CMD_ARGS"), server="uwsgi")
     )
-    argv_server = "uwsgi" if _argv_is_uwsgi(command_argv, uwsgi_module) else "gunicorn"
+    argv_server = _argv_server_name(command_argv)
+    if argv_server is None:
+        argv_server = "uwsgi" if uwsgi_module is not None else "gunicorn"
     counts.extend(_counts_from_command_tokens(command_argv[1:], server=argv_server))
     counts.extend(_counts_from_uwsgi_module(uwsgi_module))
     return max(counts, default=1)

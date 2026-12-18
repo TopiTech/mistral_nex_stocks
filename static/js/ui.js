@@ -2376,7 +2376,7 @@ function updatePortfolioHeader(
     if (plEl) plEl.textContent = "--";
     const tdayEl = DOM.get("pf-today-pl");
     if (tdayEl) tdayEl.textContent = "--";
-    drawSectorPieChart([], null, chartAnimationControl);
+    drawSectorPieChart(holdings, null, chartAnimationControl);
     return;
   }
 
@@ -2465,7 +2465,40 @@ function drawSectorPieChart(holdings, usdJpyRate, chartAnimationControl) {
   const ctx = canvas.getContext("2d");
   const container = canvas.parentElement;
 
-  let emptyElem = container?.querySelector(".pf-sector-empty-state");
+  const emptyElem = container?.querySelector(".pf-sector-empty-state");
+
+  /**
+   * Show *message* in place of the sector pie (hides the canvas).
+   * Kept local so the function stays self-contained for the block-level
+   * lifecycle tests that extract it from this file.
+   */
+  const setMessage = (message) => {
+    canvas.style.display = "none";
+    if (!container) return;
+    let elem = emptyElem || container.querySelector(".pf-sector-empty-state");
+    if (!elem) {
+      elem = document.createElement("div");
+      elem.className = "pf-sector-empty-state";
+      elem.setAttribute("role", "status");
+      elem.style.cssText =
+        "display: flex; align-items: center; justify-content: center; height: 100%; color: var(--text-secondary, #94a3b8); font-size: 0.85rem; text-align: center; padding: 20px;";
+      container.appendChild(elem);
+    }
+    elem.textContent = message;
+    elem.style.display = "flex";
+  };
+
+  // A missing FX rate is not the same as "no holdings": show the pending
+  // state instead of the empty-holdings message (and do not destroy the pie).
+  if (
+    Array.isArray(holdings) &&
+    holdings.length > 0 &&
+    usdJpyRate == null &&
+    holdings.some(isUsdHolding)
+  ) {
+    setMessage("為替データ取得中...");
+    return;
+  }
 
   const sectorMap = {};
   let totalValue = 0;
@@ -2491,19 +2524,7 @@ function drawSectorPieChart(holdings, usdJpyRate, chartAnimationControl) {
     if (ctx) {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
     }
-    canvas.style.display = "none";
-    if (container) {
-      if (!emptyElem) {
-        emptyElem = document.createElement("div");
-        emptyElem.className = "pf-sector-empty-state";
-        emptyElem.setAttribute("role", "status");
-        emptyElem.style.cssText =
-          "display: flex; align-items: center; justify-content: center; height: 100%; color: var(--text-secondary, #94a3b8); font-size: 0.85rem; text-align: center; padding: 20px;";
-        container.appendChild(emptyElem);
-      }
-      emptyElem.textContent = "保有銘柄が登録されていません";
-      emptyElem.style.display = "flex";
-    }
+    setMessage("保有銘柄が登録されていません");
     return;
   }
 
@@ -4147,6 +4168,17 @@ function closeStockDetailDrawer() {
 
 if (typeof state !== "undefined" && state?.subscribe) {
   state.subscribe("stocks", updateTabCounts);
+  // The portfolio header and sector pie depend on the FX rate. When it first
+  // arrives (e.g. from /api/indices) re-render an open portfolio tab instead of
+  // leaving the "為替データ取得中..." pending state until an unrelated frame.
+  state.subscribe("exchangeRate", () => {
+    if (
+      document.querySelector?.(".tab.active")?.id === "tab-portfolio" &&
+      typeof window.debouncedRenderPortfolio === "function"
+    ) {
+      window.debouncedRenderPortfolio();
+    }
+  });
 }
 
 if (document.readyState === "loading") {

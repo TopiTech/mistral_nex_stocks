@@ -31,7 +31,7 @@ from route_helpers import (
     invalidate_stock_caches,
     remove_stock_from_caches,
 )
-from services.stock_provider import YFRateLimitError, YFTickerMissingError
+from services.stock_provider import YFException, YFRateLimitError, YFTickerMissingError
 from utils.market_utils import is_market_open
 from utils.normalization import is_bool_like
 from utils.stock_payload import (
@@ -600,6 +600,7 @@ def _update_indices_data(
                 KeyError,
                 IndexError,
                 TypeError,
+                YFException,
                 YFTickerMissingError,
                 YFRateLimitError,
             ) as safety_exc:

@@ -1796,7 +1796,13 @@ if (
   typeof window !== "undefined" &&
   typeof window.addEventListener === "function"
 ) {
-  const cleanupSettingsResources = () => {
+  const cleanupSettingsResources = (event) => {
+    // A page entering the back/forward cache is not unloaded: it can be
+    // restored as-is, and aborting its in-flight loads would leave the model
+    // grid and stock lists stuck until a manual reload.
+    if (event && event.persisted) {
+      return;
+    }
     if (typeof stocksLoadGeneration === "number") {
       stocksLoadGeneration += 1;
     }

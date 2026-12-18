@@ -345,8 +345,14 @@ def sanitize_log_record_data(
     Redacts secret-bearing dict keys in-place-safe copies and applies
     ``_sanitize_error_message`` to string leaves without corrupting JSON delimiters.
     """
-    if value is None or isinstance(value, (bool, int, float)):
+    if value is None or isinstance(value, (bool, int)):
         return value
+    if isinstance(value, float):
+        # JSON has no NaN/Infinity: the JSON log formatter would emit an
+        # invalid document that strict shippers cannot parse. Mirror the
+        # sibling sanitizers (json_safe_tool_value, _sanitize_error_value)
+        # and degrade non-finite numbers to null.
+        return value if math.isfinite(value) else None
     if isinstance(value, str):
         return _sanitize_error_message(value)
     if _depth >= _MAX_LOG_SANITIZE_DEPTH:

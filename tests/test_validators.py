@@ -262,6 +262,24 @@ class ExtractJsonPayloadTestCase(unittest.TestCase):
         self.assertIn("recommendation", parsed)
         self.assertEqual(parsed["recommendation"], "Buy")
 
+    def test_overflowing_numeric_literal_is_not_salvaged_as_infinity(self):
+        # 1e999 is a syntactically valid JSON number whose float() is inf.
+        # parse_constant never sees it, so the parse_float guard must reject the
+        # literal: the existing salvage path may keep the valid prefix, but it
+        # must never hand back a non-finite number.
+        result = extract_json_payload('{"a": 1, "b": 1e999}')
+        self.assertEqual(json.loads(result), {"a": 1})
+
+        only_overflow = json.loads(extract_json_payload('{"n": 1e999}'))
+        self.assertFalse(
+            any(value == float("inf") for value in only_overflow.values()),
+            f"non-finite value escaped: {only_overflow!r}",
+        )
+
+    def test_large_but_finite_numeric_literal_still_parses(self):
+        result = extract_json_payload('{"n": 1e308}')
+        self.assertEqual(json.loads(result)["n"], 1e308)
+
 class TemplateConfigSchemaTestCase(unittest.TestCase):
     """Test TemplateConfigSchema template configuration validation."""
 

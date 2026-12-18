@@ -241,6 +241,52 @@ def test_core004_validate_remote_api_configuration_parity(monkeypatch):
     validate_remote_api_configuration()
 
 
+def test_worker_validation_uses_argv_server_not_installed_uwsgi_module():
+    """An installed-but-unused uwsgi module must not reinterpret Gunicorn argv.
+
+    ``python -m gunicorn -w 4`` used to fall through to "uwsgi module exists =>
+    uWSGI grammar": ``-w`` was ignored (the single-worker guard passed) and a
+    Gunicorn ``-p`` pidfile was read as a process count (spurious abort).
+    """
+    from utils.worker_validation import (
+        MultiWorkerConfigurationError,
+        detect_configured_worker_count,
+        enforce_single_worker,
+    )
+
+    installed_but_unused = object()
+    gunicorn_argv = ["C:/venv/Scripts/python.exe", "-m", "gunicorn", "-w", "4", "wsgi:app"]
+    assert (
+        detect_configured_worker_count(
+            environ={}, argv=gunicorn_argv, uwsgi_module=installed_but_unused
+        )
+        == 4
+    )
+    with pytest.raises(MultiWorkerConfigurationError):
+        enforce_single_worker(
+            environ={}, argv=gunicorn_argv, uwsgi_module=installed_but_unused
+        )
+
+    gunicorn_pidfile_argv = [
+        "C:/venv/Scripts/python.exe",
+        "-m",
+        "gunicorn",
+        "-p",
+        "12345",
+        "wsgi:app",
+    ]
+    assert (
+        detect_configured_worker_count(
+            environ={}, argv=gunicorn_pidfile_argv, uwsgi_module=installed_but_unused
+        )
+        == 1
+    )
+
+    # The explicit uWSGI executable/grammar keeps working without the module.
+    uwsgi_argv = ["/usr/bin/uwsgi", "--processes", "2", "--module", "wsgi:app"]
+    assert detect_configured_worker_count(environ={}, argv=uwsgi_argv, uwsgi_module=None) == 2
+
+
 # ---------------------------------------------------------------------------
 # CORE-007 & BE-001: Market cache variants, finite volume guards, FX rate lock
 # ---------------------------------------------------------------------------

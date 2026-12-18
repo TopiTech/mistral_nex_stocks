@@ -20,8 +20,22 @@ from services.realtime.utils import (
     websocket,
 )
 from utils.normalization import _finite_number, is_bool_like
+from utils.text_utils import sanitize_log_text
 
 logger = logging.getLogger(__name__)
+
+_MAX_UPSTREAM_LOG_TEXT = 200
+
+
+def _safe_upstream_log_text(value: Any, limit: int = _MAX_UPSTREAM_LOG_TEXT) -> str:
+    """Bound and sanitize remote-controlled text before it reaches a log sink.
+
+    WebSocket exception text and server close reasons are attacker/proxy
+    controlled: raw newlines or ANSI escapes could forge log lines or inject
+    terminal sequences. Strips C0/CRLF controls and caps the length.
+    """
+    text = sanitize_log_text(value).strip()
+    return text if len(text) <= limit else text[:limit] + "..."
 
 # A TV frame length token is a short decimal count. Python 3.11+ refuses
 # ``int()`` on digit strings longer than ~4300 characters, and a malformed
@@ -289,7 +303,7 @@ class TradingViewWSClient:
                         )
                     logger.debug(
                         "[TradingView WS] Realtime quote update for %s: price=%.2f, change=%.2f (source=tradingview)",
-                        symbol,
+                        _safe_upstream_log_text(symbol),
                         payload["price"],
                         payload["change"],
                     )
@@ -334,15 +348,16 @@ class TradingViewWSClient:
         else:
             self.connected = False
         err_str = str(err)
+        safe_err = _safe_upstream_log_text(err)
         if (
             "opcode=8" in err_str
             or "0x03e8" in err_str
             or "goodbye" in err_str.lower()
             or "1000" in err_str
         ):
-            _get_logger().info("TradingView WS clean close frame received: %s", err)
+            _get_logger().info("TradingView WS clean close frame received: %s", safe_err)
         else:
-            _get_logger().info("TradingView WS notice: %s", err)
+            _get_logger().info("TradingView WS notice: %s", safe_err)
 
     def _on_ws_close(self, ws: Any, close_status_code: Any, close_msg: Any) -> None:
         lifecycle_lock = getattr(self, "_lifecycle_lock", None)
@@ -351,7 +366,11 @@ class TradingViewWSClient:
                 self.connected = False
         else:
             self.connected = False
-        logger.info("TradingView WS closed (status=%s msg=%s)", close_status_code, close_msg)
+        logger.info(
+            "TradingView WS closed (status=%s msg=%s)",
+            _safe_upstream_log_text(close_status_code),
+            _safe_upstream_log_text(close_msg),
+        )
 
     def _run_ws(self, epoch: int) -> None:
         backoff = 1.0

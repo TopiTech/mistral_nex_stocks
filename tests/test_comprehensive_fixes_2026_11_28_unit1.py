@@ -318,6 +318,29 @@ def test_text_utils_sanitize_log_record_data_depth_bound() -> None:
     assert walk == "[max-depth]"
 
 
+def test_text_utils_sanitize_log_record_data_nonfinite_floats() -> None:
+    import json
+
+    from utils.text_utils import sanitize_log_record_data
+
+    sanitized = sanitize_log_record_data(
+        {
+            "nan": float("nan"),
+            "inf": float("inf"),
+            "neg_inf": float("-inf"),
+            "ok": 1.5,
+            "flag": True,
+        }
+    )
+    assert sanitized["nan"] is None
+    assert sanitized["inf"] is None
+    assert sanitized["neg_inf"] is None
+    assert sanitized["ok"] == 1.5
+    assert sanitized["flag"] is True
+    # The JSON log formatter must be able to emit a strict JSON document.
+    json.dumps(sanitized, allow_nan=False)
+
+
 def test_disk_cache_recovers_if_cache_dir_deleted_at_runtime(tmp_path: Path) -> None:
     from utils.disk_cache import StockDiskCache
 

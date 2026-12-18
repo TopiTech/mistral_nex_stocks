@@ -127,7 +127,7 @@ def test_n20_02_mistral_news_cache_key_includes_model():
     assert seen_keys, "expected the LLM bundle cache to be consulted"
     bundle_keys = [k for k in seen_keys if k.startswith("news_bundle_llm_")]
     assert bundle_keys, f"no bundle key recorded: {seen_keys}"
-    llm_hash = hashlib.sha256(b"ctx|ctx|").hexdigest()
+    llm_hash = hashlib.sha256(b"3:ctx|3:ctx|0:").hexdigest()
     assert bundle_keys[0] == f"news_bundle_llm_mistral_mistral-small-2603_{llm_hash}"
 
 
@@ -156,6 +156,47 @@ def test_n20_02_mistral_news_cache_key_changes_with_model():
         ):
             svc.get_synchronized_market_news("real-key", "", "", force_refresh=False)
         assert any(model in k for k in seen["keys"] if k.startswith("news_bundle_llm_"))
+
+
+def test_n20_02_news_cache_key_distinguishes_pipe_partitioned_contexts():
+    """Different context partitions must not share one LLM bundle cache key.
+
+    "A|B"/"C" and "A"/"B|C" concatenate identically under a plain "|" join, so
+    the old key served one market's summary for the other. The length-prefixed
+    encoding keeps the cache key injective.
+    """
+    from services import news_service
+
+    seen_keys: list[str] = []
+
+    def _fake_get_cached(key, fn, duration=0, valid_func=None):
+        seen_keys.append(key)
+        return {"us": "x", "jp": "y", "trends": "z"}
+
+    # Two US/JP context fetches per call: (US, JP) then (US, JP) again.
+    context_returns = iter(["A|B", "C", "A", "B|C"])
+
+    def _fake_context(cache_key, fn, ttl=0, neg_ttl=0, force=False):
+        return next(context_returns, "")
+
+    svc = news_service.NewsService()
+    with (
+        patch("services.news_service._determine_search_strategy", return_value="default"),
+        patch(
+            "services.news_service.get_cached_context_with_negative_cache",
+            side_effect=_fake_context,
+        ),
+        patch("services.news_service.collect_market_trending_titles", return_value=[]),
+        patch("services.news_service.get_cached", side_effect=_fake_get_cached),
+        patch("services.news_service.is_openai_provider", return_value=False),
+        patch("services.news_service.get_model_name", return_value="mistral-small-2603"),
+    ):
+        svc.get_synchronized_market_news("real-key", "", "", force_refresh=False)
+        svc.get_synchronized_market_news("real-key", "", "", force_refresh=False)
+
+    bundle_keys = [k for k in seen_keys if k.startswith("news_bundle_llm_")]
+    assert len(bundle_keys) == 2, f"expected two bundle lookups: {seen_keys}"
+    assert bundle_keys[0] != bundle_keys[1]
 
 
 def test_n20_03_alphavantage_note_is_sanitized_before_log(caplog):

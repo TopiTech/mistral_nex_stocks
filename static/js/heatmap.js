@@ -515,25 +515,34 @@ document.addEventListener("DOMContentLoaded", () => {
         { showToast: false },
       );
       if (!isCurrentRequest()) return;
+      const staleStocks =
+        data && data.stale && Array.isArray(data.stocks) ? data.stocks : [];
+      const renderingStale = Boolean(
+        data && data.fetching && staleStocks.length,
+      );
       if (data && data.fetching) {
         // バックエンドで非同期取得中。数秒待って再試行する。
         state.pollRetries = (state.pollRetries || 0) + 1;
         const maxRetries = 15; // 15 retries * 3000ms = 45 seconds total timeout
         if (state.pollRetries <= maxRetries) {
-          isPolling = true;
           const retryTimerId = setTimeout(() => {
             if (state.timeoutId !== retryTimerId || !isCurrentRequest()) return;
             state.timeoutId = null;
             loadHeatmap(true, requestGeneration);
           }, 3000);
           state.timeoutId = retryTimerId;
+          if (!renderingStale) {
+            // Nothing to draw yet: keep the loading state until fresh data.
+            isPolling = true;
+            return;
+          }
+        } else if (!renderingStale) {
+          showError(
+            "ヒートマップデータの取得に時間がかかっています。再度お試しください。",
+          );
+          setLoading(false);
           return;
         }
-        showError(
-          "ヒートマップデータの取得に時間がかかっています。再度お試しください。",
-        );
-        setLoading(false);
-        return;
       }
       const stocks = Array.isArray(data.stocks) ? data.stocks : [];
       // ヒートマップAPIの行はmarketを含まないことがある(後方互換のため
@@ -569,11 +578,23 @@ document.addEventListener("DOMContentLoaded", () => {
         renderHeatmap(normalized);
       }
       if (els.updateTime) {
-        els.updateTime.textContent = new Date().toLocaleTimeString("ja-JP", {
-          hour: "2-digit",
-          minute: "2-digit",
-          second: "2-digit",
-        });
+        const clock = (d) =>
+          d.toLocaleTimeString("ja-JP", {
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+          });
+        const updatedAtSec = Number(data && data.updated_at);
+        const hasUpdatedAt = Number.isFinite(updatedAtSec) && updatedAtSec > 0;
+        if (hasUpdatedAt) {
+          els.updateTime.textContent =
+            (data.stale ? "古いデータ " : "") +
+            clock(new Date(updatedAtSec * 1000));
+        } else if (renderingStale) {
+          els.updateTime.textContent = "古いデータ";
+        } else {
+          els.updateTime.textContent = clock(new Date());
+        }
       }
       if (els.count) els.count.textContent = normalized.length;
     } catch (err) {

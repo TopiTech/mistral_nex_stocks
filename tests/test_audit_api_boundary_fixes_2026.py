@@ -123,10 +123,19 @@ class TestDependencyAuditAndDocConsistency:
         assert "Python 3.12–3.14" not in readme
 
     def test_pylint_pinned_versions(self) -> None:
+        # Version-agnostic on purpose: Dependabot bumps pylint in pyproject.toml
+        # and requirements-lint.txt together, so the contract is that both files
+        # pin the SAME version, not one specific literal.
         pyproject = (ROOT_DIR / "pyproject.toml").read_text(encoding="utf-8")
-        assert '"pylint==4.1.5"' in pyproject
+        pyproject_match = re.search(r'"pylint==([^"]+)"', pyproject)
+        assert pyproject_match is not None, "pylint pin not found in pyproject.toml"
         req_lint = (ROOT_DIR / "requirements-lint.txt").read_text(encoding="utf-8")
-        assert "pylint==4.1.5" in req_lint
+        req_match = re.search(r"^pylint==(\S+)\s*$", req_lint, re.MULTILINE)
+        assert req_match is not None, "pylint pin not found in requirements-lint.txt"
+        assert req_match.group(1) == pyproject_match.group(1), (
+            "pylint version mismatch between pyproject.toml and requirements-lint.txt: "
+            f"{pyproject_match.group(1)} != {req_match.group(1)}"
+        )
 
     @pytest.mark.network
     def test_pip_audit_cleanliness(self) -> None:

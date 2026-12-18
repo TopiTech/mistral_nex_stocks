@@ -40,6 +40,14 @@ updates:
       time: "03:00"
       timezone: "Asia/Tokyo"
     open-pull-requests-limit: 5
+    # typescript-eslint / @typescript-eslint and the JS-based tooling here
+    # (tsconfig `module: none` + `outFile`, and the TS AST helpers in scripts/)
+    # rely on the TypeScript JS API, which TS 7 removed (Go-native compiler).
+    # Keep typescript on the 5.x/6.x JS-API line until those are migrated;
+    # Dependabot still bumps everything else in the group.
+    ignore:
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
     groups:
       npm-dependencies:
         patterns:

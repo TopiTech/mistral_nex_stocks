@@ -210,7 +210,9 @@ def _request_json_post(url, payload, headers, timeout=LANGSEARCH_TIMEOUT):
             if code is not None:
                 try:
                     code_int = int(code)
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, OverflowError):
+                    # json.loads("1e400") yields inf; it is an application-
+                    # level malformed code, not a transport failure.
                     code_int = None
                 if code_int is not None and code_int != 200:
                     msg = str(parsed.get("msg") or "LangSearch application-level error")

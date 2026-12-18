@@ -392,15 +392,19 @@ class StockDiskCache:
             # propagate (see comment above).
             try:
                 try:
-                    handle = self._process_lock_path.open("a+", encoding="utf-8")
+                    fd = os.open(
+                        str(self._process_lock_path), os.O_CREAT | os.O_RDWR, 0o600
+                    )
                 except FileNotFoundError:
                     self._cache_dir.mkdir(parents=True, exist_ok=True)
-                    handle = self._process_lock_path.open("a+", encoding="utf-8")
+                    fd = os.open(
+                        str(self._process_lock_path), os.O_CREAT | os.O_RDWR, 0o600
+                    )
             except OSError as exc:
                 raise DiskCacheLockTimeout(
                     f"Could not open disk cache lock file: {self._process_lock_path} ({exc})"
                 ) from exc
-            with handle:
+            with os.fdopen(fd, "a+", encoding="utf-8") as handle:
                 while True:
                     try:
                         fcntl_module.flock(

@@ -1907,7 +1907,7 @@ def call_openai_chat_with_tools(
     # raw ValueError/TypeError out of the agent loop.
     try:
         normalized_iterations = int(max_tool_iterations)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         normalized_iterations = 5
     max_tool_iterations = max(1, min(normalized_iterations, MAX_TOOL_ITERATIONS))
 
@@ -2321,7 +2321,7 @@ def get_openai_embeddings_batch(
 
     try:
         parsed_batch_size = int(batch_size)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         parsed_batch_size = 32
     effective_batch_size = max(1, parsed_batch_size)
 

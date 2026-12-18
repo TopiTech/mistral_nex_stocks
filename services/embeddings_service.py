@@ -243,7 +243,7 @@ def get_mistral_embeddings_batch(
             raw_status_code = getattr(exc, "status_code", 0)
             try:
                 status_code = int(raw_status_code) if not isinstance(raw_status_code, bool) else 0
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 status_code = 0
             response_obj = _extract_error_response(exc)
             if status_code <= 0:
@@ -252,7 +252,7 @@ def get_mistral_embeddings_batch(
                     status_code = (
                         int(raw_response_status) if not isinstance(raw_response_status, bool) else 0
                     )
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     status_code = 0
             logger.warning(
                 "Mistral batch embeddings API call failed items=%d error_type=%s status=%s",

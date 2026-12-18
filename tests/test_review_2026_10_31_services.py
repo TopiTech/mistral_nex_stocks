@@ -419,6 +419,46 @@ def test_svc08_malformed_max_tool_iterations_normalized(bad_iterations):
     assert 1 <= mock_chat.call_count <= 8
 
 
+@pytest.mark.parametrize("bad_iterations", [float("inf"), float("-inf")])
+def test_svc08_nonfinite_max_tool_iterations_normalized(bad_iterations):
+    """Non-finite float iteration limits must not escape as OverflowError."""
+    final = {"choices": [{"message": {"content": "nonfinite-normalized-ok"}}]}
+    with patch(
+        "services.openai_service.call_openai_chat", return_value=final
+    ) as mock_chat:
+        result = call_openai_chat_with_tools(
+            "sk-test",
+            [{"role": "user", "content": "svc08-nonfinite"}],
+            max_tool_iterations=bad_iterations,
+        )
+
+    assert result["choices"][0]["message"]["content"] == "nonfinite-normalized-ok"
+    assert "error" not in result
+    assert mock_chat.call_count == 1
+
+
+@pytest.mark.parametrize("bad_iterations", [float("inf"), float("-inf")])
+def test_svc08_mistral_nonfinite_max_tool_iterations_normalized(bad_iterations):
+    """The Mistral twin normalizes the same non-finite boundary."""
+    with (
+        patch("services.ai_service.is_preview_api_key", return_value=False),
+        patch("services.ai_service.is_openai_provider", return_value=False),
+        patch(
+            "services.ai_service.call_mistral_chat",
+            return_value={"choices": [{"message": {"content": "nonfinite-ok"}}]},
+        ) as mock_chat,
+    ):
+        result = call_mistral_chat_with_tools(
+            "mistral-real-key-123",
+            [{"role": "user", "content": "svc08-mistral-nonfinite"}],
+            max_tool_iterations=bad_iterations,
+        )
+
+    assert result["choices"][0]["message"]["content"] == "nonfinite-ok"
+    assert "error" not in result
+    assert mock_chat.call_count == 1
+
+
 # ---------------------------------------------------------------------------
 # SVC-09 — a 200 with a non-JSON / non-dict body must return the typed 502.
 # Circuit accounting: deliberately NO failure is recorded — the pre-existing

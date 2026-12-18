@@ -75,6 +75,59 @@ def test_batch_embedding_failure_redacts_provider_diagnostics(caplog):
     assert "status=503" in caplog.text
 
 
+@pytest.mark.parametrize("bad_status", [float("inf"), float("-inf"), float("nan"), 10**400])
+def test_batch_embedding_nonfinite_status_does_not_escape(bad_status):
+    """A provider exception's malformed status must not break error handling.
+
+    ``int(float("inf"))`` raises ``OverflowError``; a huge integer such as
+    ``10**400`` is already an integer and simply is not an HTTP status. Both
+    must stay non-throwing so a malformed status degrades to unknown.
+    """
+
+    class ProviderError(RuntimeError):
+        status_code = bad_status
+
+    mock_client = MagicMock()
+    mock_client.embeddings.create.side_effect = ProviderError("provider failure")
+    _EMBEDDINGS_CACHE.clear()
+
+    with (
+        patch("services.embeddings_service._get_client", return_value=mock_client),
+        patch("app_state.app_state.market.is_circuit_open", return_value=False),
+        patch("app_state.app_state.market.report_circuit_result"),
+    ):
+        result = get_mistral_embeddings_batch(
+            [f"unique nonfinite status {bad_status!r}"], "test-key"
+        )
+
+    assert result == [None]
+
+
+@pytest.mark.parametrize("bad_status", [float("inf"), float("-inf"), float("nan"), 10**400])
+def test_batch_embedding_nonfinite_response_status_does_not_escape(bad_status):
+    """The response-attached status is normalized with the same boundary."""
+
+    class ProviderError(RuntimeError):
+        status_code = 0
+
+    mock_client = MagicMock()
+    exc = ProviderError("provider failure")
+    exc.response = type("Response", (), {"status_code": bad_status})()
+    mock_client.embeddings.create.side_effect = exc
+    _EMBEDDINGS_CACHE.clear()
+
+    with (
+        patch("services.embeddings_service._get_client", return_value=mock_client),
+        patch("app_state.app_state.market.is_circuit_open", return_value=False),
+        patch("app_state.app_state.market.report_circuit_result"),
+    ):
+        result = get_mistral_embeddings_batch(
+            [f"unique nonfinite response status {bad_status!r}"], "test-key"
+        )
+
+    assert result == [None]
+
+
 @patch("services.embeddings_service.get_mistral_embeddings_batch")
 @patch("services.embeddings_service.get_mistral_embedding")
 def test_rank_news_by_semantic_relevance(mock_get_emb, mock_get_emb_batch):

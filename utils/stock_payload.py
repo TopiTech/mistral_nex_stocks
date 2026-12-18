@@ -1475,7 +1475,7 @@ def error_response(
     if error_code is not None:
         try:
             ec_int = int(error_code)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             if isinstance(error_code, str):
                 member = ErrorCode.__members__.get(error_code.strip())
                 if member is not None:

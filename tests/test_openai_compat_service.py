@@ -872,6 +872,30 @@ def test_get_openai_embeddings_batch_all_empty():
     assert results == [None, None, None]
 
 
+@pytest.mark.parametrize("bad_batch_size", [float("inf"), float("-inf")])
+def test_get_openai_embeddings_batch_nonfinite_batch_size_falls_back(bad_batch_size):
+    """Non-finite batch sizes must default to 32 instead of raising."""
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {
+        "data": [
+            {"index": 0, "embedding": [0.1, 0.2]},
+            {"index": 1, "embedding": [0.3, 0.4]},
+        ]
+    }
+
+    with patch("httpx.Client.post", return_value=mock_resp) as mock_post:
+        vectors = get_openai_embeddings_batch(
+            texts=["First document", "Second document"],
+            api_key="sk-test",
+            batch_size=bad_batch_size,
+        )
+
+    assert vectors == [[0.1, 0.2], [0.3, 0.4]]
+    assert mock_post.call_count == 1
+    assert len(mock_post.call_args.kwargs["json"]["input"]) == 2
+
+
 def test_call_openai_chat_malformed_message_shape_does_not_crash():
     """A 200 body whose message is not an object must not raise AttributeError."""
     from services import openai_service

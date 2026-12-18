@@ -341,7 +341,7 @@ class AIState:
             exponential_backoff = min(2.0**self.mistral_429_streak, 120.0)
             try:
                 retry_after = max(0.0, float(retry_after_sec or 0.0))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 retry_after = 0.0
             backoff = min(max(exponential_backoff, retry_after), 300.0)
             # Monotonic window (M1, 2026-11-07 review): a concurrent 429

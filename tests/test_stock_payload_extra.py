@@ -662,6 +662,21 @@ class TestErrorResponse(unittest.TestCase):
             # The sensitive pattern (api_key=...) should be redacted
             self.assertNotIn("sk-1234567890abcdef", data.get("details", {}).get("msg", ""))
 
+    def test_error_response_nonfinite_error_code_degrades_to_unknown(self):
+        """error_response must never raise while handling a bad error code."""
+        with _flask_app.app_context():
+            resp, status = error_response(float("inf"), status_code=400)
+            data = resp.get_json()
+            self.assertEqual(status, 400)
+            self.assertEqual(data["error_code"], 9999)
+            self.assertEqual(data["code"], "inf")
+
+            resp, status = error_response(float("-inf"), status_code=500)
+            data = resp.get_json()
+            self.assertEqual(status, 500)
+            self.assertEqual(data["error_code"], 9999)
+            self.assertEqual(data["code"], "-inf")
+
 
 if __name__ == "__main__":
     unittest.main()

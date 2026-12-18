@@ -69,6 +69,15 @@ class MistralRateLimitingTestCase(unittest.TestCase):
         self.assertGreaterEqual(backoff, 200.0)
         self.assertGreaterEqual(app_state.ai.mistral_next_allowed_ts, before + 200)
 
+    def test_retry_after_too_large_for_float_does_not_escape(self):
+        """A huge integer Retry-After must fall back to the exponential backoff."""
+        app_state.ai.mistral_429_streak = 0
+        before = time.time()
+        backoff = app_state.ai.mark_mistral_429(retry_after_sec=10**400)
+        self.assertGreaterEqual(backoff, 2.0)
+        self.assertLessEqual(backoff, 300.0)
+        self.assertGreaterEqual(app_state.ai.mistral_next_allowed_ts, before + backoff - 0.1)
+
     def test_call_slot_jitter_does_not_undercut_retry_after(self):
         from services import ai_service
 

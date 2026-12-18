@@ -122,7 +122,7 @@ def _extract_tavily_status_code(exc: BaseException | None) -> int | None:
         status = getattr(exc, "status_code", None)
     try:
         return int(status) if status is not None and not isinstance(status, bool) else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -201,7 +201,13 @@ def _tavily_request_retryable(exc: BaseException) -> bool:
         # tavily-python exposes the HTTP status directly on TavilyError.
         status = getattr(exc, "status_code", None)
     if status is not None and not isinstance(status, bool):
-        return status in (500, 502, 503, 504)
+        if isinstance(status, int):
+            return status in (500, 502, 503, 504)
+        try:
+            parsed_status = int(status)
+        except (TypeError, ValueError, OverflowError):
+            parsed_status = None
+        return parsed_status in (500, 502, 503, 504)
     if _is_tavily_sdk_exception(exc, _TAVILY_SDK_FATAL_NAMES):
         return False
     if _is_tavily_sdk_exception(exc, _TAVILY_SDK_TIMEOUT_NAMES):

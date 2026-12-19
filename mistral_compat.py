@@ -109,7 +109,10 @@ def _fallback_sdk_error_response(*args, **kwargs):
     and works even when ``requests`` is unavailable.
     """
     status_code = kwargs.get("status_code", 0)
-    response = (args[1] if len(args) > 1 else None) or kwargs.get("response")
+    # Explicit None checks: response objects may define __bool__ (requests.
+    # Response is falsy for 4xx/5xx), so ``or`` would silently discard the
+    # very error response this fallback exists to carry.
+    response = args[1] if len(args) > 1 and args[1] is not None else kwargs.get("response")
     if response is not None:
         return response, status_code
     try:

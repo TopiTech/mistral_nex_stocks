@@ -19,19 +19,19 @@ logger = logging.getLogger(__name__)
 def _vernal_equinox_day(year: int) -> int:
     """Calculate Vernal Equinox Day (春分の日) day of month for Japan."""
     if year <= 1979:
-        return int(20.8357 + 0.242194 * (year - 1980) - int((year - 1980) / 4))
+        return int(20.8357 + 0.242194 * (year - 1980) - math.floor((year - 1980) / 4))
     if year <= 2099:
-        return int(20.8431 + 0.242194 * (year - 1980) - int((year - 1980) / 4))
-    return int(21.8510 + 0.242194 * (year - 1980) - int((year - 1980) / 4))
+        return int(20.8431 + 0.242194 * (year - 1980) - math.floor((year - 1980) / 4))
+    return int(21.8510 + 0.242194 * (year - 1980) - math.floor((year - 1980) / 4))
 
 
 def _autumnal_equinox_day(year: int) -> int:
     """Calculate Autumnal Equinox Day (秋分の日) day of month for Japan."""
     if year <= 1979:
-        return int(23.2588 + 0.242194 * (year - 1980) - int((year - 1980) / 4))
+        return int(23.2588 + 0.242194 * (year - 1980) - math.floor((year - 1980) / 4))
     if year <= 2099:
-        return int(23.2488 + 0.242194 * (year - 1980) - int((year - 1980) / 4))
-    return int(24.2488 + 0.242194 * (year - 1980) - int((year - 1980) / 4))
+        return int(23.2488 + 0.242194 * (year - 1980) - math.floor((year - 1980) / 4))
+    return int(24.2488 + 0.242194 * (year - 1980) - math.floor((year - 1980) / 4))
 
 
 def _get_nth_weekday_of_month(year: int, month: int, weekday: int, n: int) -> int:

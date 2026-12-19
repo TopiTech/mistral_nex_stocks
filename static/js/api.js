@@ -204,7 +204,7 @@ async function apiFetch(url, options = {}, behaviors = {}) {
   }
   let data;
   try {
-    data = await response.json();
+    data = await readJsonWithTimeout(response);
   } catch (error) {
     const classified = classifyAPIError(error, undefined, url);
     $logger.error(
@@ -695,7 +695,6 @@ const LIVE_QUOTE_FIELDS = [
   "low",
   "open",
   "is_realtime",
-  "__live_update",
   "snapshot_ts_ms",
 ];
 
@@ -748,6 +747,13 @@ function mergeStocksWithExistingHistory(
             mergedEntry[field] = prev[field];
           }
         }
+      }
+      // The live marker is not a quote. It was copied by the spread above and
+      // then kept forever, making hasFreshSparklineData() permanently true
+      // even after the stream died. A full snapshot that is not itself live
+      // resets it; the next live delta sets it again.
+      if (!s.__live_update) {
+        delete mergedEntry.__live_update;
       }
       rowMap.set(s.symbol, mergedEntry);
     });

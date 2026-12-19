@@ -46,6 +46,16 @@ def test_worker_parser_treats_short_p_as_uwsgi_only():
     )
 
 
+def test_gunicorn_access_log_uses_remote_addr_without_query_string():
+    """Access logs must identify the caller even without an X-Forwarded-For header."""
+    config = _load_gunicorn_config()
+    fmt = config.access_log_format
+    assert "%(h)s" in fmt
+    assert "%(U)s" in fmt  # path without the query string (may carry tokens)
+    assert "%(q)s" not in fmt
+    assert "x-forwarded-for" not in fmt.lower()
+
+
 def test_worker_guard_rejects_uwsgi_ini_processes_and_cheaper_mode():
     """uWSGI native options cannot bypass the one-process deployment rule."""
     with pytest.raises(MultiWorkerConfigurationError, match="workers=2"):

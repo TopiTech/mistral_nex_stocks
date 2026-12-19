@@ -2323,7 +2323,7 @@ def get_openai_embeddings_batch(
         parsed_batch_size = int(batch_size)
     except (TypeError, ValueError, OverflowError):
         parsed_batch_size = 32
-    effective_batch_size = max(1, parsed_batch_size)
+    effective_batch_size = max(1, min(parsed_batch_size, 128))
 
     for i in range(0, len(valid_items), effective_batch_size):
         chunk = valid_items[i : i + effective_batch_size]

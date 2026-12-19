@@ -677,7 +677,21 @@ function stockRenderHash(stock) {
     chartData.length > 0 ? chartData[chartData.length - 1] : null;
   const lastChartTs =
     lastPoint && typeof lastPoint === "object" ? (lastPoint.x ?? "") : "";
-  return `${stock.price}|${stock.change}|${stock.change_percent}|${stock.shares}|${stock.avg_price}|${lastChartTs}|${stock.volume}|${stock.high}|${stock.low}|${stock.pts_price}`;
+  // Cover the whole series, not only its last timestamp: a corrected history
+  // or a lightweight payload swap can change values while the last x and the
+  // quote fields stay identical, which used to suppress the redraw entirely.
+  // Accept the same point shapes and precedence (numeric, then price, then c)
+  // as drawSparkline(); malformed points contribute nothing so a broken
+  // payload stays equivalent to an empty one.
+  let validChartPoints = 0;
+  let chartChecksum = 0;
+  for (const point of chartData) {
+    const raw = typeof point === "number" ? point : (point?.price ?? point?.c);
+    if (typeof raw !== "number" || !Number.isFinite(raw)) continue;
+    validChartPoints += 1;
+    chartChecksum = (chartChecksum * 31 + raw) | 0;
+  }
+  return `${stock.price}|${stock.change}|${stock.change_percent}|${stock.shares}|${stock.avg_price}|${lastChartTs}|${stock.volume}|${stock.high}|${stock.low}|${stock.pts_price}|${validChartPoints}:${chartChecksum}|${stock.name ?? ""}`;
 }
 
 /**
@@ -992,6 +1006,48 @@ function fetchWithTimeout(
       throw error;
     })
     .finally(cleanup);
+}
+
+/**
+ * Read a JSON body under a bounded wait and release the stream on timeout.
+ *
+ * fetchWithTimeout stops its timer when the headers arrive (so streaming
+ * bodies are not cut off), which left ordinary JSON responses able to wait
+ * forever on a stalled body. This bounds that phase and cancels the body so
+ * the connection is not leaked.
+ * @param {Response} response
+ * @param {number} [timeoutMs]
+ * @returns {Promise<any>}
+ */
+async function readJsonWithTimeout(
+  response,
+  timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+) {
+  if (!timeoutMs || timeoutMs <= 0) return response.json();
+  let timeoutId;
+  const timeoutPromise = new Promise((_, reject) => {
+    timeoutId = setTimeout(() => {
+      const timeoutError = new Error(
+        "レスポンス本文の読み取りがタイムアウトしました",
+      );
+      timeoutError.name = "TimeoutError";
+      reject(timeoutError);
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([response.json(), timeoutPromise]);
+  } catch (error) {
+    if (error?.name === "TimeoutError") {
+      try {
+        await response.body?.cancel();
+      } catch {
+        // The stream is already released or not cancellable; nothing to do.
+      }
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeoutId);
+  }
 }
 
 /** Read the CSRF token from the <meta name="csrf-token"> tag. */

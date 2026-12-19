@@ -343,6 +343,15 @@ analyze_result_fingerprints: TTLCache[str, str] = TTLCache(
     maxsize=256, ttl=ANALYZE_RESULT_CACHE_TTL
 )
 
+# Tombstones for finished request tokens. The result caches expire after
+# 180s; without a longer-lived completion record a reused token became
+# indistinguishable from an unknown one, so _is_polling_token_inflight()
+# conservatively skipped the endpoint quota and the handler could start a
+# brand-new paid generation indefinitely. Bounded and TTL'd like the caches.
+COMPLETED_TOKEN_TTL = 3600.0
+chat_completed_tokens: TTLCache[str, bool] = TTLCache(maxsize=512, ttl=COMPLETED_TOKEN_TTL)
+analyze_completed_tokens: TTLCache[str, bool] = TTLCache(maxsize=512, ttl=COMPLETED_TOKEN_TTL)
+
 # Completed-chat result cache so that a re-poll (after the request thread
 # returned {"fetching": True} on the first call) can return the already-finished
 # reply instead of silently dropping it. Keyed by inflight_key.
@@ -884,6 +893,7 @@ def api_chat():
                                 cached_result_val,
                                 result_holder["error"],
                             )
+                            chat_completed_tokens[inflight_key] = True
                             chat_result_fingerprints[inflight_key] = result_holder.get(
                                 "fingerprint", ""
                             )
@@ -1189,6 +1199,7 @@ def _stream_chat_response(
                 cached_final_result,
                 final_error,
             )
+            chat_completed_tokens[inflight_key] = True
             chat_result_persisted[inflight_key] = persisted_history
             if result_holder is not None:
                 chat_result_fingerprints[inflight_key] = result_holder.get(
@@ -2428,6 +2439,7 @@ def api_analyze_v2():
                         result_holder["result"],
                         result_holder["error"],
                     )
+                    analyze_completed_tokens[inflight_key] = True
                     analyze_result_fingerprints[inflight_key] = result_holder.get(
                         "fingerprint", ""
                     )

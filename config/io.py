@@ -53,6 +53,21 @@ def _is_same_path(path_a: Any, path_b: Any) -> bool:
         return path_a == path_b
 
 
+def _sleep_releasing_config_lock(seconds: float) -> None:
+    """Sleep without holding the process-wide config lock.
+
+    DATA-8: readers only need ``_CONFIG_LOCK`` around the cache critical
+    section. Keeping it while waiting for a peer process' file lock stalls
+    every config read in this process for the whole retry budget, so the lock
+    is dropped for the duration of the sleep and re-acquired afterwards.
+    """
+    config_store._CONFIG_LOCK.release()
+    try:
+        time.sleep(seconds)
+    finally:
+        config_store._CONFIG_LOCK.acquire()
+
+
 def _sync_legacy_preferences_into_runtime(action: str) -> None:
     """Seed non-secret preferences from the legacy config and remove it.
 
@@ -337,7 +352,7 @@ def load_config() -> dict[str, Any]:
                             except OSError:
                                 if _attempt == 19:
                                     break
-                                time.sleep(0.05 * (_attempt + 1))
+                                _sleep_releasing_config_lock(0.05 * (_attempt + 1))
                         if not locked:
                             raise OSError("config read lock busy")
                         if os.fstat(fd).st_size < 1:
@@ -402,7 +417,7 @@ def load_config() -> dict[str, Any]:
                                     raise
                                 if _attempt == 19:
                                     break
-                                time.sleep(0.05 * (_attempt + 1))
+                                _sleep_releasing_config_lock(0.05 * (_attempt + 1))
                         if not locked:
                             raise OSError("config read lock busy")
                         with open(config_store.CONFIG_FILE, "r", encoding="utf-8") as f:
@@ -452,7 +467,7 @@ def load_config() -> dict[str, Any]:
                             raise
                         last_err = read_exc
                         if attempt < 2:
-                            time.sleep(0.05)
+                            _sleep_releasing_config_lock(0.05)
                 if data is None and last_err is not None:
                     raise last_err
 
@@ -574,7 +589,15 @@ def save_config(
         # 保存直前にプロセス内キャッシュを無効化し、次回 load_config で最新を読む
         config_store._CONFIG_CACHE["data"] = None
         config_store._CONFIG_CACHE["key"] = None
-        transient_fallback = isinstance(cfg, _TransientDefaultConfig)
+        # A caller may have copied the transient-defaults result into a plain
+        # dict (``dict(cfg)`` / JSON round-trip), losing the marker type while
+        # keeping its values. The process-wide flag is the remaining signal
+        # that this payload may be defaults from a failed read, so protected
+        # keys and credentials are still merged from disk in that case.
+        transient_fallback = (
+            isinstance(cfg, _TransientDefaultConfig)
+            or config_store._CONFIG_TRANSIENT_READ_FAILED
+        )
         data = dict(cfg)
         for k, v in config_store.DEFAULT_CONFIG.items():
             data.setdefault(k, copy.deepcopy(v))

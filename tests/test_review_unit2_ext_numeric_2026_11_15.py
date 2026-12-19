@@ -352,6 +352,7 @@ def test_screener_rows_reject_infinity_and_cancel_stale_revert_timer():
 (async () => {
   const screenerSrc = readRel("static/js/screener.js");
   const renderRowsBlock = extractNamedBlock(screenerSrc, "function renderTableRows(stocks, requestGeneration)");
+  const clearRevertBlock = extractNamedBlock(screenerSrc, "function clearPendingScreenerRevertTimers()");
   const screenerTbody = makeElement("tbody");
   const screenerTimers = createFakeTimers();
   let screenerFetchCount = 0;
@@ -384,7 +385,14 @@ def test_screener_rows_reject_infinity_and_cancel_stale_revert_timer():
     showToast: () => {},
     encodeURIComponent,
   };
-  vm.runInNewContext(renderRowsBlock + "; this.renderTableRows = renderTableRows;", screenerCtx);
+  vm.runInNewContext(
+    "const pendingScreenerRevertTimers = new Set();\n" +
+      clearRevertBlock +
+      "\n" +
+      renderRowsBlock +
+      "; this.renderTableRows = renderTableRows;",
+    screenerCtx,
+  );
   screenerCtx.renderTableRows(
     [
       { symbol: "INF", market: "us", name: "Inf", price: 10, change_percent: Infinity },

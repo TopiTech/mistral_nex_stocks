@@ -84,8 +84,11 @@ loglevel = "info"
 accesslog = "-"  # stdout
 errorlog = "-"  # stderr
 # Do not log query strings or Referer headers. Remote SSE authentication may
-# carry the admin token in the query string because EventSource cannot set headers.
-access_log_format = '%({x-forwarded-for}i)s %(l)s %(u)s [%(t)s] "%(m)s %(U)s %(H)s" %(s)s %(b)s'
+# carry the admin token in the query string because EventSource cannot set
+# headers. ``%(h)s`` is the peer address (the client IP once ProxyFix has
+# rewritten it in proxy mode); logging only the X-Forwarded-For header left
+# every line starting with "-" in the default direct-loopback deployment.
+access_log_format = '%(h)s %(l)s %(u)s [%(t)s] "%(m)s %(U)s %(H)s" %(s)s %(b)s'
 
 
 def on_starting(server):

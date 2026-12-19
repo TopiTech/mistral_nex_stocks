@@ -142,6 +142,17 @@ def test_transient_config_read_failure_protects_master_key_and_existing_secrets(
     assert on_disk["mns_master_key"] == real_payload["mns_master_key"]
     assert on_disk["api_credentials"] == real_payload["api_credentials"]
 
+    # 4. A plain-dict copy loses the marker type; the transient flag must
+    #    still stop an empty api_credentials dict from erasing stored secrets.
+    monkeypatch.setattr(config_store, "_CONFIG_TRANSIENT_READ_FAILED", True)
+    copied_cfg = dict(fallback_cfg)
+    copied_cfg["mistral_model"] = "review-model-not-a-default"
+    config_io.save_config(copied_cfg, create_backup=False)
+    on_disk = json.loads(cfg_file.read_text(encoding="utf-8"))
+    assert on_disk["mistral_model"] == "review-model-not-a-default"
+    assert on_disk["mns_master_key"] == real_payload["mns_master_key"]
+    assert on_disk["api_credentials"] == real_payload["api_credentials"]
+
 
 def test_cfg02_load_config_sweeps_only_on_cache_miss_and_tracks_legacy_removal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

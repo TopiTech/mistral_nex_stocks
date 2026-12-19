@@ -193,6 +193,47 @@ process.on("exit", (code) => {
   ctx._storePrefetchedHistory("valid_key", populated.formattedData, populated.ohlcData);
   assert.strictEqual(prefetchCache.has("valid_key"), true);
 
+  // A prefetch completing after a purge must not repopulate the cleared cache.
+  const purgeWrapper = makeEl("div", "stock-wrapper");
+  purgeWrapper.dataset.stockKey = "us:PURGE";
+  purgeWrapper.dataset.market = "us";
+  purgeWrapper.__stockData = { symbol: "PURGE", market: "us" };
+  let resolvePrefetch = null;
+  ctx.fetchStockHistoryPayload = () =>
+    new Promise((resolve) => {
+      resolvePrefetch = resolve;
+    });
+  ctx.prefetchStockHistory(purgeWrapper, "3mo", "1d");
+  const purgeKey = ctx.getHistoryPrefetchKey("us:PURGE", "3mo", "1d");
+  ctx.purgeStockKeyCaches("us:PURGE");
+  resolvePrefetch({ formattedData: populated.formattedData, ohlcData: populated.ohlcData });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.strictEqual(
+    prefetchCache.has(purgeKey),
+    false,
+    "purge must win over an in-flight prefetch completion",
+  );
+
+  // A stalled JSON body must time out and release the stream instead of
+  // leaving the caller (and its loading state) pending forever.
+  let stalledBodyCancelled = false;
+  const stalledResponse = {
+    json: () => new Promise(() => {}),
+    body: {
+      cancel: async () => {
+        stalledBodyCancelled = true;
+      },
+    },
+  };
+  let bodyTimedOut = false;
+  try {
+    await ctx.readJsonWithTimeout(stalledResponse, 20);
+  } catch (err) {
+    bodyTimedOut = err?.name === "TimeoutError";
+  }
+  assert.strictEqual(bodyTimedOut, true, "stalled body must time out");
+  assert.strictEqual(stalledBodyCancelled, true, "stalled body must be cancelled");
+
   // ISS-14: drawChart (heikin_ashi) + live tick recalculation in updateChartLastPoint
   ctx.setChartPref("us:AAPL", "type", "heikin_ashi");
   const wrapper = makeEl("div", "stock-wrapper");

@@ -4,6 +4,7 @@ import socketserver
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -23,6 +24,28 @@ class HealthHandler(http.server.BaseHTTPRequestHandler):
         else:
             self.send_response(404)
             self.end_headers()
+
+    def log_message(self, format, *args):
+        return
+
+
+class TrickleHealthHandler(http.server.BaseHTTPRequestHandler):
+    """Send a valid health body one byte at a time to defeat per-op timeouts."""
+
+    body = b'{"ok":true,"app":"Mistral NeX Stocks","ready":true}'
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(self.body)))
+        self.end_headers()
+        try:
+            for byte in self.body:
+                self.wfile.write(bytes([byte]))
+                self.wfile.flush()
+                time.sleep(0.25)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def log_message(self, format, *args):
         return
@@ -97,6 +120,26 @@ class NativeHostStartBackendTestCase(unittest.TestCase):
                 server.shutdown()
                 thread.join(timeout=1)
                 server.server_close()
+
+    def test_is_backend_healthy_once_enforces_wall_clock_deadline(self):
+        """A trickling listener must not hold the check past its total budget."""
+        server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), TrickleHealthHandler)
+        server.daemon_threads = True
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with patch.object(start_backend, "get_backend_port", return_value=port):
+                started = time.monotonic()
+                healthy = start_backend.is_backend_healthy_once(timeout_sec=1.0)
+                elapsed = time.monotonic() - started
+            self.assertFalse(healthy)
+            # The full body would take ~11.5s to trickle in.
+            self.assertLess(elapsed, 4.0)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
     def test_start_spawns_backend_when_port_is_free(self):
         fake_proc = MagicMock()

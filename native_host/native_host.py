@@ -414,12 +414,23 @@ def _ledger_write(fd: int, payload: dict) -> None:
     os.ftruncate(fd, len(data))
 
 
-def _sliding_window_allow(bucket: str, timestamps: list, max_events: int, window: float) -> bool:
+def _sliding_window_allow(
+    bucket: str,
+    timestamps: list,
+    max_events: int,
+    window: float,
+    *,
+    fail_closed_on_lock_timeout: bool = False,
+) -> bool:
     """Record one event in *bucket* if the window still has room.
 
     The in-memory list is the in-process view, the ledger the cross-process
     one. Both are pruned to the same cutoff and merged, so a burst spread over
     several short-lived host processes is still counted once.
+
+    ``fail_closed_on_lock_timeout`` is for buckets that disclose secrets: the
+    in-process view is empty in every fresh host process, so falling open on a
+    ledger lock timeout would grant the full budget per process.
     """
     global _rate_limit_ledger_disabled
     with _rate_limit_lock:
@@ -478,6 +489,11 @@ def _sliding_window_allow(bucket: str, timestamps: list, max_events: int, window
                     )
             else:
                 logger.warning("Rate-limit ledger lock timed out; using the in-process window only")
+                if fail_closed_on_lock_timeout:
+                    # Secret-disclosing buckets must not fall open: a fresh
+                    # host process has an empty in-process window, so it would
+                    # otherwise get the whole budget on every lock timeout.
+                    return False
         merged = sorted(set(merged))
         allowed = len(merged) < max_events
         if allowed:
@@ -532,6 +548,7 @@ def _check_token_action_rate_limit():
         _token_action_timestamps,
         _NATIVE_TOKEN_ACTION_MAX,
         _NATIVE_TOKEN_ACTION_WINDOW,
+        fail_closed_on_lock_timeout=True,
     )
 
 
@@ -845,10 +862,28 @@ def _get_posix_ancestor_process_names(
 
 _WINDOWS_AUTHORIZED_BROWSER_PROCESSES = frozenset({"chrome.exe", "msedge.exe", "brave.exe"})
 
-_WINDOWS_BROWSER_PATH_SUFFIXES = {
-    "chrome.exe": ("google", "chrome", "application", "chrome.exe"),
-    "msedge.exe": ("microsoft", "edge", "application", "msedge.exe"),
-    "brave.exe": ("bravesoftware", "brave-browser", "application", "brave.exe"),
+_WINDOWS_BROWSER_PATH_SUFFIXES: dict[str, tuple[tuple[str, ...], ...]] = {
+    # Every supported Chrome/Edge/Brave channel under an OS-owned install root.
+    # Exact stable-only layouts rejected Beta/Dev/Canary/SxS users even though
+    # the Authenticode publisher check below already establishes trust.
+    "chrome.exe": (
+        ("google", "chrome", "application", "chrome.exe"),
+        ("google", "chrome beta", "application", "chrome.exe"),
+        ("google", "chrome dev", "application", "chrome.exe"),
+        ("google", "chrome sxs", "application", "chrome.exe"),
+    ),
+    "msedge.exe": (
+        ("microsoft", "edge", "application", "msedge.exe"),
+        ("microsoft", "edge beta", "application", "msedge.exe"),
+        ("microsoft", "edge dev", "application", "msedge.exe"),
+        ("microsoft", "edge canary", "application", "msedge.exe"),
+    ),
+    "brave.exe": (
+        ("bravesoftware", "brave-browser", "application", "brave.exe"),
+        ("bravesoftware", "brave-browser-beta", "application", "brave.exe"),
+        ("bravesoftware", "brave-browser-dev", "application", "brave.exe"),
+        ("bravesoftware", "brave-browser-nightly", "application", "brave.exe"),
+    ),
 }
 
 _WINDOWS_BROWSER_PUBLISHERS = {
@@ -1413,15 +1448,16 @@ def _get_windows_browser_install_roots() -> tuple[str, ...]:
 def _is_windows_authorized_browser_process(image_path: str | None, image_name: str) -> bool:
     """Verify a Chrome or Edge ancestor's canonical location and publisher signature."""
     normalized_name = image_name.lower()
-    expected_suffix = _WINDOWS_BROWSER_PATH_SUFFIXES.get(normalized_name)
+    expected_suffixes = _WINDOWS_BROWSER_PATH_SUFFIXES.get(normalized_name)
     expected_publisher = _WINDOWS_BROWSER_PUBLISHERS.get(normalized_name)
-    if not image_path or not expected_suffix or not expected_publisher:
+    if not image_path or not expected_suffixes or not expected_publisher:
         return False
 
     normalized_path = ntpath.normcase(ntpath.normpath(image_path))
     if not any(
-        normalized_path == ntpath.normcase(ntpath.join(root, *expected_suffix))
+        normalized_path == ntpath.normcase(ntpath.join(root, *suffix))
         for root in _get_windows_browser_install_roots()
+        for suffix in expected_suffixes
     ):
         return False
 
@@ -1670,6 +1706,20 @@ def _require_valid_extension_id(req):
     return validated_id
 
 
+def _decode_native_payload(raw: str) -> Any:
+    """Decode one frame payload, mapping JSON ``null`` to SKIP_FRAME.
+
+    ``read_message`` uses ``None`` as its clean-EOF sentinel, so a legitimate
+    ``null`` frame must not be reported as a closed connection (main() would
+    exit without answering).
+    """
+    decoded = json.loads(raw)
+    if decoded is None:
+        logger.warning("Native message payload was JSON null; skipping frame")
+        return SKIP_FRAME
+    return decoded
+
+
 def read_message():
     """Read a native message from stdin.
 
@@ -1680,6 +1730,7 @@ def read_message():
     payload_str_buf: list[str] = []
     payload = bytearray()
     payload_length = 0
+    frame_consumed = False
     try:
         # Robust 4-byte header read loop: pipe chunks may arrive fragmented.
         header_chunks: list[Any] = []
@@ -1794,7 +1845,8 @@ def read_message():
                     payload_length,
                 )
                 return FATAL_FRAME
-            return json.loads("".join(payload_str_buf))
+            frame_consumed = True
+            return _decode_native_payload("".join(payload_str_buf))
         else:
             while len(payload) < length:
                 remaining = length - len(payload)
@@ -1815,8 +1867,9 @@ def read_message():
                 )
                 return FATAL_FRAME
 
+        frame_consumed = True
         payload_str = bytes(payload).decode("utf-8")
-        return json.loads(payload_str)
+        return _decode_native_payload(payload_str)
     except json.JSONDecodeError as e:
         logger.error(
             "JSON decode error while reading native message: %s; payload_len=%s",
@@ -1828,11 +1881,13 @@ def read_message():
         logger.error("Invalid UTF-8 native message: %s", e)
         return SKIP_FRAME
     except (RecursionError, MemoryError) as e:
-        # Deeply nested JSON can exhaust the parser's recursion limit. The
-        # frame has already been consumed, so skipping it keeps the channel
-        # alive instead of letting main()'s broad handler exit the host.
+        # Deeply nested JSON can exhaust the parser's recursion limit, and a
+        # huge payload can exhaust memory while parsing. If the frame was fully
+        # read, skipping it keeps the channel aligned; a MemoryError while
+        # accumulating the payload leaves it partially read, so skipping would
+        # desynchronize the stream and the channel must close instead.
         logger.error("Unparseable native message (type=%s): %s", type(e).__name__, e)
-        return SKIP_FRAME
+        return SKIP_FRAME if frame_consumed else FATAL_FRAME
     except (OSError, ValueError, struct.error) as e:
         logger.error("Read error (type=%s): %s", type(e).__name__, e)
         return FATAL_FRAME

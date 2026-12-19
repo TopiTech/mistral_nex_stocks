@@ -708,6 +708,10 @@ function prefetchStockHistory(
     effectiveInterval,
   )
     .then(({ formattedData, ohlcData }) => {
+      // A purge (symbol removed) drops this in-flight entry before completing;
+      // storing anyway would repopulate the cache it just cleared and a
+      // re-added symbol would render the old history for the whole TTL.
+      if (!historyPrefetchInFlight.has(cacheKey)) return;
       _storePrefetchedHistory(cacheKey, formattedData, ohlcData);
       const latestRealtimeAt = stockRealtimeUpdateAt.get(stockKey) || 0;
       if (latestRealtimeAt > startedAt) return;

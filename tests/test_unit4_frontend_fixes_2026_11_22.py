@@ -138,6 +138,11 @@ const staleSnapshot = {
 const mergedPreserved = apiMergeCtx.mergeStocksWithExistingHistory(staleSnapshot, existing, false, { preserveLiveQuotes: true });
 assert.strictEqual(mergedPreserved.us[0].price, 215.5, "live Mode 2 price must be preserved over stale HTTP snapshot");
 assert.strictEqual(mergedPreserved.us[0].shares, 5, "portfolio shares must still merge");
+assert.strictEqual(
+  mergedPreserved.us[0].__live_update,
+  undefined,
+  "the live marker itself must not survive a non-live snapshot (freshness gate would stay true forever)",
+);
 const mergedForced = apiMergeCtx.mergeStocksWithExistingHistory(staleSnapshot, existing, false, { preserveLiveQuotes: false });
 assert.strictEqual(mergedForced.us[0].price, 201.0, "forced sync may overwrite price");
 

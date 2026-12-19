@@ -13,6 +13,14 @@
   let fetchTimeout = null;
   let screenerRequestGeneration = 0;
   let screenerAbortController = null;
+  // Row-level "revert label" timers. Rows are discarded by replaceChildren()
+  // long before these fire, so they must be cleared together with the rows.
+  const pendingScreenerRevertTimers = new Set();
+
+  function clearPendingScreenerRevertTimers() {
+    pendingScreenerRevertTimers.forEach((timerId) => clearTimeout(timerId));
+    pendingScreenerRevertTimers.clear();
+  }
 
   function syncStaticColspanPlaceholders() {
     const expected = getVisibleColSpan();
@@ -704,14 +712,16 @@
       let revertTimerId = null;
       const clearRevertTimer = () => {
         if (revertTimerId !== null) {
+          pendingScreenerRevertTimers.delete(revertTimerId);
           clearTimeout(revertTimerId);
           revertTimerId = null;
         }
       };
       const scheduleRevertLabel = () => {
         clearRevertTimer();
-        revertTimerId = setTimeout(() => {
-          revertTimerId = null;
+        const timerId = setTimeout(() => {
+          pendingScreenerRevertTimers.delete(timerId);
+          if (revertTimerId === timerId) revertTimerId = null;
           if (
             addBtn.dataset.inFlight !== "true" &&
             !addBtn.classList.contains("added")
@@ -719,6 +729,8 @@
             addBtn.textContent = "➕ 追加";
           }
         }, 2500);
+        revertTimerId = timerId;
+        pendingScreenerRevertTimers.add(timerId);
       };
       addBtn.addEventListener("click", async (e) => {
         e.stopPropagation();
@@ -791,6 +803,9 @@
 
     requestAnimationFrame(() => {
       if (requestGeneration !== screenerRequestGeneration) return;
+      // The old rows (and their pending label-revert timers) are about to be
+      // discarded; clear the timers so they cannot fire against detached nodes.
+      clearPendingScreenerRevertTimers();
       tbody.replaceChildren();
       tbody.appendChild(fragment);
     });

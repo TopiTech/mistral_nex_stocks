@@ -236,6 +236,7 @@ def get_cached(key, fetch_func, duration=CACHE_DURATION, valid_func=None):
     # duration bucket empty and returns None (silently dropping the fetch).
     fetch_key = (safe_key, duration)
 
+    fetch_token = object()
     with global_cache.fetch_events_lock:
         if fetch_key in global_cache.fetch_events:
             ev = global_cache.fetch_events[fetch_key]
@@ -244,6 +245,13 @@ def get_cached(key, fetch_func, duration=CACHE_DURATION, valid_func=None):
             ev = threading.Event()
             global_cache.fetch_events[fetch_key] = ev
             is_fetcher = True
+            # Register the in-flight token in the SAME critical section that
+            # publishes the fetch event: an invalidation running between the
+            # two would see neither, and this fetch could then repopulate the
+            # cache with pre-invalidation data for the full TTL. Lock order
+            # fetch_events_lock -> cache_lock matches the clear_* helpers.
+            with global_cache.cache_lock:
+                global_cache.inflight_tokens[fetch_key] = fetch_token
 
     if not is_fetcher:
         signaled = ev.wait(timeout=10)
@@ -274,10 +282,6 @@ def get_cached(key, fetch_func, duration=CACHE_DURATION, valid_func=None):
         # completion: return CACHE_FETCHING so callers do not treat an
         # invalidated wait as a negative-cache failure.
         return CACHE_FETCHING if (not signaled or was_invalidated) else None
-
-    fetch_token = object()
-    with global_cache.cache_lock:
-        global_cache.inflight_tokens[fetch_key] = fetch_token
 
     try:
         result = fetch_func()

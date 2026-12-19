@@ -623,6 +623,15 @@ function updateStockUI(wrapper, stock) {
     );
   }
 
+  const nameEl = wrapper.querySelector(".compact-name");
+  if (
+    nameEl &&
+    typeof stock.name === "string" &&
+    nameEl.textContent !== stock.name
+  ) {
+    nameEl.textContent = stock.name;
+  }
+
   const changeEl = wrapper.querySelector(".compact-change");
   if (changeEl) {
     const {
@@ -4399,7 +4408,11 @@ async function triggerAiTechnicalLines(wrapper) {
   } finally {
     // 後発リクエストが進行中の場合は、先発の後始末でボタン/オーバーレイを
     // 復元しない（先発の finally が後発の実行中UIを壊し、多重送信を許す）。
-    if (isCurrentLinesRequest()) {
+    // ただしドロワーを閉じた等で controller が null にされた場合は、所有権が
+    // 誰にもないため自分が作ったローディング表示をここで解放する。
+    const currentOwner = targetWrapper.__aiTechnicalLinesController;
+    const abandoned = currentOwner === null && linesController.signal.aborted;
+    if (currentOwner === linesController || abandoned) {
       hideAiTechnicalLoading(chartContainer);
       if (fsCanvasWrapper && canTouchFsSurface()) {
         hideAiTechnicalLoading(fsCanvasWrapper);
@@ -4902,13 +4915,18 @@ function openFullscreenChart(wrapper) {
     }
   }
 
-  const applyFsViewMode = (mode) => {
+  const applyFsViewMode = (mode, { persist = false } = {}) => {
     const canUseTv =
       mode === "tradingview" &&
       Boolean(window.TradingViewManager && tvContainer);
     const effectiveMode = canUseTv ? "tradingview" : "builtin";
     activeFsViewMode = effectiveMode;
-    setChartPref(stockKey, "fs_view_mode", effectiveMode);
+    // Only persist an explicit user choice that was actually applied. The
+    // initial call must not overwrite a saved "tradingview" preference when
+    // TradingView happens to be unavailable (CDN block, transient load error).
+    if (persist && effectiveMode === mode) {
+      setChartPref(stockKey, "fs_view_mode", effectiveMode);
+    }
 
     if (viewToggle) {
       viewToggle.querySelectorAll("[data-fs-view]").forEach((btn) => {
@@ -5002,7 +5020,7 @@ function openFullscreenChart(wrapper) {
         if (isJpOrIdx) return;
         const selectedView = btn.dataset.fsView;
         if (selectedView && selectedView !== activeFsViewMode) {
-          applyFsViewMode(selectedView);
+          applyFsViewMode(selectedView, { persist: true });
         }
       };
     });

@@ -170,6 +170,40 @@ class MessageSizeLimitTestCase(unittest.TestCase):
         with patch("native_host.native_host.RAW_STDIN", mock_stdin):
             self.assertIs(read_message(), FATAL_FRAME)
 
+    def test_read_message_json_null_is_not_eof(self):
+        """A JSON null frame must not be mistaken for EOF (which exits the host)."""
+        import io
+        import struct
+
+        from native_host.native_host import SKIP_FRAME, read_message
+
+        ping = b'{"action": "ping"}'
+        stream = io.BytesIO(
+            struct.pack("<I", 4) + b"null" + struct.pack("<I", len(ping)) + ping
+        )
+        with patch("native_host.native_host.RAW_STDIN", stream):
+            self.assertIs(read_message(), SKIP_FRAME)
+            self.assertEqual(read_message(), {"action": "ping"})
+
+    def test_read_message_memory_error_mid_payload_is_fatal(self):
+        """A partially read frame cannot be skipped without losing alignment."""
+        import struct
+
+        from native_host.native_host import FATAL_FRAME, read_message
+
+        class _MemoryErrorStream:
+            def __init__(self):
+                self.calls = 0
+
+            def read(self, size):
+                self.calls += 1
+                if self.calls == 1:
+                    return struct.pack("<I", 10)
+                raise MemoryError("simulated allocation failure")
+
+        with patch("native_host.native_host.RAW_STDIN", _MemoryErrorStream()):
+            self.assertIs(read_message(), FATAL_FRAME)
+
     def test_read_message_str_path_round_trips(self):
         """read_message must accept str-mode stdin (test stubs) and not regress to O(N^2)."""
         import io
@@ -488,7 +522,7 @@ class CallerAuthorizationTestCase(unittest.TestCase):
     _CHROME_PATH = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
     _GOOGLE_SUBJECT = "CN=Google LLC, O=Google LLC, C=US"
 
-    def _windows_caller_is_authorized(self, image_path, signature):
+    def _windows_caller_is_authorized(self, image_path, signature, roots=None):
         from native_host import native_host
 
         with (
@@ -504,13 +538,39 @@ class CallerAuthorizationTestCase(unittest.TestCase):
             patch.object(
                 native_host,
                 "_get_windows_browser_install_roots",
-                return_value=(r"C:\Program Files",),
+                return_value=roots or (r"C:\Program Files",),
             ),
             patch.object(
                 native_host, "_get_windows_authenticode_signature", return_value=signature
             ),
         ):
             return _is_caller_authorized_browser()
+
+    def test_windows_chrome_beta_channel_path_is_authorized(self):
+        self.assertTrue(
+            self._windows_caller_is_authorized(
+                r"C:\Program Files\Google\Chrome Beta\Application\chrome.exe",
+                ("Valid", self._GOOGLE_SUBJECT),
+            )
+        )
+
+    def test_windows_chrome_sxs_per_user_path_is_authorized(self):
+        local_app_data = r"C:\Users\user\AppData\Local"
+        self.assertTrue(
+            self._windows_caller_is_authorized(
+                local_app_data + r"\Google\Chrome SxS\Application\chrome.exe",
+                ("Valid", self._GOOGLE_SUBJECT),
+                roots=(local_app_data,),
+            )
+        )
+
+    def test_windows_beta_channel_layout_outside_install_root_is_rejected(self):
+        self.assertFalse(
+            self._windows_caller_is_authorized(
+                r"C:\Users\attacker\Google\Chrome Beta\Application\chrome.exe",
+                ("Valid", self._GOOGLE_SUBJECT),
+            )
+        )
 
     def test_windows_allowed_name_with_noncanonical_path_is_rejected(self):
         self.assertFalse(

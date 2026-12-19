@@ -63,37 +63,27 @@ function Protect-FilePermissions {
   param([string]$Path)
   if (-not (Test-Path -LiteralPath $Path)) { return }
   try {
-    $sidSystem = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-18")
-    $sidAdmins = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-544")
-    $sidUsers = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-545")
-
-    $identitySystem = $sidSystem.Translate([System.Security.Principal.NTAccount])
-    $identityAdmins = $sidAdmins.Translate([System.Security.Principal.NTAccount])
-    $identityUsers = $sidUsers.Translate([System.Security.Principal.NTAccount])
-
-    $acl = New-Object System.Security.AccessControl.FileSecurity
-    $acl.SetAccessRuleProtection($true, $false)
-
-    $arSystem = New-Object System.Security.AccessControl.FileSystemAccessRule($identitySystem, "FullControl", "Allow")
-    $acl.AddAccessRule($arSystem)
-
-    $arAdmins = New-Object System.Security.AccessControl.FileSystemAccessRule($identityAdmins, "FullControl", "Allow")
-    $acl.AddAccessRule($arAdmins)
-
-    $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-    $identityCurrentUser = $currentUser.Translate([System.Security.Principal.NTAccount])
-
-    if ($Scope -eq 'CurrentUser') {
-      $arUser = New-Object System.Security.AccessControl.FileSystemAccessRule($identityCurrentUser, "Modify", "Allow")
-      $acl.AddAccessRule($arUser)
-    } else {
-      $arUser = New-Object System.Security.AccessControl.FileSystemAccessRule($identityCurrentUser, "ReadAndExecute", "Allow")
-      $acl.AddAccessRule($arUser)
-      $arUsersGroup = New-Object System.Security.AccessControl.FileSystemAccessRule($identityUsers, "ReadAndExecute", "Allow")
-      $acl.AddAccessRule($arUsersGroup)
+    # icacls modifies ONLY the DACL. Set-Acl re-writes the SACL section on a
+    # second run and fails with PrivilegeNotHeldException (SeSecurityPrivilege)
+    # even when the DACL is unchanged - verified on Windows PowerShell 5.1.
+    # /reset drops explicit entries, /inheritance:r drops inherited ones, then
+    # only the required SIDs are granted; the sequence is idempotent.
+    $currentUserSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $userRights = if ($Scope -eq 'CurrentUser') { '(M)' } else { '(RX)' }
+    $grants = @(
+      '*S-1-5-18:(F)',     # NT AUTHORITY\SYSTEM
+      '*S-1-5-32-544:(F)', # BUILTIN\Administrators
+      "*${currentUserSid}:${userRights}"
+    )
+    if ($Scope -ne 'CurrentUser') {
+      $grants += '*S-1-5-32-545:(RX)' # BUILTIN\Users
     }
-
-    Set-Acl -LiteralPath $Path -AclObject $acl
+    & icacls.exe $Path /reset | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls /reset failed with exit code $LASTEXITCODE" }
+    & icacls.exe $Path /inheritance:r | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls /inheritance:r failed with exit code $LASTEXITCODE" }
+    & icacls.exe $Path /grant:r @grants | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls /grant:r failed with exit code $LASTEXITCODE" }
     Write-Host "[ OK ] Hardened file permissions (NTFS ACL): $Path" -ForegroundColor Green
   } catch {
     if ($Scope -eq 'LocalMachine') {
@@ -181,7 +171,7 @@ $RootDir = Split-Path -Parent $ScriptDir
 $TemplateLauncher = Join-Path $ScriptDir 'host_launcher.cmd.template'
 $LauncherCmd = Join-Path $ScriptDir 'native_host.cmd'
 $ManifestJson = Join-Path $ScriptDir 'com.mistral_nex_stocks.host.json'
-foreach ($required in @($TemplateLauncher,(Join-Path $ScriptDir 'native_host.py'),(Join-Path $ScriptDir 'start_backend.py'))) { if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "Required file not found: $required" } }
+foreach ($required in @($TemplateLauncher,(Join-Path $ScriptDir 'native_host.py'),(Join-Path $ScriptDir 'start_backend.py'),(Join-Path $ScriptDir 'com.mistral_nex_stocks.host.json.template'))) { if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "Required file not found: $required" } }
 if (($Scope -eq 'LocalMachine') -and (-not (Test-Admin))) { throw 'Run PowerShell as Administrator when using -Scope LocalMachine.' }
 # R29: LocalMachine installs write the generated launcher/manifest into this
 # script's directory and point HKLM registration at them. If that directory is

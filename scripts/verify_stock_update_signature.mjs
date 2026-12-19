@@ -77,8 +77,8 @@ function verifyRenderHashMatchesRenderedFields() {
     shares: 100,
     avg_price: 1200,
     chart_data: [
-      { x: 1, y: 1200 },
-      { x: 2, y: 1234.5 },
+      { x: 1, c: 1200 },
+      { x: 2, c: 1234.5 },
     ],
     volume: 987654,
     high: 1240,
@@ -86,9 +86,33 @@ function verifyRenderHashMatchesRenderedFields() {
     pts_price: 1234.5,
   };
   // ui.js が以前インラインで組み立てていた文字列と一致しなければ、
-  // リファクタで描画判定の意味が変わってしまう。
+  // リファクタで描画判定の意味が変わってしまう。新実装はこの従来組成を
+  // 順序を保ったプレフィックスとして維持したうえで、スパークライン系列全体と
+  // 銘柄名のシグネチャを末尾に追加する。
   const inline = `${stock.price}|${stock.change}|${stock.change_percent}|${stock.shares}|${stock.avg_price}|${stock.chart_data[stock.chart_data.length - 1].x}|${stock.volume}|${stock.high}|${stock.low}|${stock.pts_price}`;
-  assertEqual(stockRenderHash(stock), inline, "render hash composition");
+  const hash = stockRenderHash(stock);
+  if (!hash.startsWith(inline + "|")) {
+    fail(
+      `render hash must keep the legacy fields as an ordered prefix: ${hash}`,
+    );
+  }
+  // 最終点の x と価格系フィールドが不変でも、系列の中間値の訂正で再描画される。
+  assertNotEqual(
+    stockRenderHash({
+      ...stock,
+      chart_data: [
+        { x: 1, c: 1 },
+        { x: 2, c: 1234.5 },
+      ],
+    }),
+    hash,
+    "mid-series chart value must change the render hash",
+  );
+  assertNotEqual(
+    stockRenderHash({ ...stock, name: "Renamed" }),
+    hash,
+    "name change must change the render hash",
+  );
 }
 
 function verifyUnchangedFrameIsSuppressed() {

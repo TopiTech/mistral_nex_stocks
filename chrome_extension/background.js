@@ -226,7 +226,10 @@ function setBackendPort(value) {
   backendPortExplicitlySet = true;
   backendPort = normalizeBackendPort(value);
   BACKEND_URLS = buildBackendUrls(backendPort);
-  chrome.storage.local.set({ backendPort: backendPort });
+  chrome.storage.local.set({ backendPort: backendPort }, () => {
+    const err = chrome.runtime?.lastError;
+    if (err) console.warn("Failed to persist backendPort:", err);
+  });
   finishBackendPortHydration();
 }
 
@@ -269,7 +272,10 @@ function setBackendPort(value) {
   }
 }
 // Remove shutdown tokens written by older versions to persistent storage.
-chrome.storage.local.remove("mnsShutdownToken");
+chrome.storage.local.remove("mnsShutdownToken", () => {
+  const err = chrome.runtime?.lastError;
+  if (err) console.warn("Failed to remove legacy shutdown token:", err);
+});
 
 let mnsSessionStorage = null;
 try {

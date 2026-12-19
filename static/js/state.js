@@ -765,6 +765,14 @@ function purgeStockKeyCaches(stockKey) {
       historyPrefetchCache.delete(key);
     }
   }
+  // Drop in-flight prefetches too: their completion handler only stores when
+  // its entry still exists, so a fetch finishing after this purge cannot
+  // repopulate the cache with the removed symbol's old history.
+  for (const key of Array.from(historyPrefetchInFlight.keys())) {
+    if (typeof key === "string" && key.startsWith(`${stockKey}|`)) {
+      historyPrefetchInFlight.delete(key);
+    }
+  }
   try {
     localStorage.removeItem(`ai_prev_${stockKey}`);
   } catch {

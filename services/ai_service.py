@@ -719,7 +719,7 @@ def _run_coro_sync(coro: Any, timeout_sec: float | None = None) -> Any:
     try:
         if loop is None:
             return asyncio.run(
-                asyncio.wait_for(coro, timeout=timeout_sec) if timeout_sec else coro
+                asyncio.wait_for(coro, timeout=timeout_sec) if timeout_sec is not None else coro
             )
 
         executor = DaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="ai-coro-sync")
@@ -728,7 +728,9 @@ def _run_coro_sync(coro: Any, timeout_sec: float | None = None) -> Any:
             new_loop = asyncio.new_event_loop()
             asyncio.set_event_loop(new_loop)
             try:
-                task = asyncio.wait_for(coro, timeout=timeout_sec) if timeout_sec else coro
+                task = (
+                    asyncio.wait_for(coro, timeout=timeout_sec) if timeout_sec is not None else coro
+                )
                 return new_loop.run_until_complete(task)
             finally:
                 _close_private_event_loop(new_loop)

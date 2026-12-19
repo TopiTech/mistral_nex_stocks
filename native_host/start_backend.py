@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """バックエンドプロセス起動管理モジュール"""
 
+import json
 import logging
 import os
 import re
@@ -138,6 +139,16 @@ logger.setLevel(logging.INFO)
 logger.propagate = False
 
 
+def _is_expected_health_payload(data: Any) -> bool:
+    """Return whether a decoded health body identifies a ready instance."""
+    return (
+        isinstance(data, dict)
+        and data.get("ok") is True
+        and data.get("app") == EXPECTED_HEALTH_APP
+        and data.get("ready") is True
+    )
+
+
 def _is_expected_backend_response(response: requests.Response) -> bool:
     """Return whether a health response identifies a ready application instance."""
     if not 200 <= int(getattr(response, "status_code", 0)) < 300:
@@ -146,12 +157,60 @@ def _is_expected_backend_response(response: requests.Response) -> bool:
         data = response.json()
     except (ValueError, TypeError):
         return False
-    return (
-        isinstance(data, dict)
-        and data.get("ok") is True
-        and data.get("app") == EXPECTED_HEALTH_APP
-        and data.get("ready") is True
-    )
+    return _is_expected_health_payload(data)
+
+
+_HEALTH_MAX_BODY_BYTES = 64 * 1024
+
+
+def _bounded_health_check(url: str, timeout_sec: float) -> bool:
+    """Probe one loopback health URL under a real wall-clock deadline.
+
+    ``requests``' ``timeout`` bounds each socket operation, not the whole
+    request: a listener that trickles bytes can hold the caller - and the
+    cross-process startup lock it holds - far past the budget. Stream the
+    body and abort once the monotonic deadline is exceeded.
+    """
+    budget = max(0.1, float(timeout_sec))
+    deadline = time.monotonic() + budget
+    resp: requests.Response | None = None
+    try:
+        resp = requests.get(
+            url,
+            headers={"Cache-Control": "no-store"},
+            timeout=budget,
+            # Loopback health checks must never be routed through an
+            # HTTP_PROXY inherited from the user's environment.
+            proxies={"http": "", "https": ""},
+            stream=True,
+        )
+        status_code = int(getattr(resp, "status_code", 0))
+        body = bytearray()
+        # Read one byte at a time: http.client's buffered reader blocks until
+        # the requested amount arrives, so a larger chunk size would let a
+        # trickling listener hold us past the deadline inside a single read.
+        for chunk in resp.iter_content(chunk_size=1):
+            if time.monotonic() > deadline:
+                logger.debug("Health check exceeded its deadline url=%s", url)
+                return False
+            if not chunk:
+                continue
+            body.extend(chunk)
+            if len(body) > _HEALTH_MAX_BODY_BYTES:
+                logger.debug("Health check body too large url=%s", url)
+                return False
+        if time.monotonic() > deadline:
+            return False
+        payload = json.loads(bytes(body).decode("utf-8"))
+        return 200 <= status_code < 300 and _is_expected_health_payload(payload)
+    except (requests.RequestException, OSError, ValueError, TypeError):
+        return False
+    finally:
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                logger.debug("Failed to close health check response")
 
 
 def get_backend_port() -> int:
@@ -414,26 +473,11 @@ def wait_for_backend_ready(timeout_sec: float = 20.0) -> bool:  # 個人利用�
     ]
     while time.monotonic() < deadline:
         for url in health_urls:
-            try:
-                # Use requests for health checks to avoid unsafe urlopen patterns flagged by security linters
-                resp = requests.get(
-                    url,
-                    headers={"Cache-Control": "no-store"},
-                    timeout=1.5,
-                    # Loopback health checks must never be routed through an
-                    # HTTP_PROXY inherited from the user's environment.
-                    proxies={"http": "", "https": ""},
-                )
-                try:
-                    if _is_expected_backend_response(resp):
-                        return True
-                finally:
-                    try:
-                        resp.close()
-                    except Exception:
-                        logger.debug("Failed to close health check response")
-            except (requests.RequestException, OSError, ValueError) as exc:
-                logger.debug("Health check request failed url=%s: %s", url, exc)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if _bounded_health_check(url, min(1.5, remaining)):
+                return True
         time.sleep(0.35)
     return False
 
@@ -446,23 +490,8 @@ def is_backend_healthy_once(timeout_sec: float = 1.5) -> bool:
         f"http://localhost:{port}/api/health",
     ]
     for url in health_urls:
-        try:
-            resp = requests.get(
-                url,
-                headers={"Cache-Control": "no-store"},
-                timeout=timeout_sec,
-                proxies={"http": "", "https": ""},
-            )
-            try:
-                if _is_expected_backend_response(resp):
-                    return True
-            finally:
-                try:
-                    resp.close()
-                except Exception:
-                    logger.debug("Failed to close health check response (once)")
-        except (requests.RequestException, OSError, ValueError):
-            continue
+        if _bounded_health_check(url, timeout_sec):
+            return True
     return False
 
 

@@ -647,8 +647,14 @@ def _extract_next_data_quotes(html: str) -> dict[str, str] | None:
             return None
         import html as html_mod
 
-        raw = html_mod.unescape(m.group(1))
-        data = json.loads(raw)
+        # Parse the raw JSON first: unconditionally unescaping HTML entities
+        # corrupts valid JSON strings (e.g. ``&quot;`` becomes a bare quote),
+        # losing the whole quote payload. Only fall back to unescaping for
+        # genuinely entity-escaped documents.
+        try:
+            data = json.loads(m.group(1))
+        except json.JSONDecodeError:
+            data = json.loads(html_mod.unescape(m.group(1)))
 
         def _find_quote(node: Any, depth: int = 0) -> dict[str, Any] | None:
             if depth > 8 or not isinstance(node, dict):
@@ -682,7 +688,10 @@ def _extract_next_data_quotes(html: str) -> dict[str, str] | None:
         for field in _ESCAPED_QUOTE_FIELDS:
             val = _num(field)
             if val is not None:
-                result[field] = val
+                # Values embedded in the page are HTML-escaped; decode them
+                # individually instead of unescaping the whole JSON document
+                # (which corrupts valid JSON strings).
+                result[field] = html_mod.unescape(val)
         if "price" in result:
             return result
         return None

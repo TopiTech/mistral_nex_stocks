@@ -152,7 +152,7 @@ class TradingViewWSClient:
             try:
                 results.append(json.loads(msg_body))
             except Exception:
-                logger.debug("Failed to parse TV json body: %s", msg_body)
+                logger.debug("Failed to parse TV json body: %s", _safe_upstream_log_text(msg_body))
         return results
 
     def add_symbol(self, symbol: str) -> None:
@@ -215,7 +215,7 @@ class TradingViewWSClient:
                 try:
                     parsed_list.append(json.loads(msg_body))
                 except Exception:
-                    logger.debug("Failed to parse TV json body: %s", msg_body)
+                    logger.debug("Failed to parse TV json body: %s", _safe_upstream_log_text(msg_body))
         else:
             for msg_body in _iter_tv_frame_bodies(message):
                 if msg_body.startswith("~h~"):

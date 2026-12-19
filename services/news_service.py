@@ -14,6 +14,7 @@ from constants import (
 )
 from credential_manager import (
     get_model_name,
+    get_openai_base_url,
     get_openai_model,
     is_openai_provider,
     is_preview_api_key,
@@ -468,7 +469,17 @@ class NewsService:
         # expired. Model lookup is best-effort: fall back to the legacy
         # unscoped key rather than failing the news request.
         if is_openai_provider():
-            cache_scope = f"openai_{get_openai_model()}"
+            # The same model id can be served by different OpenAI-compatible
+            # endpoints; scope by base URL too so switching providers does not
+            # keep serving the previous endpoint's summary until TTL expiry.
+            try:
+                base_url_scope = (get_openai_base_url() or "").strip().lower()
+            except Exception:
+                base_url_scope = ""
+            base_url_hash = hashlib.sha256(
+                base_url_scope.encode("utf-8", errors="ignore")
+            ).hexdigest()[:16]
+            cache_scope = f"openai_{get_openai_model()}_{base_url_hash}"
         else:
             try:
                 mistral_model = (get_model_name() or "").strip() or "mistral-default"

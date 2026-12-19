@@ -6,7 +6,6 @@ import json
 import logging
 import math
 import threading
-import time
 import types
 from pathlib import Path
 from typing import Any
@@ -93,6 +92,14 @@ def test_d1_3_shutdown_executors_blocks_concurrent_caller_until_teardown_finishe
     stop_entered = threading.Event()
     release_stop = threading.Event()
     second_returned = threading.Event()
+    second_waiting = threading.Event()
+
+    class _ObservedCompleteEvent(threading.Event):
+        def wait(self, timeout=None):
+            second_waiting.set()
+            return super().wait(timeout)
+
+    fresh._shutdown_executors_complete = _ObservedCompleteEvent()
 
     def _slow_stop() -> bool:
         stop_entered.set()
@@ -109,8 +116,9 @@ def test_d1_3_shutdown_executors_blocks_concurrent_caller_until_teardown_finishe
         t1.start()
         assert stop_entered.wait(timeout=2.0)
         t2.start()
-        # Concurrent caller must block while t1 is inside teardown
-        time.sleep(0.05)
+        # Deterministic: the second caller signals from inside the completion
+        # event wait instead of relying on a fixed sleep.
+        assert second_waiting.wait(timeout=2.0)
         assert not second_returned.is_set()
         release_stop.set()
         t1.join(timeout=3.0)

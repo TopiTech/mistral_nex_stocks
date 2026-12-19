@@ -711,6 +711,12 @@ def test_s5_13_14_15_misc_unit4_fixes() -> None:
     # Single-flight dedupe in _get_market_trending_titles
     started_build = threading.Event()
     release_build = threading.Event()
+    second_waiting = threading.Event()
+
+    class _ObservedEvent(threading.Event):
+        def wait(self, timeout=None):
+            second_waiting.set()
+            return super().wait(timeout)
 
     def _slow_build(*_a, **_k):
         started_build.set()
@@ -726,9 +732,14 @@ def test_s5_13_14_15_misc_unit4_fixes() -> None:
         t1 = threading.Thread(target=lambda: results_list.append(search_service._get_market_trending_titles("us", "ddgs_only", "")))
         t1.start()
         assert started_build.wait(timeout=5.0)
+        # Swap the leader's event for an observed one so the second caller's
+        # arrival in the wait path is signalled deterministically (no sleep).
+        with search_service._TRENDS_SYNC_LOCK:
+            observed_key = next(iter(search_service._TRENDS_SYNC_INFLIGHT))
+            search_service._TRENDS_SYNC_INFLIGHT[observed_key] = _ObservedEvent()
         t2 = threading.Thread(target=lambda: results_list.append(search_service._get_market_trending_titles("us", "ddgs_only", "")))
         t2.start()
-        time.sleep(0.05)
+        assert second_waiting.wait(timeout=5.0)
         release_build.set()
         t1.join(timeout=5.0)
         t2.join(timeout=5.0)

@@ -325,6 +325,30 @@
         .filter(Boolean);
       const chartColors = ["#6366f1", "#38bdf8", "#f59e0b"];
 
+      const extractPointX = (pt) => {
+        const raw = pt !== null && typeof pt === "object" ? pt.x : undefined;
+        if (raw === null || raw === undefined || raw === "") return NaN;
+        const n = Number(raw);
+        return Number.isFinite(n) ? n : NaN;
+      };
+      // A comparison chart must share one X axis: normalizing each series to
+      // its own length maps the same X to different dates when histories have
+      // different sizes. Use the global X range whenever points carry X.
+      let globalMinX = Infinity;
+      let globalMaxX = -Infinity;
+      stockObjs.forEach((st) => {
+        (st.chartData || []).forEach((pt) => {
+          const xv = extractPointX(pt);
+          if (!Number.isFinite(xv)) return;
+          if (xv < globalMinX) globalMinX = xv;
+          if (xv > globalMaxX) globalMaxX = xv;
+        });
+      });
+      const hasGlobalX =
+        Number.isFinite(globalMinX) &&
+        Number.isFinite(globalMaxX) &&
+        globalMaxX > globalMinX;
+
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
       const w = canvas.width;
@@ -388,7 +412,11 @@
           // Scale -20% to +20% to canvas height
           const clampedRet = Math.max(-25, Math.min(25, ret));
           const y = midY - (clampedRet / 25) * (h * 0.42);
-          const x = pIdx * stepX;
+          const xv = extractPointX(pt);
+          const x =
+            hasGlobalX && Number.isFinite(xv)
+              ? ((xv - globalMinX) / (globalMaxX - globalMinX)) * w
+              : pIdx * stepX;
 
           if (!started) {
             ctx.moveTo(x, y);

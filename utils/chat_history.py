@@ -903,11 +903,16 @@ class SQLiteChatHistoryStore:
                 f"got {type(message['content']).__name__}"
             )
 
-    def _read_messages(self, cursor: sqlite3.Cursor, key: str) -> list[dict[str, Any]]:
-        """Read all messages for *key* in chronological order.
+    def _read_messages_checked(
+        self, cursor: sqlite3.Cursor, key: str
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Read *key*'s transcript and report whether any row failed to decrypt.
 
-        Raises ``KeyError`` when the session does not exist (mirrors
-        ``__getitem__``). Must be called inside an open transaction.
+        Undecryptable rows surface as an empty content string (display
+        fallback), but a read-modify-write caller must not persist that
+        fallback: rewriting the transcript would replace the original
+        ciphertext permanently. The boolean lets such callers take an
+        append-only path instead.
         """
         cursor.execute(
             """
@@ -922,12 +927,31 @@ class SQLiteChatHistoryStore:
             # Session exists but has no messages (newly created session)
             cursor.execute("SELECT 1 FROM chat_sessions WHERE session_id = ?", (key,))
             if cursor.fetchone() is not None:
-                return []
+                return [], False
             raise KeyError(key)
         # Resolve the master key once for the whole transcript: doing it inside
         # the comprehension re-read the keyring/DPAPI entry for every message.
         fernet = _get_fernet_safe()
-        return [{"role": r[0], "content": _decrypt_content(r[1], fernet)} for r in rows]
+        messages: list[dict[str, Any]] = []
+        has_undecryptable = False
+        for role, stored in rows:
+            content = _decrypt_content(stored, fernet)
+            # ``_encrypt_content`` never prefixes empty content, so an empty
+            # result for a prefixed row means decryption failed (or the key
+            # was unavailable) rather than a legitimately empty message.
+            if content == "" and isinstance(stored, str) and stored.startswith(_FERNET_PREFIX):
+                has_undecryptable = True
+            messages.append({"role": role, "content": content})
+        return messages, has_undecryptable
+
+    def _read_messages(self, cursor: sqlite3.Cursor, key: str) -> list[dict[str, Any]]:
+        """Read all messages for *key* in chronological order.
+
+        Raises ``KeyError`` when the session does not exist (mirrors
+        ``__getitem__``). Must be called inside an open transaction.
+        """
+        messages, _has_undecryptable = self._read_messages_checked(cursor, key)
+        return messages
 
     def _write_messages(
         self, cursor: sqlite3.Cursor, key: str, value: list[dict[str, Any]]
@@ -1078,7 +1102,7 @@ class SQLiteChatHistoryStore:
                 """,
                 (session_id, _get_timestamp()),
             )
-            msgs = self._read_messages(cursor, session_id)
+            msgs, has_undecryptable = self._read_messages_checked(cursor, session_id)
             changed = False
             if not msgs and init_messages:
                 msgs = [dict(m) for m in init_messages]
@@ -1099,7 +1123,17 @@ class SQLiteChatHistoryStore:
                     else:
                         msgs = [msgs[0]]
             if changed:
-                self._write_messages(cursor, session_id, msgs)
+                if has_undecryptable:
+                    # The read path returns "" for rows it cannot decrypt
+                    # (rotated/lost master key). Rewriting the transcript
+                    # would permanently replace that ciphertext with empty
+                    # strings, so preserve the existing rows and append the
+                    # new turn only. The store-level cap still applies.
+                    if append is not None:
+                        self._append_message_row(cursor, session_id, dict(append))
+                    self._enforce_session_limit(cursor)
+                else:
+                    self._write_messages(cursor, session_id, msgs)
             else:
                 self._enforce_session_limit(cursor)
             return msgs

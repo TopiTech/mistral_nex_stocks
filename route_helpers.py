@@ -276,9 +276,11 @@ def _is_polling_token_inflight(token: str) -> bool:
 
     try:
         from routes.api_analysis import (  # local import to avoid cycle
+            analyze_completed_tokens,
             analyze_fetch_inflight,
             analyze_fetch_lock,
             analyze_result_cache,
+            chat_completed_tokens,
             chat_fetch_inflight,
             chat_fetch_lock,
             chat_result_cache,
@@ -302,6 +304,12 @@ def _is_polling_token_inflight(token: str) -> bool:
             for cached_key in list(chat_result_cache.keys()):
                 if cached_key.endswith(f":{token}"):
                     return False
+            # A finished job whose result cache already expired is not
+            # "unknown": reusing its token must consume quota instead of
+            # starting another paid generation.
+            for completed_key in list(chat_completed_tokens.keys()):
+                if completed_key.endswith(f":{token}"):
+                    return False
 
         with analyze_fetch_lock:
             for k in inflight_keys:
@@ -315,6 +323,9 @@ def _is_polling_token_inflight(token: str) -> bool:
                     return False
             for cached_key in list(analyze_result_cache.keys()):
                 if cached_key.endswith(f":{token}"):
+                    return False
+            for completed_key in list(analyze_completed_tokens.keys()):
+                if completed_key.endswith(f":{token}"):
                     return False
 
         with news_fetch_lock:

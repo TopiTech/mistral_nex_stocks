@@ -19,16 +19,37 @@ from utils.threading import restrictive_umask_lock, safe_fdopen
 
 logger = logging.getLogger("config_store")
 
+# Last (mtime_ns, size) of a config file that failed corruption re-verification.
+# While the corruption flag is set, is_config_corrupted() is called by every
+# credential getter; re-parsing an unchanged (possibly huge) corrupt file under
+# the global lock on every call would pin a CPU and serialize config access.
+_corruption_check_key: tuple[int, int] | None = None
+
+
+def _reset_corruption_check_cache() -> None:
+    global _corruption_check_key
+    _corruption_check_key = None
+
 
 def is_config_corrupted() -> bool:
     """Return True if the configuration file was found to be corrupted."""
+    global _corruption_check_key
     with config_store._CONFIG_LOCK:
         if config_store._CONFIG_CORRUPTED:
             if not config_store.CONFIG_FILE.exists():
                 config_store._CONFIG_CORRUPTED = False
                 config_store._CONFIG_CACHE["data"] = None
                 config_store._CONFIG_CACHE["key"] = None
+                _corruption_check_key = None
                 return False
+            try:
+                file_stat = config_store.CONFIG_FILE.stat()
+                stat_key = (file_stat.st_mtime_ns, file_stat.st_size)
+            except OSError:
+                return True
+            if _corruption_check_key == stat_key:
+                # Already re-verified this exact file content; it is corrupt.
+                return True
             try:
                 with open(config_store.CONFIG_FILE, "r", encoding="utf-8") as f:
                     data = json.load(f)
@@ -36,15 +57,19 @@ def is_config_corrupted() -> bool:
                     config_store._CONFIG_CORRUPTED = False
                     config_store._CONFIG_CACHE["data"] = None
                     config_store._CONFIG_CACHE["key"] = None
+                    _corruption_check_key = None
                     return False
+                _corruption_check_key = stat_key
                 return True
             except Exception:
+                _corruption_check_key = stat_key
                 return True
         return False
 
 
 def clear_config_corruption_flag() -> None:
     """Clear the corruption flag (for recovery / test reset)."""
+    _reset_corruption_check_cache()
     with config_store._CONFIG_LOCK:
         config_store._CONFIG_CORRUPTED = False
         config_store._CONFIG_CACHE["data"] = None

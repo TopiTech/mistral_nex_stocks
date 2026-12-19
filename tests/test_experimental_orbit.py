@@ -416,3 +416,73 @@ controller.runAiComparison().then(() => {
 });
 """
     )
+
+
+def test_constellation_chart_aligns_series_by_shared_time_axis():
+    """Same X value must map to the same pixel across series of different lengths."""
+    output = _run_node(
+        r"""
+const path = require("path");
+const { ConstellationController } = require(
+  path.join(process.cwd(), "static/js/experimental/constellation-controller.js")
+);
+
+const drawn = [];
+let current = null;
+let strokeColor = null;
+const ctx = {
+  clearRect() {},
+  setLineDash() {},
+  stroke() {},
+  fillText() {},
+  measureText(label) { return { width: String(label).length * 6 }; },
+  beginPath() { current = []; drawn.push(current); },
+  moveTo(x, y) { current.push([x, y]); },
+  lineTo(x, y) { current.push([x, y]); },
+  set strokeStyle(value) { strokeColor = value; },
+  get strokeStyle() { return strokeColor; },
+  set fillStyle(value) {},
+  set font(value) {},
+  set lineWidth(value) {},
+  set textAlign(value) {},
+};
+const canvas = { width: 400, height: 200, getContext: () => ctx };
+const wrapper = { classList: { add() {}, remove() {} } };
+const state = {
+  subscribe: () => () => {},
+  toggleConnectMode() {},
+  clearConnectedSymbols() {},
+};
+const controller = new ConstellationController(state, {
+  chartWrapper: wrapper,
+  chartCanvas: canvas,
+});
+const stocks = new Map([
+  ["A", { symbol: "A", chartData: [
+    { x: 1, close: 100 }, { x: 2, close: 110 }, { x: 3, close: 120 },
+  ] }],
+  ["B", { symbol: "B", chartData: [
+    { x: 2, close: 50 }, { x: 3, close: 55 },
+  ] }],
+]);
+controller.renderRelativeReturnChart(["A", "B"], { stocks });
+
+// drawn[0] is the 0% baseline; then one path per series.
+if (drawn.length !== 3) throw new Error(`expected 3 paths, got ${drawn.length}`);
+const seriesA = drawn[1];
+const seriesB = drawn[2];
+if (seriesA[0][0] !== 0 || seriesA[2][0] !== 400) {
+  throw new Error(`series A not spread over the full width: ${JSON.stringify(seriesA)}`);
+}
+if (seriesB[0][0] !== seriesA[1][0]) {
+  throw new Error(
+    `x=2 misaligned: A=${seriesA[1][0]} B=${seriesB[0][0]}`
+  );
+}
+if (seriesB[1][0] !== 400) {
+  throw new Error(`series B last point should be at the right edge: ${seriesB[1][0]}`);
+}
+process.stdout.write("aligned");
+"""
+    )
+    assert "aligned" in output

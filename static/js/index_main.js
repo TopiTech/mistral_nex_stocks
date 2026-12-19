@@ -601,6 +601,25 @@ async function loadPortfolioSnapshot() {
           }
           return updated;
         });
+        // Do not drop snapshot-only rows: when /api/stocks failed but the
+        // snapshot succeeded, a newly added holding exists only here, and
+        // mapping over the stale current list would hide it until the next
+        // full fetch.
+        const knownSymbols = new Set(
+          mergedByMarket[market]
+            .filter((row) => row && typeof row.symbol === "string")
+            .map((row) => row.symbol),
+        );
+        for (const row of snapRows) {
+          if (
+            row &&
+            typeof row.symbol === "string" &&
+            !knownSymbols.has(row.symbol)
+          ) {
+            mergedByMarket[market].push(row);
+            knownSymbols.add(row.symbol);
+          }
+        }
       }
       state.updateStocks(mergedByMarket);
     }

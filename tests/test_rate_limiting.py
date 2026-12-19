@@ -491,6 +491,14 @@ class AdaptiveIntervalDecayTestCase(unittest.TestCase):
         self.assertLessEqual(wait, 3.0)
         self.assertAlmostEqual(self.mgr._last_request_ts, time.time() + wait, delta=1.0)
 
+    def test_compute_wait_handles_small_backward_clock_step(self):
+        """A sub-minute clock step must not be slept through either."""
+        self.mgr._adaptive_interval_sec = 3.0
+        self.mgr._last_request_ts = time.time() + 30.0
+        wait = self.mgr._compute_wait()
+        self.assertGreaterEqual(wait, 0.0)
+        self.assertLessEqual(wait, 3.0)
+
     def test_handle_block_grows_interval_and_uses_status_window(self):
         """A 429 block must grow the adaptive interval and set a ~300s exclusion."""
         before = self.mgr._adaptive_interval_sec

@@ -349,12 +349,16 @@ function renderStockItem(
 
   // Click on stock item -> open main app
   const openStock = async () => {
-    // ポート水和完了後に基点を解決し、起動直後の古い既定ポート遷移を防ぐ。
-    await backendPortHydrated;
-    const base = currentBackendBase || fallbackBackendBase();
-    const marketQuery = market ? `&market=${encodeURIComponent(market)}` : "";
-    const url = `${base}/main?q=${encodeURIComponent(symbol)}${marketQuery}`;
-    chrome.tabs.create({ url });
+    try {
+      // ポート水和完了後に基点を解決し、起動直後の古い既定ポート遷移を防ぐ。
+      await backendPortHydrated;
+      const base = currentBackendBase || fallbackBackendBase();
+      const marketQuery = market ? `&market=${encodeURIComponent(market)}` : "";
+      const url = `${base}/main?q=${encodeURIComponent(symbol)}${marketQuery}`;
+      await chrome.tabs.create({ url });
+    } catch (error) {
+      console.warn("Failed to open stock tab:", error);
+    }
   };
   container.addEventListener("click", openStock);
   container.addEventListener("keydown", (event) => {

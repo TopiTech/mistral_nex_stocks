@@ -292,6 +292,9 @@ def bounded_session_get(
                 raise
         return resp
 
+    # The helper always streams internally to enforce max_bytes; a caller's
+    # stream=... would collide with the hard-coded keyword (TypeError).
+    kwargs.pop("stream", None)
     raw_resp = sess.get(url, stream=True, **kwargs)
     if raw_resp is None:
         return None

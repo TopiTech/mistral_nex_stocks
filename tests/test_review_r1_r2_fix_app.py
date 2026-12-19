@@ -190,7 +190,7 @@ class TestCORE2SecretKeyPersistenceFailure:
             import credential_manager as cm_mod
 
             def _boom():
-                raise OSError("disk full")
+                raise OSError("disk full while storing flask-secret=LEAKED-SECRET-VALUE")
 
             monkeypatch.setattr(cm_mod, "get_or_create_flask_secret_key", _boom)
 
@@ -206,6 +206,11 @@ class TestCORE2SecretKeyPersistenceFailure:
             assert len(fake_app.secret_key) >= 32
             # A warning mentioning the fallback was emitted.
             assert any("in-memory key" in str(call) for call in mock_warning.call_args_list)
+            # The exception text may embed the secret (keyring backends have
+            # done so); only the exception type may be logged.
+            assert all(
+                "LEAKED-SECRET-VALUE" not in str(call) for call in mock_warning.call_args_list
+            )
 
     def test_production_fail_closed_preserved(self, monkeypatch):
         """Production without FLASK_SECRET_KEY still fails closed.

@@ -219,6 +219,7 @@ export default [
         normalizeHistoryData: "readonly",
         refreshCredentialState: "readonly",
         fetchWithTimeout: "readonly",
+        readJsonWithTimeout: "readonly",
         FAST_FETCH_TIMEOUT_MS: "readonly",
         renderTrendingBadges: "readonly",
         scheduleHistoryPrefetchWarmup: "readonly",

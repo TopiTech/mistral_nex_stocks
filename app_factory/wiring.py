@@ -132,7 +132,7 @@ def _configure_secret_key(app: Flask) -> None:
                 "Could not persist auto-generated FLASK_SECRET_KEY (%s). "
                 "Using an in-memory key for this process; sessions will not "
                 "survive restart.",
-                exc,
+                type(exc).__name__,
             )
             app.secret_key = secrets.token_hex(32)
 

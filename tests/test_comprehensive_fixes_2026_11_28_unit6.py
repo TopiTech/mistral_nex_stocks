@@ -72,6 +72,24 @@ def test_native_host_posix_temp_dir_scoping_and_ledger_nofollow(
     assert captured_flags[0] & 0x20000
 
 
+def test_token_bucket_fails_closed_when_ledger_lock_times_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Secret-disclosing buckets must not fall open on a ledger lock timeout."""
+    from native_host import native_host as nh
+
+    ledger_file = tmp_path / "ledger.json"
+    monkeypatch.setattr(nh, "_RATE_LIMIT_LEDGER_PATH", ledger_file)
+    monkeypatch.setattr(nh, "_rate_limit_ledger_disabled", False)
+    monkeypatch.setattr(nh, "_ledger_lock", lambda _fd: False)
+    monkeypatch.setattr(nh, "_token_action_timestamps", [])
+    assert nh._check_token_action_rate_limit() is False
+
+    # The general IPC bucket keeps its availability fallback.
+    monkeypatch.setattr(nh, "_rate_limit_timestamps", [])
+    assert nh._check_rate_limit() is True
+
+
 def test_ledger_write_handles_short_and_failed_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

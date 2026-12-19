@@ -37,6 +37,7 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+import requests
 
 from app import app_state
 from constants import DEFAULT_USDJPY_RATE
@@ -123,6 +124,18 @@ def test_fallback_sdk_error_response_defaults_when_absent():
     assert response is not None  # empty requests.Response fallback
     assert hasattr(response, "status_code")
     assert status_code == 409
+
+
+def test_fallback_sdk_error_response_preserves_falsy_error_response():
+    """requests.Response is falsy for 4xx/5xx; the fallback must keep it anyway."""
+    from mistral_compat import _fallback_sdk_error_response
+
+    resp = requests.Response()
+    resp.status_code = 503
+    assert not bool(resp)  # documents the trap: error responses are falsy
+    response, _status = _fallback_sdk_error_response("mistralai SDK is not installed", resp)
+    assert response is resp
+    assert response.status_code == 503
 
 
 def test_extract_error_response_reads_fallback_response_payload():

@@ -823,9 +823,20 @@ def _find_saved_ai_portfolio(clean_id: str, search_theme: str) -> dict[str, Any]
 
     Uses the strict storage loader so corrupt/unreadable storage fails fast
     before consuming external web-search or LLM quota.
+
+    A theme match is only valid for custom requests. A preset id must resolve
+    by id: a custom portfolio can legitimately share a preset's theme text,
+    and returning it would shadow the preset forever (id and theme are both
+    stored per entry).
     """
-    for p in _load_saved_ai_portfolios_strict():
-        if p.get("id") == clean_id or p.get("theme") == search_theme:
+    saved = _load_saved_ai_portfolios_strict()
+    for p in saved:
+        if p.get("id") == clean_id:
+            return p
+    if clean_id in DEFAULT_PRESET_CONFIGS:
+        return None
+    for p in saved:
+        if p.get("theme") == search_theme:
             return p
     return None
 

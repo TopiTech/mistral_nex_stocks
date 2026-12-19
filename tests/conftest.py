@@ -293,6 +293,12 @@ def reset_app_state():
             Path(test_temp_dir.name) / ".mns_shutdown_token.used",
             Path(test_temp_dir.name) / ".backend.pid",
             Path(test_temp_dir.name) / ".backend.start.lock",
+            # Chat history lives in the shared session temp dir. Without
+            # removing it, rows inserted by one test leak into later tests
+            # (assertions like ``len(store) >= 1`` then pass vacuously).
+            Path(test_temp_dir.name) / "chat_history.db",
+            Path(test_temp_dir.name) / "chat_history.db-wal",
+            Path(test_temp_dir.name) / "chat_history.db-shm",
         ):
             try:
                 _f.unlink(missing_ok=True)

@@ -852,10 +852,13 @@ class YFinanceSessionManager:
                 self._last_decay_ts = now
             min_interval = self._adaptive_interval_sec
             # Stagger concurrent threads across future slots while still guarding
-            # against large backward wall-clock jumps (NTP/manual step).
+            # against backward wall-clock jumps (NTP/manual step). A legitimate
+            # reservation is at most the concurrent stagger window ahead, so a
+            # fixed 60 s tolerance would interpret a smaller backward step as a
+            # real wait and stall the pipeline for the skew's duration.
             max_future_horizon = max(
                 float(YFINANCE_MAX_CONCURRENT_REQUESTS) * float(min_interval) * 2.0,
-                60.0,
+                1.0,
             )
             if self._last_request_ts - now > max_future_horizon:
                 wait_time = 0.0

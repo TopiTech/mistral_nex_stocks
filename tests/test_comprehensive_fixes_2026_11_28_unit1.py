@@ -341,6 +341,31 @@ def test_text_utils_sanitize_log_record_data_nonfinite_floats() -> None:
     json.dumps(sanitized, allow_nan=False)
 
 
+def test_text_utils_sanitize_log_record_data_sensitive_nonfinite_floats() -> None:
+    """Sensitive-key fast path must not bypass finite-number normalization."""
+    import json
+
+    from utils.text_utils import sanitize_log_record_data
+
+    sanitized = sanitize_log_record_data(
+        {
+            "password": float("inf"),
+            "token": float("nan"),
+            "nested": {"client_secret": float("-inf")},
+            "request_token": float("inf"),
+            "ok": 1.5,
+        }
+    )
+    assert sanitized["password"] is None
+    assert sanitized["token"] is None
+    assert sanitized["nested"]["client_secret"] is None
+    assert sanitized["request_token"] is None
+    assert sanitized["ok"] == 1.5
+    # The JSON log formatter must be able to emit a strict JSON document even
+    # when the offending values live under credential-shaped keys.
+    json.dumps(sanitized, allow_nan=False)
+
+
 def test_disk_cache_recovers_if_cache_dir_deleted_at_runtime(tmp_path: Path) -> None:
     from utils.disk_cache import StockDiskCache
 

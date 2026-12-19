@@ -368,7 +368,16 @@ def sanitize_log_record_data(
             sanitized_dict: dict[Any, Any] = {}
             for k, v in value.items():
                 if _is_sensitive_log_key(k):
-                    if isinstance(v, (bool, int, float)) or v is None:
+                    if v is None:
+                        sanitized_dict[k] = None
+                    elif isinstance(v, bool):
+                        sanitized_dict[k] = v
+                    elif isinstance(v, float):
+                        # Preserve the numeric-metadata contract for finite
+                        # values, but do not let credential-shaped keys bypass
+                        # the strict-JSON finite-number normalization.
+                        sanitized_dict[k] = v if math.isfinite(v) else None
+                    elif isinstance(v, int):
                         sanitized_dict[k] = v
                     elif isinstance(v, str):
                         sanitized_dict[k] = "[REDACTED]" if v else ""

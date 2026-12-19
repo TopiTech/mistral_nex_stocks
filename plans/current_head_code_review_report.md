@@ -932,3 +932,131 @@
 - `git reset --hard`, `git clean -fd`, `git checkout -- .` 等の破壊的操作は未実行
 - commit / push / タグ / PR 作成は未実行
 - 余計な一時ファイルやキャッシュファイルは生成・残留なし
+
+---
+
+## 9. 2026-12-19 現行 HEAD 再レビュー（HEAD `a641b0e`）
+
+### 9.1 基準状態と判定方針
+
+- **対象**: `feat: implement core background sync engine and leader election mechanism`
+  （`a641b0e`）の現行 HEAD 全体。レビュー開始時の作業ツリーはクリーン。
+- **環境**: Linux / Python 3.11.6 / Node v22.19.0。
+  `MNS_SKIP_BOOTSTRAP=1`、`KEYRING_BACKEND=keyring.backends.fail.Keyring`。
+- **判定**: 既存レビュー資料・旧課題は歴史的入力として扱い、現行コードの精査と
+  直接再現で確認できた問題だけを修正対象とした。同一根本原因は統合した。
+  意図された仕様、既存の防御設計、Windows 固有 API を Linux で実行した失敗は
+  製品不具合に計上しない。
+- **修正対象**: 2 件（R49、R50）。いずれも修正前の回帰テスト失敗を個別に確認後、
+  根本原因を修正し、同一テストの成功を確認した。
+- **対応不要**: 2 件（R51、R52）。新たな製品不具合は確認しなかった。
+
+### [R49][Medium / UX Reliability] ヒートマップが stale データ表示中にポーリング上限へ達すると、無音で自動更新を停止する
+
+- **該当箇所**: [`static/js/heatmap.js:518-555`](static/js/heatmap.js#L518)
+- **影響経路**: `/api/heatmap` が disk cache の stale スナップショットを
+  `stale: true, fetching: true` で返し続ける場合。
+- **再現根拠**: `apiFetch` が常に上記応答を返す決定的 Node vm ハーネスで、
+  初回表示は「古いデータ」の時刻・1 銘柄・heatmap tile を維持しつつ、
+  `15 × 3000ms` の retry を消化した後は pending timer が 0 になった。
+  旧実装は `renderingStale === true` のため `showError()` へ入らず、
+  エラー・再試行導線・toast のいずれも出ないまま古い描画に固定された
+  （`iterations: 15`、`pendingTimers: 0`、`errorState: false`）。
+- **問題・根本原因**: retry 上限超過時の通知が `!renderingStale` の場合にしか
+  なく、stale タイルを表示する経路は無条件に描画処理へ進んでいた。
+  disk cache を表示し続けること自体は意図された防御だが、refresh が
+  継続中であるかのような無音停止は別の欠陥である。
+- **対応内容**: stale スナップショットを保持したまま、上限到達時に
+  共通 `showToast()` でタイムアウトと再試行案内を表示するよう修正。
+  データなしの経路は従来どおり `showError()` と loading 解除を維持する。
+- **結果**: **✅ 修正済み**
+- **回帰テスト**: [`tests/test_audit_track_c1_ui.py`](tests/test_audit_track_c1_ui.py)
+  `test_ui_heatmap_stale_polling_timeout_is_visible`。stale データ・元の
+  `updated_at`・tile の保持、15 回上限、停止後の通知を同時に検証する。
+  修正前は通知不在で失敗、修正後は成功。
+
+### [R50][Medium / Log Integrity] sensitive key 配下の非有限 float が strict JSON ログを壊す
+
+- **該当箇所**: [`utils/text_utils.py:340-390`](utils/text_utils.py#L340)、
+  [`logging_config.py:125`](logging_config.py#L125)
+- **影響経路**: 構造化ログ値のサニタイズから JSON formatter への経路。
+- **再現根拠**: 修正前の `sanitize_log_record_data()` は、
+  `{"password": inf}` → `{"password": inf}`、`{"token": nan}` →
+  `NaN`、`{"nested": {"client_secret": -inf}}` → `-Infinity` を返した。
+  `json.dumps(..., allow_nan=False)` は `ValueError` となり、
+  `SanitizedJsonFormatter` の実出力も strict JSON として parse できなかった。
+  一方、非 sensitive の `request_token=inf` は既存どおり `None` へ正規化された。
+- **問題・根本原因**: sensitive key の高速経路が `float` を無条件で通過させており、
+  同じ関数の非 sensitive 経路にある有限数値正規化を迂回していた。
+  現行の本番コードで `logger(..., extra=...)` に構造化値を渡す呼び出しは
+  検出できず、影響を外部からの直接攻撃経路と断定はしない。
+  ただし formatter が不正 JSON を生成する防御的欠陥として修正する。
+- **対応内容**: sensitive key の `float` は有限値のみ保持し、`nan` / `inf` /
+  `-inf` は `None` へ正規化。`None` / `bool` / 整数 / 文字列 redaction の
+  既存契約は維持した。
+- **結果**: **✅ 修正済み**
+- **回帰テスト**:
+  [`tests/test_comprehensive_fixes_2026_11_28_unit1.py`](tests/test_comprehensive_fixes_2026_11_28_unit1.py)
+  `test_text_utils_sanitize_log_record_data_sensitive_nonfinite_floats`。
+  `password=inf`、`token=nan`、ネストした `client_secret=-inf`、
+  非 sensitive 対照を検証し、`allow_nan=False` の strict JSON 生成を確認する。
+  修正前は `assert inf is None` で失敗、修正後は成功。
+
+### [R51][Low / Environment] Linux 上の Windows 固有テスト 4 件の失敗
+
+- **該当箇所**:
+  `tests/test_native_host_security.py::ShutdownTokenGateTestCase::test_shutdown_token_handles_file_lock_failure`、
+  `tests/test_storage_persistence_extra.py::WriteWithLockWindowsTests::test_windows_lock_busy_exhausts_retries`、
+  `tests/test_storage_persistence_extra.py::WriteWithLockWindowsTests::test_windows_success_path_writes_and_promotes`、
+  `tests/test_audit_comprehensive_fixes_2026_v2.py::test_r6_start_backend_breakaway_fallback`
+- **再現結果**: 前 3 件は `msvcrt` 不在、最後の 1 件は Linux 上で
+  `native_host/start_backend.py:728` の最初の `PermissionError` が再送出され、
+  Windows 用 breakaway retry へ進まない。`test_r6_...` は HEAD^ にも存在し、
+  関連実装の差分はない。
+- **判定**: `.github/workflows/ci.yml` の full suite は `windows-latest` で
+  Python 3.11〜3.14 を実行する。これらは Windows API・例外属性・mock 条件を
+  POSIX 上で再現できない環境依存の既知失敗であり、製品回帰ではない。
+  skip/delete せず、正式確認は Windows CI に委ねる。
+- **結果**: **⚪ 対応不要（Linux 環境固有。Windows CI で確認）**
+
+### [R52][Low / Dependency] Windows で psutil 不在時の `_pid_is_alive` が保守的 `False` を返す件
+
+- **該当箇所**: [`bg/leader_election.py:138-174`](bg/leader_election.py#L138)
+- **精査結果**: `psutil>=5.9.8,<8` は `pyproject.toml` / `requirements.txt` の
+  正式依存で、`requirements-locked.txt` は `psutil==7.2.2` を固定している。
+  Windows で psutil を import できない場合は、警告して `os.kill` を呼ばず
+  conservative `False` を返す契約が既存テストで明示的に固定されている。
+  `os.kill(pid, 0)` は Windows で対象プロセスを終了させ得るため、
+  旧 ISSUE-03 を根拠に ctypes や `os.kill` へ置き換えることは安全でない。
+  psutil が正式に導入された現行インストールでの split-brain も直接再現していない。
+- **結果**: **⚪ 対応不要（依存関係欠落時の旧懸念。現行の安全側契約を維持）**
+
+### 9.2 変更ファイル（2026-12-19 追加分）
+
+| ファイル | 変更概要 | 対応ID |
+| --- | --- | --- |
+| [`static/js/heatmap.js`](static/js/heatmap.js) | stale 描画中のポーリング上限到達時に toast でタイムアウトを通知 | R49 |
+| [`utils/text_utils.py`](utils/text_utils.py) | sensitive key 配下の非有限 float を strict JSON 安全な `null` へ正規化 | R50 |
+| [`tests/test_audit_track_c1_ui.py`](tests/test_audit_track_c1_ui.py) | stale heatmap 表示維持・15 回上限・上限後の通知を検証する Node vm 回帰テスト | R49 |
+| [`tests/test_comprehensive_fixes_2026_11_28_unit1.py`](tests/test_comprehensive_fixes_2026_11_28_unit1.py) | sensitive/non-sensitive 非有限 float の strict JSON 回帰テスト | R50 |
+| [`plans/current_head_code_review_report.md`](plans/current_head_code_review_report.md) | 本追記 | R49-R52 |
+
+### 9.3 最終検証結果
+
+- **全テスト**:
+  `python -m pytest -o addopts='--tb=short -n 4 --dist=loadfile' tests/`
+  → **5,384 passed / 16 skipped / 4 failed**（67.89 秒）。
+  失敗 4 件は R51 の環境依存のみ。
+- **環境依存 4 件を除く全テスト**:
+  同一 4 件を `--deselect` して実行 → **EXIT 0 / 5,384 passed / 16 skipped /
+  0 failed / 0 errors**。
+- **変更関連の重点テスト**: heatmap UI、ログサニタイズ、heatmap API 境界、
+  disk cache、logging config 等 9 ファイル → **112 passed / 1 skipped / EXIT 0**。
+- **フロントエンド**: `npm run build` → typecheck、generated artifact 検証、
+  compile、ESLint、Prettier すべて **EXIT 0**。
+- **静的解析**: `mypy .` → **Success: no issues found in 126 source files**。
+  `ruff check . --line-length=100` → **All checks passed!**。
+  `git diff --check` → **pass**。
+- **安全性**: commit / push / tag / PR は未実行。`git reset --hard`、
+  `git clean -fd` 等の破壊的操作は未実行。変更は上記 4 ソース・テストファイルと
+  本レポートのみに限定。

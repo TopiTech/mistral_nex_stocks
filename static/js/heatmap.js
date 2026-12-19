@@ -536,12 +536,22 @@ document.addEventListener("DOMContentLoaded", () => {
             isPolling = true;
             return;
           }
-        } else if (!renderingStale) {
-          showError(
-            "ヒートマップデータの取得に時間がかかっています。再度お試しください。",
-          );
-          setLoading(false);
-          return;
+        } else {
+          const timeoutMessage =
+            "ヒートマップデータの取得に時間がかかっています。再度お試しください。";
+          if (renderingStale) {
+            // The stale snapshot is still useful context, but a bounded
+            // polling loop must not silently stop and leave users believing
+            // the refresh is still running. Keep the tiles and surface the
+            // timeout through the shared toast channel.
+            if (typeof showToast === "function") {
+              showToast(timeoutMessage);
+            }
+          } else {
+            showError(timeoutMessage);
+            setLoading(false);
+            return;
+          }
         }
       }
       const stocks = Array.isArray(data.stocks) ? data.stocks : [];

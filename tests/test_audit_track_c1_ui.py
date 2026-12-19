@@ -1075,6 +1075,117 @@ def test_ui_006_008_009_010_011_012_017_018_019_020_core_widgets() -> None:
     _run_node_script(script)
 
 
+def test_ui_heatmap_stale_polling_timeout_is_visible() -> None:
+    """Stale tiles may remain, but the 45s polling timeout must not be silent."""
+    script = _SHARED_NODE_HELPERS + r"""
+(async () => {
+  const hmEls = new Map();
+  const canvas2d = makeElement("div", "heatmap-canvas");
+  const canvas3d = makeElement("div", "heatmap-3d-canvas");
+  const tooltip = makeElement("div", "heatmap-tooltip");
+  const loading = makeElement("div", "heatmap-loading");
+  const updateTime = makeElement("div", "update-time");
+  const count = makeElement("div", "heatmap-count");
+  const btn2d = makeElement("button", "view-2d");
+  const btn3d = makeElement("button", "view-3d");
+  const controls3d = makeElement("div", "heatmap-3d-controls");
+  const toggleUs = makeElement("button", "toggle-us");
+  const toggleJp = makeElement("button", "toggle-jp");
+  const search = makeElement("input", "heatmap-search");
+  [canvas2d, canvas3d, tooltip, loading, updateTime, count, btn2d, btn3d,
+    controls3d, toggleUs, toggleJp, search].forEach((e) => hmEls.set(e.id, e));
+
+  let domReadyFn = null;
+  const pendingTimers = [];
+  let timerSeq = 0;
+  const toasts = [];
+  const hmCtx = {
+    document: {
+      body: makeElement("body"),
+      hidden: false,
+      addEventListener(t, fn) { if (t === "DOMContentLoaded") domReadyFn = fn; },
+      getElementById(id) { return hmEls.get(id) || null; },
+      createElement: (t) => makeElement(t),
+      querySelectorAll() { return []; },
+    },
+    window: {
+      innerWidth: 1280,
+      innerHeight: 800,
+      devicePixelRatio: 1,
+      addEventListener() {},
+      removeEventListener() {},
+      location: { href: "" },
+    },
+    apiFetch: async () => ({
+      data: {
+        stocks: [{
+          symbol: "AAPL", name: "Apple", market: "us", price: 150,
+          change_percent: 1, market_cap: 3e12, volume: 1000, sector: "Tech",
+        }],
+        stale: true,
+        fetching: true,
+        updated_at: 1700000000,
+      },
+    }),
+    AbortController,
+    setTimeout(fn, ms) {
+      const id = ++timerSeq;
+      pendingTimers.push({ id, fn, ms });
+      return id;
+    },
+    clearTimeout(id) {
+      const i = pendingTimers.findIndex((t) => t.id === id);
+      if (i >= 0) pendingTimers.splice(i, 1);
+    },
+    requestAnimationFrame() {},
+    cancelAnimationFrame() {},
+    showToast(message) { toasts.push(String(message)); },
+    logger: { error() {}, warn() {}, info() {} },
+    toFiniteNumber: (v, fb = 0) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? n : fb;
+    },
+    formatNumber: (v) => "$" + Number(v || 0).toFixed(2),
+    formatCompact: (v) => String(v || 0),
+    getColorSchemePreference: () => "us_standard",
+  };
+  hmCtx.window.window = hmCtx.window;
+  vm.createContext(hmCtx);
+  vm.runInContext(readRel("static/js/heatmap.js"), hmCtx);
+  domReadyFn();
+  await new Promise((r) => setImmediate(r));
+
+  assert(updateTime.textContent.startsWith("古いデータ "),
+    "stale disk snapshot must remain labelled with its original timestamp");
+  assert(Number(count.textContent) === 1, "stale tile count remains visible: " + count.textContent);
+  assert(canvas2d.querySelector(".heatmap-node") !== null,
+    "stale heatmap should still render while refresh is in flight");
+
+  // Consume the bounded 15 x 3s polling schedule. On the 16th response the
+  // client must surface the timeout instead of freezing on stale tiles.
+  let iterations = 0;
+  while (pendingTimers.length && iterations < 30) {
+    const timer = pendingTimers.shift();
+    timer.fn();
+    iterations += 1;
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+  }
+  assert(iterations === 15, "expected the bounded 15 polling retries");
+  assert(pendingTimers.length === 0, "polling must stop after the retry cap");
+  assert(canvas2d.querySelector(".heatmap-node") !== null,
+    "timeout handling must preserve the stale snapshot for context");
+  const errorVisible = canvas2d.querySelector(".heatmap-error-state") !== null;
+  const timeoutToast = toasts.some((m) => m.includes("時間がかかっています"));
+  assert(errorVisible || timeoutToast,
+    "polling timeout must surface an error or retry guidance, not stop silently");
+
+  process.stdout.write("ok");
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+    _run_node_script(script)
+
+
 def test_ui_013_014_015_016_heatmap_settings_alerts_themes() -> None:
     """UI-013,014/API-003,015,016: heatmap tooltip/error persistence, settings/setup UX, FX>0, checkAlerts, CSS theme vars."""
     script = _SHARED_NODE_HELPERS + r"""

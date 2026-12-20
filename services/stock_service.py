@@ -1,7 +1,6 @@
 import copy
 import logging
 import threading
-import time
 from contextlib import contextmanager
 from datetime import UTC, datetime
 
@@ -218,9 +217,10 @@ def _history_attempt_with_retry(
 
 
 def _history_with_timeout(period_value, interval_value, symbol, market=None):
-    now = time.time()
-    # Clean up old circuit states occasionally
-    cleanup_history_circuit_state(now_ts=now)
+    # Clean up old circuit states occasionally. No explicit timestamp: the
+    # helper's own 120 s throttle applies only to that form, and passing one
+    # on every call bypassed it (full 2048-entry scan under the circuit lock).
+    cleanup_history_circuit_state()
 
     # Derive the key through the shared helper so the route, async task,
     # service, and provider all count failures in the same breaker bucket.
@@ -255,7 +255,11 @@ def _history_with_timeout(period_value, interval_value, symbol, market=None):
 
     try:
         normalized, outcome = _history_attempt_with_retry(
-            period_value, interval_value, symbol, market, short_cache_key
+            period_value,
+            interval_value,
+            symbol=symbol,
+            market=market,
+            short_cache_key=short_cache_key,
         )
         if outcome == "success":
             app_state.market.report_circuit_result(

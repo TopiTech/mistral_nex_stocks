@@ -174,7 +174,12 @@ async function apiFetch(url, options = {}, behaviors = {}) {
   if (!response.ok) {
     let errorBody;
     try {
-      errorBody = await response.json().catch(() => null);
+      errorBody = await readJsonWithTimeout(
+        response,
+        typeof FAST_FETCH_TIMEOUT_MS === "number"
+          ? FAST_FETCH_TIMEOUT_MS
+          : 10000,
+      ).catch(() => null);
     } catch (_e) {
       errorBody = null;
     }
@@ -1232,7 +1237,12 @@ function connectSSE(overrideMode) {
         );
         return null;
       }
-      const ticketData = await ticketResponse.json();
+      const ticketData = await readJsonWithTimeout(
+        ticketResponse,
+        typeof FAST_FETCH_TIMEOUT_MS === "number"
+          ? FAST_FETCH_TIMEOUT_MS
+          : 10000,
+      );
       if (!ticketData?.ok) {
         $logger.warn(
           "[connectSSE] Ticket endpoint returned an invalid response",

@@ -625,7 +625,16 @@ async function sendNativeMessage(message, retries = 3) {
 
 async function openRoute(route) {
   const health = await checkHealth();
-  const base = health.ok ? health.base : BACKEND_URLS[0];
+  if (!health.ok) {
+    // The popup contract treats a non-ok result as "show the error"; opening
+    // the first candidate URL anyway would land on a connection-refused tab.
+    return {
+      ok: false,
+      error:
+        "バックエンドに接続できません。先にバックエンドを起動してください。",
+    };
+  }
+  const base = health.base;
   const sanitizedRoute = sanitizeRoute(route);
   await chrome.tabs.create({ url: `${base}${sanitizedRoute}` });
   return { ok: true, base, route: sanitizedRoute };

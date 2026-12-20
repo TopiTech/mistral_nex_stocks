@@ -568,13 +568,23 @@ def _extract_pts_price_data(html: str) -> str | None:
                     ch = html[i]
                     if is_escaped_marker:
                         if ch == "\\":
-                            if i + 1 < end_limit:
-                                nxt = html[i + 1]
-                                if nxt == '"':
+                            # Count the whole backslash run. In the JS source every
+                            # JSON quote is written as \", so a quote preceded by N
+                            # backslashes is structural only when the JSON-level
+                            # count (N-1) is even - i.e. N % 4 == 1. Treating every
+                            # \" as a toggle inverted string state on an escaped
+                            # quote inside a value (\\\"), losing the segment.
+                            run_end = i
+                            while run_end < end_limit and html[run_end] == "\\":
+                                run_end += 1
+                            run_len = run_end - i
+                            if run_end < end_limit and html[run_end] == '"':
+                                if run_len % 4 == 1:
                                     in_string = not in_string
-                                i += 2
-                                continue
-                            break
+                                i = run_end + 1
+                            else:
+                                i = run_end
+                            continue
                         if ch == '"':
                             # Unescaped quote terminates the enclosing JS string literal.
                             break
@@ -657,13 +667,23 @@ def _extract_next_data_quotes(html: str) -> dict[str, str] | None:
             data = json.loads(html_mod.unescape(m.group(1)))
 
         def _find_quote(node: Any, depth: int = 0) -> dict[str, Any] | None:
-            if depth > 8 or not isinstance(node, dict):
+            if depth > 8:
+                return None
+            if isinstance(node, list):
+                # Next.js page data nests quote blocks under lists; the
+                # dict-only walk silently missed every one of them.
+                for item in node:
+                    found = _find_quote(item, depth + 1)
+                    if found:
+                        return found
+                return None
+            if not isinstance(node, dict):
                 return None
             price_obj = node.get("price")
             if isinstance(price_obj, dict) and "value" in price_obj:
                 return node
             for value in node.values():
-                if isinstance(value, dict):
+                if isinstance(value, (dict, list)):
                     found = _find_quote(value, depth + 1)
                     if found:
                         return found

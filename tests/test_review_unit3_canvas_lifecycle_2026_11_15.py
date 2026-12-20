@@ -811,6 +811,9 @@ def test_error_extraction_prioritizes_details_reason():
     Error,
     FAST_FETCH_TIMEOUT_MS: 2000,
     getOrCreateSetupAbortController: () => ({ signal: {} }),
+    // utils.js loads before setup.js in the real page (base.html); the
+    // extracted function now bounds its body read through this helper.
+    readJsonWithTimeout: async (res) => res.json(),
     fetchWithTimeout: async () => ({
       ok: false,
       status: 500,

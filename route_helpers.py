@@ -2454,9 +2454,16 @@ def remove_stock_from_caches(symbol, market):
             app_state.market.target_stocks_cache,
             app_state.market.current_stocks_cache,
         ):
-            if norm_market not in cache:
-                cache[norm_market] = []
-            cache[norm_market] = [s for s in cache[norm_market] if s.get("symbol") != symbol]
+            rows = cache.get(norm_market)
+            if not isinstance(rows, list):
+                rows = []
+            # Cached rows are untrusted persisted data (the sibling readers in
+            # this module and bg/sync check ``isinstance(row, dict)``). A
+            # malformed row must not turn a watchlist delete into a 500 after
+            # the mutation was already persisted; keep non-dict rows untouched.
+            cache[norm_market] = [
+                s for s in rows if not (isinstance(s, dict) and s.get("symbol") == symbol)
+            ]
         mark_fn = getattr(app_state.market, "mark_watchlist_removed", None)
         if callable(mark_fn):
             mark_fn(symbol, norm_market)

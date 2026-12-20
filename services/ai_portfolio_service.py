@@ -454,14 +454,22 @@ def _load_saved_ai_portfolios_strict(*, master_key: str | None = None) -> list[d
                     continue
                 raise
             except FileNotFoundError:
+                if not storage_file.exists():
+                    # Vanished between the earlier exists() check and open():
+                    # there is nothing to load, so an empty database is the
+                    # accurate answer rather than a storage error.
+                    return []
                 if attempt < 3:
                     time.sleep(0.015 * (attempt + 1))
-                    if not storage_file.exists():
-                        return []
                     continue
                 raise
         if data is None:
-            return []
+            # A JSON ``null`` root is not an empty database: treating it as []
+            # would make a corrupt/truncated file look like "no saved
+            # portfolios" and the next save would replace the only copy.
+            raise PortfolioStorageError(
+                "saved AI portfolio database has an unsupported format"
+            )
         if isinstance(data, list):
             # Legacy plaintext database (pre-encryption) - read compatibility.
             return _sanitize_stored_ai_portfolios(data)

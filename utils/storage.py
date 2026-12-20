@@ -661,7 +661,18 @@ def load_user_stocks(force=False):
             )
             return
 
-        if isinstance(raw_data, dict) and "scheme" in raw_data and "value" in raw_data:
+        if isinstance(raw_data, dict) and "scheme" in raw_data:
+            if "value" not in raw_data:
+                # Encrypted-envelope shape without ciphertext (partial write,
+                # hand edit, or an older key name). Treating it as a plaintext
+                # portfolio would pass the root check, clear every in-memory
+                # holding, and let the next save overwrite the only
+                # recoverable file. Same rule as _user_stocks_target_is_complete.
+                _mark_user_stocks_load_failure(
+                    "Encrypted user_stocks.json envelope is missing its ciphertext.",
+                    start_rev=start_rev,
+                )
+                return
             _master_key = config_store.get_or_create_master_key()
             unprotected = unprotect_data(
                 raw_data, key_name="user_stocks", master_key=_master_key

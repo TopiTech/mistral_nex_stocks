@@ -182,11 +182,16 @@ def _normalize_for_history(content: object) -> str:
     and can be replayed to the model on subsequent turns.
     """
     if isinstance(content, str):
-        return _clean_reasoning_tags(content)
+        return strip_lone_surrogates(_clean_reasoning_tags(content))
     try:
-        return json.dumps(content, ensure_ascii=False)
+        # ``ensure_ascii=False`` keeps a lone surrogate (accepted by
+        # ``json.loads`` from a ``"\\ud800"`` escape) in the dumped string;
+        # chat_history then encrypts it with Fernet, whose UTF-8 encode raises
+        # UnicodeEncodeError and silently loses the assistant turn. Mirror the
+        # streaming path, which already strips surrogates before persisting.
+        return strip_lone_surrogates(json.dumps(content, ensure_ascii=False))
     except Exception:
-        return str(content)
+        return strip_lone_surrogates(str(content))
 
 
 def _safe_prompt_field(value, max_len: int = 200) -> str:
@@ -319,6 +324,43 @@ def invalidate_news_caches() -> None:
                 if isinstance(key, str) and key.startswith("news_bundle_latest_")
             ]:
                 cache_bucket.pop(k, None)
+
+
+def _publish_latest_news_bundle(
+    latest_cache_key: str,
+    bundle: dict[str, Any],
+    provider_sig: str,
+    started_at: float,
+) -> bool:
+    """Publish a completed news bundle unless a newer job already published one.
+
+    The SWR job (``news_<strategy>``) and a forced refresh
+    (``news_<strategy>_force``) use different in-flight keys, so they can run
+    concurrently. Without an ordering guard, the job that started earlier but
+    finishes last overwrites the fresher bundle and stamps it with a fresh
+    timestamp, which suppresses revalidation for the whole cache duration.
+
+    ``started_at`` is the wall-clock start of the producing job; a stored
+    ``_ts`` newer than it proves another job started (and published) later.
+    All writers serialize on ``news_fetch_lock`` so the compare-and-set is
+    atomic with respect to each other.
+    """
+    from utils.caching import _get_cached_value, _set_cached_value
+
+    with news_fetch_lock:
+        raw_ts = _get_cached_value(f"{latest_cache_key}_ts", duration=86400, default=0.0)
+        try:
+            current_ts = float(raw_ts or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            current_ts = 0.0
+        if not math.isfinite(current_ts):
+            current_ts = 0.0
+        if current_ts > started_at:
+            return False
+        _set_cached_value(latest_cache_key, bundle, duration=86400)
+        _set_cached_value(f"{latest_cache_key}_ts", time.time(), duration=86400)
+        _set_cached_value(f"{latest_cache_key}_sig", provider_sig, duration=86400)
+        return True
 
 # Module-level tracking for in-flight chat completions (mirrors news pattern)
 chat_fetch_lock = threading.Lock()
@@ -1629,7 +1671,7 @@ def api_news():
     news_token_cache_key = f"{inflight_key}:{news_token}" if news_token else None
 
     from constants import CACHE_DURATION_NEWS
-    from utils.caching import _get_cached_value, _set_cached_value
+    from utils.caching import _get_cached_value
 
     latest_bundle = (
         None if is_preview else _get_cached_value(latest_cache_key, duration=86400)
@@ -1729,10 +1771,11 @@ def api_news():
                         swr_holder["step"] = "done"
                         swr_holder["message"] = "ニュース要約の生成が完了しました"
                         if not is_preview and _is_cacheable_news_bundle(res):
-                            _set_cached_value(latest_cache_key, res, duration=86400)
-                            _set_cached_value(f"{latest_cache_key}_ts", time.time(), duration=86400)
-                            _set_cached_value(
-                                f"{latest_cache_key}_sig", current_news_sig, duration=86400
+                            _publish_latest_news_bundle(
+                                latest_cache_key,
+                                res,
+                                current_news_sig,
+                                float(swr_holder.get("start_time") or 0.0),
                             )
                     except Exception as exc:
                         swr_holder["error"] = exc
@@ -1774,7 +1817,12 @@ def api_news():
                 news_result_provider_sigs.pop(news_token_cache_key, None)
                 cached_news = None
             if cached_news is None:
-                uncacheable_news = news_uncacheable_results.pop(news_token_cache_key, None)
+                # Do not pop: the uncacheable bundle is the idempotent result
+                # for this request_token. Consuming it here made the NEXT poll
+                # with the same token see no cached result and no in-flight
+                # holder, so it claimed a brand-new job and paid for another
+                # LLM generation. The TTLCache already bounds lifetime.
+                uncacheable_news = news_uncacheable_results.get(news_token_cache_key)
         if cached_news is None and uncacheable_news is None:
             if inflight_key in news_fetch_inflight:
                 result_holder = news_fetch_inflight[inflight_key]
@@ -1842,10 +1890,11 @@ def api_news():
                 result_holder["step"] = "done"
                 result_holder["message"] = "ニュース要約の生成が完了しました"
                 if not is_preview and _is_cacheable_news_bundle(res):
-                    _set_cached_value(latest_cache_key, res, duration=86400)
-                    _set_cached_value(f"{latest_cache_key}_ts", time.time(), duration=86400)
-                    _set_cached_value(
-                        f"{latest_cache_key}_sig", current_news_sig, duration=86400
+                    _publish_latest_news_bundle(
+                        latest_cache_key,
+                        res,
+                        current_news_sig,
+                        float(result_holder.get("start_time") or 0.0),
                     )
             except Exception as exc:
                 current_app.logger.exception(

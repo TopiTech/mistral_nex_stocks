@@ -589,7 +589,10 @@ async function refreshCredentialState() {
       { cache: "no-store" },
       FAST_FETCH_TIMEOUT_MS,
     );
-    const data = await response.json().catch(() => ({}));
+    const data = await readJsonWithTimeout(
+      response,
+      FAST_FETCH_TIMEOUT_MS,
+    ).catch(() => ({}));
     if (response.ok && data && data.ok !== false) {
       // Update credential flags from the backend response (not just static APP_CONFIG)
       HAS_MISTRAL_API_KEY = _hasAiAccess(data);
@@ -924,7 +927,26 @@ function getSparklineSignature(data) {
 function isElementInViewport(el) {
   if (!el) return false;
   // Use IntersectionObserver-driven visibility cache to avoid reflows
-  return el.dataset.visible === "true";
+  if (el.dataset.visible === "true") return true;
+  if (typeof IntersectionObserver !== "undefined") return false;
+  // No IntersectionObserver (old browser): the observer fallback never sets
+  // data-visible, which used to disable sparklines and lazy chart refresh
+  // forever. Fall back to a one-off layout check in that environment only.
+  try {
+    const rect = el.getBoundingClientRect();
+    const viewportWidth = window.innerWidth || 0;
+    const viewportHeight = window.innerHeight || 0;
+    return (
+      rect.bottom >= 0 &&
+      rect.right >= 0 &&
+      rect.top <= viewportHeight &&
+      rect.left <= viewportWidth
+    );
+  } catch (_e) {
+    // Detached/hidden element without layout: keep the historical "visible"
+    // decision to the observer path rather than blocking rendering.
+    return true;
+  }
 }
 
 function shouldUpdateSparkline(wrapper, stockKey, data) {

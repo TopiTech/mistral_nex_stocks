@@ -184,6 +184,13 @@ def test_concurrent_cleanup_history_circuit_and_disk_cache(tmp_path: Path) -> No
     from market_state import CircuitState
 
     barrier = threading.Barrier(8)
+    # The cleanup helper throttles repeated no-timestamp calls. Another test in
+    # the same process may have just run it (e.g. through stock_service), so
+    # reset the throttle to keep this concurrency test order-independent.
+    import route_helpers
+
+    previous_cleanup_ts = route_helpers._circuit_cleanup_ts
+    route_helpers._circuit_cleanup_ts = 0.0
     try:
         with app_state.market.history_circuit_lock:
             for idx in range(20):
@@ -213,6 +220,7 @@ def test_concurrent_cleanup_history_circuit_and_disk_cache(tmp_path: Path) -> No
             for idx in range(20):
                 assert f"CONC_STALE_{idx}" not in app_state.market.history_circuit_state
     finally:
+        route_helpers._circuit_cleanup_ts = previous_cleanup_ts
         with app_state.market.history_circuit_lock:
             for idx in range(20):
                 app_state.market.history_circuit_state.pop(f"CONC_STALE_{idx}", None)

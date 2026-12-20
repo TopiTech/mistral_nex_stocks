@@ -429,7 +429,17 @@
       if (!ctx) return;
       ctx.save();
       ctx.scale(this.dpr, this.dpr);
+      try {
+        this._drawFrame(ctx, stateData, dt, animTime, isReducedMotion);
+      } finally {
+        // An exception in any drawing helper must not skip the restore: the
+        // frame loop keeps running, so each later frame would compound the
+        // dpr scale and grow the saved state stack without bound.
+        ctx.restore();
+      }
+    }
 
+    _drawFrame(ctx, stateData, dt, animTime, isReducedMotion) {
       // 1. Cosmic Deep Space Background
       this.renderBackground(ctx, animTime);
 
@@ -466,8 +476,6 @@
 
       // 8. Hover HUD Tooltip (if hovering)
       this.renderHoverTooltip(ctx, stateData);
-
-      ctx.restore();
     }
 
     renderShockwaves(ctx, dt) {

@@ -493,6 +493,13 @@ def _sliding_window_allow(
                     # Secret-disclosing buckets must not fall open: a fresh
                     # host process has an empty in-process window, so it would
                     # otherwise get the whole budget on every lock timeout.
+                    # Close the ledger fd we opened: this early return skips
+                    # the shared close at the end of the function.
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    fd = -1
                     return False
         merged = sorted(set(merged))
         allowed = len(merged) < max_events

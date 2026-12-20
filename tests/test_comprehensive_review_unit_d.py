@@ -220,6 +220,9 @@ const stateCtx = {
     }),
   }),
   FAST_FETCH_TIMEOUT_MS: 3000,
+  // utils.js loads before state.js in the real page; the body read now goes
+  // through this bounded helper.
+  readJsonWithTimeout: async (response) => response.json(),
   console,
   process,
   Map,

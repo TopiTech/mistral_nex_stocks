@@ -1073,9 +1073,7 @@ function readCsrfToken() {
 function isCsrfRejection(response) {
   const contentType = response.headers.get("Content-Type") || "";
   if (!contentType.includes("application/json")) return Promise.resolve(false);
-  return response
-    .clone()
-    .json()
+  return readJsonWithTimeout(response.clone(), FAST_FETCH_TIMEOUT_MS)
     .then((data) => {
       const reason = String(
         (data && data.details && data.details.reason) ||
@@ -1115,7 +1113,9 @@ function refreshCsrfToken() {
         FAST_FETCH_TIMEOUT_MS,
       );
       if (!res.ok) return false;
-      const data = await res.json().catch(() => null);
+      const data = await readJsonWithTimeout(res, FAST_FETCH_TIMEOUT_MS).catch(
+        () => null,
+      );
       const token =
         data && typeof data.csrf_token === "string" ? data.csrf_token : "";
       if (!token) return false;

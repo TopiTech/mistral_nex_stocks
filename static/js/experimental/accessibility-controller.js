@@ -18,6 +18,10 @@
 
       this.bindEvents();
       this.bindState();
+      // subscribe() only fires on later changes, so the toggle UI would
+      // contradict the renderer's initial (stored/OS) reduced-motion state.
+      // Sync it once without announcing the initial state as a change.
+      this.updateMotionUI(Boolean(this.state?.state?.reducedMotion), false);
     }
 
     bindEvents() {
@@ -481,7 +485,7 @@
       );
     }
 
-    updateMotionUI(isReduced) {
+    updateMotionUI(isReduced, announceChange = true) {
       if (!this.els.motionBtn) return;
       this.els.motionBtn.classList.toggle("active", isReduced);
       this.els.motionBtn.setAttribute("aria-pressed", String(isReduced));
@@ -490,6 +494,7 @@
         : "モーションを軽減する (M)";
       const icon = this.els.motionBtn.querySelector(".btn-icon");
       if (icon) icon.textContent = isReduced ? "⚡" : "✨";
+      if (!announceChange) return;
       this.announce(
         isReduced
           ? "モーション軽減が有効になりました"

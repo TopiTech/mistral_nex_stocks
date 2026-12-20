@@ -2009,6 +2009,7 @@ function renderInitialLoadingTimeoutState() {
       _teardownStockWrapper(w);
     });
     container.textContent = "";
+    container.setAttribute("aria-busy", "false");
     container.appendChild(
       createEl(
         "div",

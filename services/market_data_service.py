@@ -63,7 +63,11 @@ def _extract_change_pct(data_dict: dict[str, Any]) -> float:
         "priceChangePercent",
         "changePercent",
     ):
-        val = normalize_optional_number(data_dict.get(key), allow_negative=True)
+        # allow_zero: a flat quote (0.00%) is valid data. Rejecting it made the
+        # loop fall through to a raw provider key that may carry a stale value.
+        val = normalize_optional_number(
+            data_dict.get(key), allow_negative=True, allow_zero=True
+        )
         if val is not None:
             return val
     return 0.0
@@ -71,7 +75,9 @@ def _extract_change_pct(data_dict: dict[str, Any]) -> float:
 
 def _extract_change_val(data_dict: dict[str, Any]) -> float:
     for key in ("change", "change_value", "regularMarketChange"):
-        val = normalize_optional_number(data_dict.get(key), allow_negative=True)
+        val = normalize_optional_number(
+            data_dict.get(key), allow_negative=True, allow_zero=True
+        )
         if val is not None:
             return val
     return 0.0

@@ -317,7 +317,9 @@ async function getCredentialState() {
     },
     FAST_FETCH_TIMEOUT_MS,
   );
-  const data = await response.json().catch(() => ({}));
+  const data = await readJsonWithTimeout(response, FAST_FETCH_TIMEOUT_MS).catch(
+    () => ({}),
+  );
   if (!response.ok || data.ok === false) {
     throw new Error(
       data.details?.reason ||

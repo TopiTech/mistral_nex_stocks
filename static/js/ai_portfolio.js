@@ -570,6 +570,11 @@
     aiPortfolioRequestGeneration += 1;
     if (aiPortfolioAbortController) aiPortfolioAbortController.abort();
     aiPortfolioAbortController = null;
+    // The aborted request's finally() sees a stale generation and refuses to
+    // clear the loading state, so cancellation must clear it here. Otherwise
+    // isLoadingPortfolio stays true and the save/copy/rebalance buttons remain
+    // disabled after switching views.
+    showLoadingState(false);
   }
 
   function delayWithAbort(ms, signal) {

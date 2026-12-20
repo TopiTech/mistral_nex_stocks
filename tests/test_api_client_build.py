@@ -150,3 +150,107 @@ def test_tradingview_manager_idx_market_support() -> None:
 
     assert '["us", "jp", "idx"]' in content
     assert 'const markets = ["us", "jp", "idx"];' in content
+
+
+def test_api_client_sse_signal_abort_detaches_listener() -> None:
+    """Aborting the {signal} of a custom SSE listener must detach it.
+
+    DOM semantics: once the signal aborts, the listener is removed and can
+    never be invoked again. The client wraps custom-event listeners to reset
+    its heartbeat timer, and its abort fallback used to drop only the internal
+    tracking entry, leaving the wrapped listener attached to the EventSource.
+    """
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to verify the generated API client")
+
+    script = r"""
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+
+class FakeEventSource {
+  constructor(url) {
+    this.url = url;
+    this.listeners = new Map();
+    this.closed = false;
+  }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+  removeEventListener(type, fn) {
+    const list = this.listeners.get(type) || [];
+    const idx = list.indexOf(fn);
+    if (idx >= 0) list.splice(idx, 1);
+  }
+  dispatch(type, event) {
+    for (const fn of [...(this.listeners.get(type) || [])]) {
+      if (typeof fn === "function") fn.call(this, event);
+      else if (fn && typeof fn.handleEvent === "function") fn.handleEvent(event);
+    }
+  }
+  close() {
+    this.closed = true;
+  }
+}
+
+const source = fs.readFileSync(
+  path.join(process.cwd(), "static", "js", "api_client.js"),
+  "utf8",
+);
+const context = {
+  console,
+  setTimeout,
+  clearTimeout,
+  setInterval,
+  clearInterval,
+  AbortController,
+  EventSource: FakeEventSource,
+  document: {
+    hidden: false,
+    addEventListener() {},
+    removeEventListener() {},
+  },
+  window: { addEventListener() {}, removeEventListener() {} },
+};
+context.globalThis = context;
+vm.createContext(context);
+vm.runInContext(source, context, { filename: "api_client.js" });
+
+const client = new context.window.APIClient("/api");
+client.openSSE("https://example.test/api/stream", () => {}, () => {}, {});
+const es = client.currentEventSource;
+if (!(es instanceof FakeEventSource)) {
+  throw new Error("fake EventSource was not used");
+}
+
+let called = 0;
+const controller = new AbortController();
+es.addEventListener(
+  "realtime_update",
+  () => {
+    called += 1;
+  },
+  { signal: controller.signal },
+);
+controller.abort();
+es.dispatch("realtime_update", { lastEventId: "1" });
+if (called !== 0) {
+  throw new Error(`listener still invoked after abort (called=${called})`);
+}
+
+client.closeSSE();
+process.stdout.write("ok");
+"""
+    result = subprocess.run(
+        [node, "-"],
+        cwd=ROOT_DIR,
+        input=script,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    assert result.stdout == "ok"

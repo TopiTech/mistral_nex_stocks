@@ -415,6 +415,10 @@ class APIClient {
       const getCaptureFlag = (options) =>
         typeof options === "boolean" ? options : Boolean(options?.capture);
       const listenerMap = new WeakMap();
+      // Abort handlers registered for {signal} must be unregistered again when
+      // the tracked listener is removed (explicitly or via `once`); otherwise
+      // every short-lived listener keeps a closure alive on its signal.
+      const abortCleanupMap = new WeakMap();
       const removeTrackedEntry = (listenerObj, type, capture) => {
         const typeMap = listenerMap.get(listenerObj);
         const captureMap = typeMap?.get(type);
@@ -426,6 +430,11 @@ class APIClient {
           if (typeMap.size === 0) {
             listenerMap.delete(listenerObj);
           }
+        }
+        const abortCleanup = abortCleanupMap.get(existing);
+        if (abortCleanup) {
+          abortCleanupMap.delete(existing);
+          abortCleanup();
         }
         return existing;
       };
@@ -490,13 +499,22 @@ class APIClient {
           };
           captureMap.set(capture, wrappedListener);
           if (optsObj?.signal) {
-            optsObj.signal.addEventListener(
-              "abort",
-              () => {
-                removeTrackedEntry(listener, type, capture);
-              },
-              { once: true },
-            );
+            const signal = optsObj.signal;
+            // DOM semantics: aborting the signal detaches the listener. The
+            // tracking entry alone is not enough - the wrapped listener would
+            // stay attached to the EventSource and keep firing after abort.
+            const onAbort = () => {
+              removeTrackedEntry(listener, type, capture);
+              origRemoveEventListener(
+                type,
+                wrappedListener,
+                eventListenerOptions,
+              );
+            };
+            abortCleanupMap.set(wrappedListener, () => {
+              signal.removeEventListener("abort", onAbort);
+            });
+            signal.addEventListener("abort", onAbort, { once: true });
           }
           return origAddEventListener(
             type,

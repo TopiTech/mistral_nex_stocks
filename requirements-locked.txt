@@ -102,11 +102,14 @@ h2==4.4.1
 hpack==4.2.0
     # via h2
 httpcore==1.0.9
-    # via httpx
+    # via
+    #   httpx
+    #   mistral-nex-stocks
 httpcore2==2.16.2 ; sys_platform != 'emscripten'
     # via httpx2
 httpx==0.28.1
     # via
+    #   mistral-nex-stocks
     #   mistralai-agents
     #   mistralai-vibe-harness
     #   mistralai-vibe-sdk

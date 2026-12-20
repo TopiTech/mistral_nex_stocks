@@ -6,7 +6,7 @@ import os
 import tempfile
 from pathlib import Path
 
-from flask import Flask
+from flask import Flask, url_for
 
 from app_factory.wiring import _configure_static_cache_buster
 
@@ -64,14 +64,9 @@ def test_static_url_directory_traversal_fallbacks_safely() -> None:
 
                 for bad_path in traversal_cases:
                     result = static_url_func(bad_path)
-                    # Must not contain cache-busting query parameter
+                    expected = url_for("static", filename=bad_path)
+                    assert result == expected
                     assert "?v=" not in result
-                    assert (
-                        "outside_secret.txt" in result
-                        or "passwd" in result
-                        or "ini" in result
-                        or "cmd.exe" in result
-                    )
         finally:
             try:
                 outside_file.unlink(missing_ok=True)

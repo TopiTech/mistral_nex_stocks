@@ -292,6 +292,42 @@ def test_requirements_txt_matches_pyproject_ranges():
     )
 
 
+def test_direct_http_imports_are_declared() -> None:
+    """Direct first-party httpx/httpcore imports must be declared dependencies."""
+    production_files: list[Path] = list(ROOT.glob("*.py"))
+    packages = (
+        "app_factory",
+        "bg",
+        "config",
+        "native_host",
+        "routes",
+        "schemas",
+        "services",
+        "utils",
+    )
+    for package in packages:
+        production_files.extend((ROOT / package).rglob("*.py"))
+
+    imported: set[str] = set()
+    for path in production_files:
+        text = path.read_text(encoding="utf-8")
+        if re.search(r"^\s*(?:import|from)\s+httpx\b", text, re.MULTILINE):
+            imported.add("httpx")
+        if re.search(r"^\s*(?:import|from)\s+httpcore\b", text, re.MULTILINE):
+            imported.add("httpcore")
+
+    pyproject = _read_pyproject_dependencies()
+    requirements = _read_requirements_map("requirements.txt")
+    missing_pyproject = sorted(imported - set(pyproject))
+    missing_requirements = sorted(imported - set(requirements))
+    assert not missing_pyproject, (
+        f"Direct imports missing from pyproject.toml dependencies: {missing_pyproject}"
+    )
+    assert not missing_requirements, (
+        f"Direct imports missing from requirements.txt: {missing_requirements}"
+    )
+
+
 def _read_pyproject_dependency_group(group: str) -> dict[str, str]:
     """Map lowercase package name -> spec string from pyproject.toml dependency-groups."""
     import tomllib

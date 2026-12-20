@@ -104,6 +104,7 @@ ENV/
 .letta/
 .agent/
 .pi/
+.dirac-cache/
 
 # Node.js
 node_modules/

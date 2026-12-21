@@ -13,7 +13,7 @@ from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 from constants import MAX_JSON_SIZE
 from route_helpers import rate_limit
 from routes.system.blueprint import api_system_bp
-from utils.text_utils import _read_bounded_request_body
+from utils.text_utils import _read_bounded_request_body, strip_lone_surrogates
 
 _CSP_LOG_URI_FIELDS = frozenset({"document-uri", "blocked-uri", "source-file", "referrer"})
 _CSP_LOG_TOKEN_FIELDS = frozenset({"violated-directive", "effective-directive", "disposition"})
@@ -25,7 +25,11 @@ def _clean_csp_log_text(value: Any, max_chars: int) -> str | None:
     """Bound untrusted CSP text and remove all control characters for logs."""
     if not isinstance(value, str):
         return None
-    return "".join(char for char in value[:max_chars] if ord(char) >= 0x20 and ord(char) != 0x7F)
+    return "".join(
+        char
+        for char in strip_lone_surrogates(value[:max_chars])
+        if ord(char) >= 0x20 and ord(char) != 0x7F
+    )
 
 
 def _csp_origin_for_log(value: Any) -> str | None:

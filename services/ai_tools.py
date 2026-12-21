@@ -196,7 +196,7 @@ def execute_mistral_tool_call(tool_name: str, arguments: dict[str, Any] | str) -
     # control characters, or an unbounded prompt-sized payload).
     if not isinstance(tool_name, str):
         return {"error": "未対応のツールです"}
-    logger.info("Executing Mistral tool call: %s", tool_name[:80])
+    logger.info("Executing Mistral tool call: %s", _sanitize_single_line_text(tool_name, max_len=80))
 
     try:
         if tool_name == "get_stock_quote":
@@ -210,7 +210,11 @@ def execute_mistral_tool_call(tool_name: str, arguments: dict[str, Any] | str) -
         else:
             return {"error": "未対応のツールです"}
     except Exception as exc:
-        logger.warning("Tool %s execution failed error_type=%s", tool_name[:80], type(exc).__name__)
+        logger.warning(
+            "Tool %s execution failed error_type=%s",
+            _sanitize_single_line_text(tool_name, max_len=80),
+            type(exc).__name__,
+        )
         # Tool results are supplied to the model and can be reflected in its
         # final response. Do not pass provider/implementation diagnostics into
         # that prompt; retain them only in the server log.

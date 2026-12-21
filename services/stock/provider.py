@@ -394,6 +394,7 @@ class YFinanceProvider(BaseStockProvider):
                 return pd.DataFrame()
             if outcome == "success":
                 m_state.report_circuit_result("yfinance_history", success=True, symbol=circuit_key)
+                probe_claimed = False
             return normalized
         except (TimeoutError, RequestsTimeout, CurlRequestsTimeout):
             m_state.report_circuit_result(
@@ -403,6 +404,7 @@ class YFinanceProvider(BaseStockProvider):
                 threshold=HISTORY_CIRCUIT_BREAKER_THRESHOLD,
                 open_sec=HISTORY_CIRCUIT_BREAKER_OPEN_SEC,
             )
+            probe_claimed = False
             raise
         except Exception as exc:
             exc_name = type(exc).__name__
@@ -418,6 +420,7 @@ class YFinanceProvider(BaseStockProvider):
                     threshold=HISTORY_CIRCUIT_BREAKER_THRESHOLD,
                     open_sec=HISTORY_CIRCUIT_BREAKER_OPEN_SEC,
                 )
+                probe_claimed = False
             raise
         finally:
             if probe_claimed and hasattr(m_state, "release_circuit_probe"):

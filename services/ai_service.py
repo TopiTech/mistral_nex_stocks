@@ -407,7 +407,11 @@ def _repair_json_with_llm(
             )
             return fallback, ""
 
-        from utils.validators import normalize_chat_parse_payload
+        from utils.validators import (
+            _reject_nonfinite,
+            _reject_nonfinite_float,
+            normalize_chat_parse_payload,
+        )
 
         parsed_direct = normalize_chat_parse_payload(response)
         if isinstance(parsed_direct, dict):
@@ -417,7 +421,11 @@ def _repair_json_with_llm(
         if not repaired_json_str:
             return fallback, repaired_content
         try:
-            parsed_obj = json.loads(repaired_json_str)
+            parsed_obj = json.loads(
+                repaired_json_str,
+                parse_constant=_reject_nonfinite,
+                parse_float=_reject_nonfinite_float,
+            )
         except (ValueError, TypeError):
             return fallback, repaired_content
         if not isinstance(parsed_obj, dict):
@@ -1824,7 +1832,12 @@ def call_mistral_chat(
                         msg_dict["parsed"] = dumped
                         msg_dict["content"] = dumped
                     elif first_choice is not None and msg_dict is not None:
-                        from utils.validators import extract_chat_content, extract_json_payload
+                        from utils.validators import (
+                            _reject_nonfinite,
+                            _reject_nonfinite_float,
+                            extract_chat_content,
+                            extract_json_payload,
+                        )
 
                         extracted = extract_chat_content(data, preserve_for_history=False)
                         if extracted and not _is_chat_content_failure(extracted):
@@ -1838,7 +1851,11 @@ def call_mistral_chat(
                                 msg_dict["content"] = dumped
                             except Exception:
                                 try:
-                                    raw_dict = json.loads(json_str or extracted)
+                                    raw_dict = json.loads(
+                                        json_str or extracted,
+                                        parse_constant=_reject_nonfinite,
+                                        parse_float=_reject_nonfinite_float,
+                                    )
                                     if isinstance(raw_dict, dict):
                                         msg_dict["parsed"] = raw_dict
                                         msg_dict["content"] = raw_dict

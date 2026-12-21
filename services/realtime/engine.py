@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from collections.abc import Generator
@@ -262,8 +263,10 @@ class RealtimeMarketEngine:
             if prev_close and prev_close > 0:
                 change = price - prev_close
                 change_pct = (change / prev_close) * 100
-                payload["change"] = round(change, decimals)
-                payload["change_percent"] = round(change_pct, 2)
+                if math.isfinite(change):
+                    payload["change"] = round(change, decimals)
+                if math.isfinite(change_pct):
+                    payload["change_percent"] = round(change_pct, 2)
                 payload["previous_close"] = prev_close
                 try:
                     from app_state import app_state
@@ -386,11 +389,14 @@ class RealtimeMarketEngine:
                 not has_ch or (raw_ch == 0.0 and abs(raw_price - prev_close) > 1e-4)
             ):
                 calc_change = raw_price - prev_close
-                payload["change"] = round(calc_change, decimals)
+                if math.isfinite(calc_change):
+                    payload["change"] = round(calc_change, decimals)
+                    has_ch = True
                 if not has_chp or raw_chp == 0.0:
-                    payload["change_percent"] = round((calc_change / prev_close) * 100, 2)
-                has_ch = True
-                has_chp = True
+                    calc_pct = (calc_change / prev_close) * 100
+                    if math.isfinite(calc_pct):
+                        payload["change_percent"] = round(calc_pct, 2)
+                        has_chp = True
 
         if "change" in payload:
             ch_val = _finite_numeric_value(payload["change"])

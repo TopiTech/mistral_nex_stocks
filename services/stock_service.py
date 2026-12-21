@@ -265,6 +265,7 @@ def _history_with_timeout(period_value, interval_value, symbol, market=None):
             app_state.market.report_circuit_result(
                 "yfinance_history", success=True, symbol=circuit_key
             )
+            probe_claimed = False
         return normalized
     except (TimeoutError, RequestsTimeout, CurlRequestsTimeout) as timeout_exc:
         if (
@@ -278,6 +279,7 @@ def _history_with_timeout(period_value, interval_value, symbol, market=None):
                 threshold=HISTORY_CIRCUIT_BREAKER_THRESHOLD,
                 open_sec=HISTORY_CIRCUIT_BREAKER_OPEN_SEC,
             )
+            probe_claimed = False
         raise
     except Exception as exc:
         exc_name = type(exc).__name__
@@ -293,6 +295,7 @@ def _history_with_timeout(period_value, interval_value, symbol, market=None):
                 threshold=HISTORY_CIRCUIT_BREAKER_THRESHOLD,
                 open_sec=HISTORY_CIRCUIT_BREAKER_OPEN_SEC,
             )
+            probe_claimed = False
         raise
     finally:
         if probe_claimed:

@@ -230,6 +230,16 @@
       this.inFlightRequests.clear();
     }
 
+    resume() {
+      const symbol = this.state?.state?.selectedSymbol;
+      const granularity = this.state?.state?.timeGranularity;
+      if (!symbol || !granularity) return;
+      const key = `${symbol}:${granularity}`;
+      if (!this.historyCache.has(key) && !this.inFlightRequests.has(key)) {
+        this.fetchHistoryForSymbol(symbol, granularity);
+      }
+    }
+
     destroy() {
       if (typeof this._unsubState === "function") {
         this._unsubState();

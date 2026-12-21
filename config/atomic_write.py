@@ -288,6 +288,7 @@ def _write_and_replace_with_fcntl_lock(
         import fcntl  # type: ignore[import-untyped]
 
         lock_fd = os.open(str(lock_file), os.O_CREAT | os.O_WRONLY, 0o600)
+        locked = False
         try:
             # DATA-4: mirror config/locks.py — bounded LOCK_EX|LOCK_NB retries
             # instead of an unbounded blocking LOCK_EX. A hung holder (slow
@@ -300,6 +301,7 @@ def _write_and_replace_with_fcntl_lock(
             for attempt in range(_FCNTL_LOCK_MAX_RETRIES):
                 try:
                     fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # type: ignore[attr-defined]
+                    locked = True
                     break
                 except OSError as fl_err:
                     if getattr(fl_err, "errno", None) not in (
@@ -318,10 +320,11 @@ def _write_and_replace_with_fcntl_lock(
             # stat, so a caller caching its payload can key it exactly.
             return _target_stat_key(target_file)
         finally:
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)  # type: ignore[attr-defined]
-            except OSError:
-                pass
+            if locked:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)  # type: ignore[attr-defined]
+                except OSError:
+                    pass
             try:
                 os.close(lock_fd)
             except OSError:

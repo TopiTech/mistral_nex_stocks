@@ -180,6 +180,7 @@
 
     suspend() {
       const hadInFlightAi = Boolean(this._abortController);
+      const hadInFlightNews = Boolean(this._newsAbortController);
       if (this._abortController) {
         this._abortController.abort();
         this._abortController = null;
@@ -187,6 +188,13 @@
       if (this._newsAbortController) {
         this._newsAbortController.abort();
         this._newsAbortController = null;
+      }
+      if (hadInFlightNews) {
+        const activeState = this.state?.state;
+        this._suspendedNewsSymbol =
+          activeState?.aiDiveOpen && activeState?.aiDiveSymbol
+            ? activeState.aiDiveSymbol
+            : null;
       }
       if (hadInFlightAi) {
         if (this.els.startAiBtn) {
@@ -202,6 +210,27 @@
           this.resetTier4Ai();
         }
       }
+    }
+
+    resume() {
+      const symbol = this._suspendedNewsSymbol;
+      this._suspendedNewsSymbol = null;
+      if (!symbol) return;
+      const activeState = this.state?.state;
+      if (!activeState?.aiDiveOpen || activeState.aiDiveSymbol !== symbol) {
+        return;
+      }
+      const foundStock =
+        activeState.stocks && typeof activeState.stocks.get === "function"
+          ? activeState.stocks.get(symbol)
+          : null;
+      const stock = foundStock || {
+        symbol,
+        name: symbol,
+        price: 0,
+        changePercent: 0,
+      };
+      this.fetchAndRenderNews(stock);
     }
 
     destroy() {
@@ -299,6 +328,7 @@
         this._newsAbortController.abort();
         this._newsAbortController = null;
       }
+      this._suspendedNewsSymbol = null;
       const returnFocusTarget = this._returnFocusTarget;
       this._returnFocusTarget = null;
       if (returnFocusTarget && document.contains(returnFocusTarget)) {

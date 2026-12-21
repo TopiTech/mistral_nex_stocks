@@ -790,6 +790,9 @@ async function fetchInitialStocks(force = false) {
     state.updateStocks(stocks);
 
     if (data.indices) {
+      if (typeof advanceIndicesFetchGeneration === "function") {
+        advanceIndicesFetchGeneration();
+      }
       updateIndicesBar(data.indices);
     }
 

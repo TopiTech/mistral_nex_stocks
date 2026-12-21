@@ -166,6 +166,17 @@ def _stock_is_default_or_user(symbol: str, market: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _get_stock_disk_cache_keep_expired(disk_key: str, *, ttl: float) -> Any:
+    """Read an entry from ``stock_disk_cache`` without unlinking expired files."""
+    from utils.disk_cache import StockDiskCache
+
+    cache = app_state.stock_disk_cache
+    ttl_int = int(ttl)
+    if isinstance(cache, StockDiskCache):
+        return cache.get(disk_key, ttl=ttl_int, unlink_expired=False)
+    return cache.get(disk_key, ttl=ttl_int)
+
+
 def get_stock_info_cached(symbol: str, *, cache_only: bool = False) -> dict:
     """Retrieve stock info including fundamentals with yfinance rate-limit protection and caching.
 
@@ -205,14 +216,7 @@ def get_stock_info_cached(symbol: str, *, cache_only: bool = False) -> dict:
     # ignore_ttl fallback paths remain intact if rate-limited or fetch fails.
     cached_disk = None
     try:
-        from utils.disk_cache import StockDiskCache
-
-        if isinstance(app_state.stock_disk_cache, StockDiskCache):
-            cached_disk = app_state.stock_disk_cache.get(
-                disk_key, ttl=86400, unlink_expired=False
-            )
-        else:
-            cached_disk = app_state.stock_disk_cache.get(disk_key, ttl=86400)
+        cached_disk = _get_stock_disk_cache_keep_expired(disk_key, ttl=86400)
     except (OSError, TypeError) as exc:
         logger.debug("Disk cache get failed for %s: %s", symbol, exc)
 
@@ -736,7 +740,7 @@ def get_current_usdjpy_rate(
     # 4. Check disk cache for recent history / info
     try:
         for disk_key in ("info_disk_USDJPY=X", "info_disk_USDJPY"):
-            cached_disk = app_state.stock_disk_cache.get(disk_key, ttl=max_age_sec)
+            cached_disk = _get_stock_disk_cache_keep_expired(disk_key, ttl=max_age_sec)
             if isinstance(cached_disk, dict):
                 p_val = (
                     cached_disk.get("regularMarketPrice")
@@ -849,7 +853,9 @@ def build_stock_payload(
                 info = dict(cached_short)
             else:
                 try:
-                    cached_disk = app_state.stock_disk_cache.get(f"info_disk_{symbol}", ttl=86400)
+                    cached_disk = _get_stock_disk_cache_keep_expired(
+                        f"info_disk_{symbol}", ttl=86400
+                    )
                     if (
                         isinstance(cached_disk, dict)
                         and cached_disk

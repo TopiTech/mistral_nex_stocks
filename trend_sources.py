@@ -325,11 +325,11 @@ YAHOO_NEWS_RSS_FEEDS = {
 _MAX_TREND_REDIRECTS = 3
 
 
-def normalize_url(url: str | None) -> str:
-    """Validate public http(s) URL syntax and normalize trailing slashes."""
+def _validate_http_url_syntax(url: str | None) -> str:
+    """Validate public http(s) URL syntax while preserving trailing slashes."""
     if not url or not isinstance(url, str):
         return ""
-    cleaned = url.strip().rstrip("/")
+    cleaned = url.strip()
     if not cleaned or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
         return ""
     try:
@@ -346,8 +346,14 @@ def normalize_url(url: str | None) -> str:
     return cleaned
 
 
+def normalize_url(url: str | None) -> str:
+    """Validate public http(s) URL syntax and normalize trailing slashes."""
+    cleaned = _validate_http_url_syntax(url)
+    return cleaned.rstrip("/") if cleaned else ""
+
+
 def _validate_public_http_url(url: str, *, check_dns: bool = False) -> str:
-    cleaned = normalize_url(url)
+    cleaned = _validate_http_url_syntax(url)
     if not cleaned:
         raise ValueError("Invalid or unsupported trend URL")
     parsed = urlsplit(cleaned)

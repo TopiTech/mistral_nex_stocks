@@ -400,6 +400,7 @@
     const countEl = document.getElementById("screenerResultsCount");
     if (!tbody) return;
 
+    clearPendingScreenerRevertTimers();
     tbody.replaceChildren();
     const trLoading = document.createElement("tr");
     const tdLoading = createPlaceholderRowCell(
@@ -535,6 +536,7 @@
       : [];
 
     if (safeStocks.length === 0) {
+      clearPendingScreenerRevertTimers();
       tbody.replaceChildren();
       const trEmpty = document.createElement("tr");
       const tdEmpty = createPlaceholderRowCell(
@@ -832,6 +834,9 @@
       if (screenerAbortController) {
         screenerAbortController.abort();
         screenerAbortController = null;
+      }
+      if (typeof clearPendingScreenerRevertTimers === "function") {
+        clearPendingScreenerRevertTimers();
       }
     };
     window.addEventListener("beforeunload", cleanupScreenerResources);

@@ -2345,12 +2345,17 @@ function calculatePortfolioMetrics(holdings, currentFxRate, prevFxRate) {
     const curRate = isUSD ? validCurrentFx : 1.0;
     const prvRate = isUSD ? validPrevFx : 1.0;
 
-    // avg_fx_rate が null/undefined/0 の場合は現在の為替レートをデフォルトとする
+    // avg_fx_rate が null/undefined/0/非有限/boolean の場合は現在の為替レートをデフォルトとする
     const rawAvgFx = stock.avg_fx_rate;
+    const parsedAvgFx =
+      typeof rawAvgFx === "boolean" ||
+      rawAvgFx === null ||
+      rawAvgFx === undefined ||
+      rawAvgFx === ""
+        ? NaN
+        : Number(rawAvgFx);
     const avgFxRate =
-      rawAvgFx !== null && rawAvgFx !== undefined && Number(rawAvgFx) > 0
-        ? Number(rawAvgFx)
-        : curRate;
+      Number.isFinite(parsedAvgFx) && parsedAvgFx > 0 ? parsedAvgFx : curRate;
 
     const costRate = isUSD ? avgFxRate : 1.0;
 
@@ -4414,6 +4419,9 @@ async function triggerAiTechnicalLines(wrapper) {
     const currentOwner = targetWrapper.__aiTechnicalLinesController;
     const abandoned = currentOwner === null && linesController.signal.aborted;
     if (currentOwner === linesController || abandoned) {
+      if (currentOwner === linesController) {
+        targetWrapper.__aiTechnicalLinesController = null;
+      }
       hideAiTechnicalLoading(chartContainer);
       if (fsCanvasWrapper && canTouchFsSurface()) {
         hideAiTechnicalLoading(fsCanvasWrapper);

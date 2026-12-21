@@ -16,7 +16,6 @@ from typing import Any
 import httpx
 from flask import current_app, g, request
 
-import routes.api_system
 from constants import AGENT_ID_RE
 from error_codes import ErrorCode
 from mistral_compat import HAS_AGENTS_SDK, load_sdk_agent, mistral_agents
@@ -27,7 +26,7 @@ from route_helpers import (
     sanitize_client_upstream_text,
     sanitize_upstream_log_message,
 )
-from routes.system.blueprint import api_system_bp
+from routes.system.blueprint import _api_system_module, api_system_bp
 from routes.system.guards import PUBLIC_SAFE_CREDENTIAL_KEYS
 from schemas.config import (
     normalize_openai_base_url_for_compare,
@@ -71,11 +70,11 @@ def _build_safe_credentials_response() -> dict[str, Any]:
     fields added to the state function are not automatically exposed in the
     API response across GET, POST, or DELETE.
     """
-    _state = routes.api_system.get_api_credential_state()
+    _state = _api_system_module().get_api_credential_state()
     state: dict[str, Any] = {
         k: _state[k] for k in PUBLIC_SAFE_CREDENTIAL_KEYS if k in _state
     }
-    state["custom_ai_prompt"] = routes.api_system.get_custom_ai_prompt()
+    state["custom_ai_prompt"] = _api_system_module().get_custom_ai_prompt()
     from config_utils import get_model_catalog, resolve_model_target
     from credential_manager import get_model_badge
 
@@ -187,7 +186,7 @@ def api_credentials():
     # Origin allow-list must not be applied (mirrors require_trusted_or_admin).
     if (
         request.method == "GET"
-        and not allow_remote
+        and not (allow_remote and _env_bool("MNS_PROXY_FIX"))
         and request.headers.get("Origin")
         and not is_allowed_trusted_origin(request)
     ):
@@ -206,7 +205,7 @@ def api_credentials():
 
     if request.method == "DELETE":
         try:
-            failed_keys = routes.api_system.clear_api_credentials()
+            failed_keys = _api_system_module().clear_api_credentials()
         except RuntimeError:
             current_app.logger.warning(
                 "Credentials clear failed id=%s reason=config_unreadable",
@@ -362,7 +361,7 @@ def api_credentials():
             or target_model_name is not None
             or has_mode_update
         ):
-            routes.api_system.save_api_credentials(
+            _api_system_module().save_api_credentials(
                 mistral_api_key=mistral_api_key,
                 openai_api_key=openai_api_key,
                 langsearch_api_key=langsearch_api_key,
@@ -649,7 +648,7 @@ def api_credentials_verify():
     stored_mistral_key = str(get_mistral_api_key() or "").strip()
     client: Any = None
     try:
-        client = routes.api_system.app_state.ai.get_or_create_mistral_client(api_key)
+        client = _api_system_module().app_state.ai.get_or_create_mistral_client(api_key)
         if client is None:
             raise RuntimeError("Mistral client could not be initialized")
 
@@ -849,7 +848,7 @@ def api_credentials_verify():
         # doubles that bypassed the pool) are closed directly as before.
         if client is not None and api_key != stored_mistral_key:
             retired = False
-            ai_obj = getattr(routes.api_system.app_state, "ai", None)
+            ai_obj = getattr(_api_system_module().app_state, "ai", None)
             retire_fn = getattr(ai_obj, "retire_mistral_client_if_managed", None)
             if callable(retire_fn):
                 try:

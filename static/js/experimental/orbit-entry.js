@@ -917,6 +917,8 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!event?.persisted) return;
     startObservatoryRefresh();
     renderer.start?.();
+    temporalController.resume?.();
+    aiDiveController.resume?.();
     const hasExisting = (state.state.stockList || []).length > 0;
     loadObservatoryData(0, null, { silent: hasExisting });
   });

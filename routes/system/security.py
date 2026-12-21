@@ -9,9 +9,8 @@ from __future__ import annotations
 
 from flask import request
 
-import routes.api_system
 from route_helpers import rate_limit
-from routes.system.blueprint import api_system_bp
+from routes.system.blueprint import _api_system_module, api_system_bp
 from routes.system.guards import _check_system_read_origin_and_locality
 from utils.stock_payload import ok_response
 
@@ -37,7 +36,7 @@ def api_csrf_token():
     """
     if request.method == "OPTIONS":
         return ok_response()
-    ok, denied = routes.api_system._require_admin_token_if_remote(request)
+    ok, denied = _api_system_module()._require_admin_token_if_remote(request)
     if not ok:
         return denied
     denied_access = _check_system_read_origin_and_locality(request)

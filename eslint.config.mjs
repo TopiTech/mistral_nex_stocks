@@ -63,6 +63,7 @@ export default [
         updateExistingCard: "readonly",
         APIClient: "readonly",
         updateIndicesBar: "readonly",
+        advanceIndicesFetchGeneration: "readonly",
         updateStocksFromSseData: "readonly",
         debouncedRenderPortfolio: "readonly",
         renderStocks: "readonly",

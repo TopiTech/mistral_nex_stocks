@@ -14,11 +14,10 @@ from typing import Any
 
 from flask import current_app, request
 
-import routes.api_system
 from app_state import app_state
 from credential_manager import get_ai_provider, get_model_badge, get_model_name, is_preview_mode
 from route_helpers import _seconds_until, rate_limit
-from routes.system.blueprint import api_system_bp
+from routes.system.blueprint import _api_system_module, api_system_bp
 from routes.system.guards import PUBLIC_SAFE_CREDENTIAL_KEYS, _check_system_read_origin_and_locality
 from utils.env_helpers import _env_bool
 from utils.networking import check_admin_token, is_allowed_trusted_origin
@@ -31,7 +30,7 @@ def api_health():
     """ヘルスチェックエンドポイント"""
     if request.method == "OPTIONS":
         return ok_response()
-    ok, denied = routes.api_system._require_admin_token_if_remote(request)
+    ok, denied = _api_system_module()._require_admin_token_if_remote(request)
     if not ok:
         return denied
     yf_limited = app_state.market.is_yf_rate_limited()
@@ -63,7 +62,7 @@ def api_health():
     origin = request.headers.get("Origin")
     is_local_trusted = (
         not allow_remote
-        and routes.api_system._is_local_request(request)
+        and _api_system_module()._is_local_request(request)
         and (not origin or is_allowed_trusted_origin(request))
     )
     provided_admin = request.headers.get("X-MNS-Admin-Token", "").strip()
@@ -74,7 +73,7 @@ def api_health():
         health_data["ai_provider"] = get_ai_provider()
         health_data["preview_mode"] = is_preview_mode()
         health_data["extension_manifest_error"] = manifest_error
-        raw_cred_state = routes.api_system.get_api_credential_state()
+        raw_cred_state = _api_system_module().get_api_credential_state()
         health_data.update(
             {k: raw_cred_state[k] for k in PUBLIC_SAFE_CREDENTIAL_KEYS if k in raw_cred_state}
         )
@@ -131,7 +130,7 @@ def api_cache_stats():
     """キャッシュ統計情報エンドポイント"""
     if request.method == "OPTIONS":
         return ok_response()
-    ok, denied = routes.api_system._require_admin_token_if_remote(request)
+    ok, denied = _api_system_module()._require_admin_token_if_remote(request)
     if not ok:
         return denied
     denied_access = _check_system_read_origin_and_locality(request)
@@ -154,7 +153,7 @@ def api_metrics():
     """
     if request.method == "OPTIONS":
         return ok_response()
-    ok, denied = routes.api_system._require_admin_token_if_remote(request)
+    ok, denied = _api_system_module()._require_admin_token_if_remote(request)
     if not ok:
         return denied
     denied_access = _check_system_read_origin_and_locality(request)

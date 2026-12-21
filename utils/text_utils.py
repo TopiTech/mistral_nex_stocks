@@ -297,7 +297,7 @@ _SENSITIVE_ERROR_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"token['\"]?\s*[:=]\s*['\"]?[^\s'\"]+",
         r"password['\"]?\s*[:=]\s*['\"]?[^\s'\"]+",
         r"authorization['\"]?\s*[:=]\s*['\"]?(?:(?:bearer|basic|token|digest)\s+)?[^\s'\"]+",
-        r"bearer\s+[a-z0-9\._\-]{10,}",
+        r"bearer\s+[a-z0-9._\-+/=]{10,}",
         r"https?://[^\s/'\"@:]+:[^\s/'\"@]+@",
         r"secret['\"]?\s*[:=]\s*['\"]?[^\s'\"]+",
         r"\bsk-[a-zA-Z0-9_\-]{20,}\b",
@@ -437,8 +437,10 @@ def json_safe_tool_value(
     value: Any, *, _seen: set[int] | None = None, _depth: int = 0
 ) -> Any:
     """Convert provider/tool values into JSON-safe types before entering an LLM prompt."""
-    if value is None or isinstance(value, str):
+    if value is None:
         return value
+    if isinstance(value, str):
+        return strip_lone_surrogates(value)
     if isinstance(value, bool) or type(value).__name__ in ("bool_", "bool"):
         return bool(value)
     if isinstance(value, numbers.Integral):

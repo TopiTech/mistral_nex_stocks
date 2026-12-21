@@ -16,12 +16,11 @@ from pathlib import Path
 from flask import current_app, g, request
 
 import config_store
-import routes.api_system
 from app_state import app_state
 from constants import BASE_DIR
 from error_codes import ErrorCode
 from route_helpers import rate_limit
-from routes.system.blueprint import api_system_bp
+from routes.system.blueprint import _api_system_module, api_system_bp
 from utils.env_helpers import _env_bool
 from utils.networking import _is_allowed_shutdown_origin
 from utils.stock_payload import error_response, ok_response
@@ -109,7 +108,7 @@ def api_shutdown():
             status_code=403,
         )
 
-    if not routes.api_system._is_local_request(request):
+    if not _api_system_module()._is_local_request(request):
         current_app.logger.warning(
             "Shutdown request rejected from non-local address: %s", request.remote_addr
         )

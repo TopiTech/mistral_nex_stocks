@@ -1162,6 +1162,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 }
               }
               if (isShutdownTokenError) {
+                setMnsShutdownToken(null);
                 return safeSendResponse({
                   ok: false,
                   error:

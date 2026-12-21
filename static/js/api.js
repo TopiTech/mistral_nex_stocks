@@ -1516,6 +1516,14 @@ function updateStocksFromSseData(data) {
 let _loadIndicesInterval = null;
 let _indicesFetchGeneration = 0;
 
+/**
+ * Invalidate any in-flight /api/indices poll after a fresher indices snapshot
+ * has already been applied (e.g. from fetchInitialStocks).
+ */
+function advanceIndicesFetchGeneration() {
+  _indicesFetchGeneration++;
+}
+
 async function loadIndicesLoop() {
   stopLoadIndicesLoop();
   const fetchIndices = async () => {

@@ -5,6 +5,8 @@
 
   let currentAiPortfolio = null;
   let isLoadingPortfolio = false;
+  let isSavingPortfolio = false;
+  let isCopyingPortfolio = false;
   let activeAiPreset = "tech";
   let aiSummaryChartInstance = null;
   let aiSectorChartInstance = null;
@@ -249,10 +251,17 @@
 
     if (saveBtn) {
       saveBtn.addEventListener("click", () => {
-        if (!currentAiPortfolio || saveBtn.disabled || isLoadingPortfolio)
+        if (
+          !currentAiPortfolio ||
+          saveBtn.disabled ||
+          isLoadingPortfolio ||
+          isSavingPortfolio
+        )
           return;
+        isSavingPortfolio = true;
         saveBtn.disabled = true;
         void saveAiPortfolio(currentAiPortfolio).finally(() => {
+          isSavingPortfolio = false;
           syncActionButtonStates();
         });
       });
@@ -261,9 +270,12 @@
     if (copyBtn) {
       copyBtn.addEventListener("click", () => {
         if (!currentAiPortfolio || !currentAiPortfolio.items) return;
-        if (copyBtn.disabled || isLoadingPortfolio) return;
+        if (copyBtn.disabled || isLoadingPortfolio || isCopyingPortfolio)
+          return;
+        isCopyingPortfolio = true;
         copyBtn.disabled = true;
         void copyAiPortfolioToMy(currentAiPortfolio.items).finally(() => {
+          isCopyingPortfolio = false;
           syncActionButtonStates();
         });
       });
@@ -1917,12 +1929,17 @@
     if (rebalanceBtn) {
       rebalanceBtn.disabled = isBusy || !currentAiPortfolio;
     }
+    const isSaving =
+      typeof isSavingPortfolio !== "undefined" && isSavingPortfolio;
+    const isCopying =
+      typeof isCopyingPortfolio !== "undefined" && isCopyingPortfolio;
     if (saveBtn) {
-      saveBtn.disabled = isBusy || !currentAiPortfolio;
+      saveBtn.disabled = isBusy || isSaving || !currentAiPortfolio;
     }
     if (copyBtn) {
       copyBtn.disabled =
         isBusy ||
+        isCopying ||
         !currentAiPortfolio ||
         !Array.isArray(currentAiPortfolio.items) ||
         currentAiPortfolio.items.length === 0;

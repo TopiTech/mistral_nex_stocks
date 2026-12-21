@@ -674,7 +674,11 @@ def normalize_chat_parse_payload(response: Any) -> dict[str, Any] | None:
             try:
                 extracted = extract_json_payload(alt_content)
                 if extracted:
-                    parsed_payload = json.loads(extracted)
+                    parsed_payload = json.loads(
+                        extracted,
+                        parse_constant=_reject_nonfinite,
+                        parse_float=_reject_nonfinite_float,
+                    )
                     if isinstance(parsed_payload, dict):
                         return parsed_payload
             except Exception:
@@ -689,16 +693,24 @@ def normalize_chat_parse_payload(response: Any) -> dict[str, Any] | None:
             return None
     if isinstance(payload, str):
         try:
-            parsed_payload = json.loads(payload)
+            parsed_payload = json.loads(
+                payload,
+                parse_constant=_reject_nonfinite,
+                parse_float=_reject_nonfinite_float,
+            )
             if isinstance(parsed_payload, dict):
                 return parsed_payload
-        except (json.JSONDecodeError, TypeError):
+        except (ValueError, TypeError):
             pass
         # Fallback to local extract_json_payload for strings with thinking tags or markdown fences
         try:
             extracted = extract_json_payload(payload)
             if extracted:
-                parsed_payload = json.loads(extracted)
+                parsed_payload = json.loads(
+                    extracted,
+                    parse_constant=_reject_nonfinite,
+                    parse_float=_reject_nonfinite_float,
+                )
                 if isinstance(parsed_payload, dict):
                     return parsed_payload
         except Exception:
@@ -710,13 +722,36 @@ def normalize_chat_parse_payload(response: Any) -> dict[str, Any] | None:
             if extracted_text and not extracted_text.startswith("("):
                 extracted_json = extract_json_payload(extracted_text)
                 if extracted_json:
-                    parsed_payload = json.loads(extracted_json)
+                    parsed_payload = json.loads(
+                        extracted_json,
+                        parse_constant=_reject_nonfinite,
+                        parse_float=_reject_nonfinite_float,
+                    )
                     if isinstance(parsed_payload, dict):
                         return parsed_payload
         except Exception:
             pass
         return None
     return None
+
+
+def _reject_nonfinite(const_str: str) -> Any:
+    """Reject non-standard JSON constants such as ``NaN`` and ``Infinity``."""
+    raise ValueError(f"Non-finite JSON constant not allowed: {const_str}")
+
+
+def _reject_nonfinite_float(num_str: str) -> float:
+    """Reject numeric literals that overflow to inf (e.g. ``1e999``).
+
+    ``parse_constant`` only sees ``NaN``/``Infinity`` literals, so a finite-
+    looking literal that overflows ``float`` would otherwise enter the
+    payload as ``inf`` and later fail ``json.dumps(..., allow_nan=False)``
+    (or reach a consumer as a non-finite number).
+    """
+    parsed = float(num_str)
+    if not math.isfinite(parsed):
+        raise ValueError(f"Non-finite JSON number not allowed: {num_str}")
+    return parsed
 
 
 def _trim_trailing_partial_token(chunk: str) -> str:
@@ -840,22 +875,6 @@ def extract_json_payload(content, required_fields=None):
             out.append(ch)
             i += 1
         return "".join(out)
-
-    def _reject_nonfinite(const_str: str) -> Any:
-        raise ValueError(f"Non-finite JSON constant not allowed: {const_str}")
-
-    def _reject_nonfinite_float(num_str: str) -> float:
-        """Reject numeric literals that overflow to inf (e.g. ``1e999``).
-
-        ``parse_constant`` only sees ``NaN``/``Infinity`` literals, so a finite-
-        looking literal that overflows ``float`` would otherwise enter the
-        payload as ``inf`` and later fail ``json.dumps(..., allow_nan=False)``
-        (or reach a consumer as a non-finite number).
-        """
-        parsed = float(num_str)
-        if not math.isfinite(parsed):
-            raise ValueError(f"Non-finite JSON number not allowed: {num_str}")
-        return parsed
 
     def _try_json_parse(s: str):
         if not s:
@@ -1103,7 +1122,12 @@ def extract_json_payload(content, required_fields=None):
                     m_arr = re.search(rf'"{escaped}"\s*:\s*(\[[^\]]*\]|\{{[^\}}]*\}})', text)
                     if m_arr:
                         try:
-                            recovered[f] = json.loads(m_arr.group(1), strict=False)
+                            recovered[f] = json.loads(
+                                m_arr.group(1),
+                                strict=False,
+                                parse_constant=_reject_nonfinite,
+                                parse_float=_reject_nonfinite_float,
+                            )
                         except (json.JSONDecodeError, ValueError, TypeError) as exc:
                             logger.debug(
                                 "Failed to parse field '%s' JSON during salvage error_type=%s",

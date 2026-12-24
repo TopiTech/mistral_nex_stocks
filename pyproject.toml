@@ -43,7 +43,7 @@ dependencies = [
   "ddgs>=9.9,<11.0",
   "cachetools>=5.4,<8",
   "feedparser>=6.0.1,<7",
-  "pytrends-modern>=0.2.5,<0.3",
+  "pytrends-modern>=0.2.5,<0.4",
   "psutil>=5.9.8,<8",
   "keyring>=25.0,<27",
   "flask-wtf>=1.2.1,<2.0",
@@ -62,13 +62,13 @@ dependencies = [
 ]
 
 [dependency-groups]
-lint = ["flake8==7.5.0", "pylint==4.2.0", "ruff==0.17.7"]
+lint = ["flake8==7.5.0", "pylint==4.2.1", "ruff==0.17.8"]
 typecheck = [
-  "mypy==2.4.1",
+  "mypy==2.5.0",
   "pyrefly==1.5.3",
   "types-cachetools==7.0.0.20260713",
-  "types-psutil==7.2.2.20261206",
-  "types-python-dateutil==2.9.0.20261122",
+  "types-psutil==7.2.2.20261217",
+  "types-python-dateutil==2.9.0.20261218",
   "types-requests==2.33.0.20261030",
 ]
 test = [

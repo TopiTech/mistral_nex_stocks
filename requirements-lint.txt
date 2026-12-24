@@ -1,4 +1,4 @@
 # Lint tools — pinned versions for CI reproducibility (see pyproject.toml dependency-groups.lint)
 flake8==7.5.0
-pylint==4.2.0
-ruff==0.17.7
+pylint==4.2.1
+ruff==0.17.8

@@ -19,6 +19,7 @@ import math
 import re
 import time
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urlparse
 
@@ -84,6 +85,287 @@ logger = logging.getLogger(__name__)
 _OPENAI_MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 _OPENAI_MAX_ERROR_BYTES = 64 * 1024
 _OPENAI_MAX_STREAM_BYTES = 10 * 1024 * 1024
+_OPENAI_TRANSIENT_STATUS_CODES = frozenset({429, 502, 503, 504})
+_OPENAI_TRANSIENT_MAX_RETRIES = 2
+_OPENAI_RETRY_BASE_DELAY_SEC = 0.5
+_OPENAI_RETRY_MAX_DELAY_SEC = 4.0
+_OPENAI_4XX_FALLBACK_MAX_RETRIES = 4
+
+
+def _parse_retry_after_seconds(headers: Any) -> float | None:
+    """Parse HTTP Retry-After header (seconds or HTTP-date) bounded to retry max delay."""
+    if headers is None or not hasattr(headers, "get"):
+        return None
+    raw = headers.get("Retry-After")
+    if raw is None:
+        raw = headers.get("retry-after")
+    if not isinstance(raw, (int, float, str)) or isinstance(raw, bool):
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        sec = float(text)
+        if math.isfinite(sec) and sec >= 0:
+            return min(sec, _OPENAI_RETRY_MAX_DELAY_SEC)
+    except (TypeError, ValueError):
+        pass
+    try:
+        dt = parsedate_to_datetime(text)
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+            delta = (dt - datetime.now(UTC)).total_seconds()
+            if math.isfinite(delta) and delta >= 0:
+                return min(delta, _OPENAI_RETRY_MAX_DELAY_SEC)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return None
+
+
+def _compute_openai_retry_delay(attempt: int, headers: Any = None) -> float:
+    """Compute bounded exponential backoff delay for transient OpenAI-compatible errors."""
+    retry_after = _parse_retry_after_seconds(headers)
+    if retry_after is not None:
+        return retry_after
+    base = _OPENAI_RETRY_BASE_DELAY_SEC * (2**attempt)
+    return min(base, _OPENAI_RETRY_MAX_DELAY_SEC)
+
+
+def _apply_openai_4xx_payload_fallback(
+    payload: dict[str, Any],
+    resp_text: str,
+    *,
+    model: str,
+    status_code: int,
+    allow_tools_drop: bool = True,
+    has_tools: bool = False,
+) -> bool:
+    """Mutate *payload* in-place to drop/swap a rejected parameter on HTTP 400/422.
+
+    Returns True only when at least one parameter was actually modified so callers
+    can safely loop up to ``_OPENAI_4XX_FALLBACK_MAX_RETRIES`` without spinning.
+    """
+    resp_text_lower = (resp_text[:_OPENAI_MAX_ERROR_BYTES]).lower()
+    modified = False
+
+    # 1. max_tokens / max_completion_tokens incompatibility
+    token_reject_markers = (
+        "unsupported",
+        "not supported",
+        "deprecated",
+        "extra",
+        "unknown",
+        "not permitted",
+        "unrecognized",
+        "use 'max_completion_tokens'",
+        'use "max_completion_tokens"',
+        "use 'max_tokens'",
+        'use "max_tokens"',
+    )
+    if (
+        "max_tokens" in resp_text_lower or "max_completion_tokens" in resp_text_lower
+    ) and any(marker in resp_text_lower for marker in token_reject_markers):
+        if "max_tokens" in payload and (
+            "max_completion_tokens" in resp_text_lower
+            or "max_tokens" in resp_text_lower
+        ):
+            logger.info(
+                "OpenAI model %s rejected max_tokens (HTTP %d). Retrying with max_completion_tokens.",
+                model,
+                status_code,
+            )
+            payload["max_completion_tokens"] = payload.pop("max_tokens")
+            modified = True
+        elif "max_completion_tokens" in payload:
+            logger.info(
+                "OpenAI model %s rejected max_completion_tokens (HTTP %d). Retrying with max_tokens.",
+                model,
+                status_code,
+            )
+            payload["max_tokens"] = payload.pop("max_completion_tokens")
+            modified = True
+
+    # 2. temperature rejected (e.g. o1/o3 only supports default temperature)
+    if "temperature" in resp_text_lower and "temperature" in payload:
+        logger.info(
+            "OpenAI model %s rejected temperature (HTTP %d). Retrying without temperature.",
+            model,
+            status_code,
+        )
+        payload.pop("temperature", None)
+        modified = True
+
+    # 3. tool_choice / tools rejected
+    if allow_tools_drop and has_tools:
+        if "tool_choice" in resp_text_lower and "tool_choice" in payload and "tools" not in resp_text_lower.replace("tool_choice", ""):
+            logger.info(
+                "OpenAI model %s rejected tool_choice (HTTP %d). Retrying without tool_choice.",
+                model,
+                status_code,
+            )
+            payload.pop("tool_choice", None)
+            modified = True
+        elif "tool" in resp_text_lower and ("tools" in payload or "tool_choice" in payload):
+            logger.info(
+                "OpenAI model %s rejected tools (HTTP %d). Retrying without tools.",
+                model,
+                status_code,
+            )
+            payload.pop("tools", None)
+            payload.pop("tool_choice", None)
+            modified = True
+
+    # 4. reasoning_effort rejected
+    if "reasoning" in resp_text_lower and "reasoning_effort" in payload:
+        logger.info(
+            "OpenAI model %s rejected reasoning_effort (HTTP %d). Retrying without reasoning_effort.",
+            model,
+            status_code,
+        )
+        payload.pop("reasoning_effort", None)
+        modified = True
+
+    # 5. response_format rejected
+    rf_reject_keywords = (
+        "response_format",
+        "response format",
+        "json_schema",
+        "json_object",
+        "structured_output",
+        "structured output",
+        "json mode",
+    )
+    if (
+        any(kw in resp_text_lower for kw in rf_reject_keywords)
+        and "response_format" in payload
+    ):
+        logger.info(
+            "OpenAI model %s rejected response_format (HTTP %d). Retrying without response_format.",
+            model,
+            status_code,
+        )
+        payload.pop("response_format", None)
+        modified = True
+
+    return modified
+
+
+def _messages_contain_json_word(messages: list[Any]) -> bool:
+    """Return True if any message text mentions 'json' (case-insensitive)."""
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, str) and "json" in content.lower():
+            return True
+        if isinstance(content, list):
+            extracted = _extract_openai_delta_content(content)
+            if "json" in extracted.lower():
+                return True
+    return False
+
+
+def _ensure_json_word_in_messages(messages: list[Any]) -> list[Any]:
+    """Ensure messages mention 'JSON' when response_format requests json_object.
+
+    OpenAI and strict compatible gateways reject ``response_format={"type": "json_object"}``
+    with HTTP 400 unless at least one message contains the word 'json'.
+    """
+    if _messages_contain_json_word(messages):
+        return messages
+    json_hint = "\n\n有効なJSONオブジェクト形式で回答してください。"
+    updated: list[Any] = []
+    injected = False
+    for m in messages:
+        if isinstance(m, dict) and m.get("role") == "system" and not injected:
+            new_m = dict(m)
+            new_m["content"] = str(new_m.get("content", "")) + json_hint
+            updated.append(new_m)
+            injected = True
+        else:
+            updated.append(m)
+    if not injected:
+        updated.insert(
+            0,
+            {
+                "role": "system",
+                "content": "あなたは厳密なJSON出力アシスタントです。有効なJSONオブジェクト形式で回答してください。",
+            },
+        )
+    return updated
+
+
+class _InlineThinkingStreamSplitter:
+    """Split inline ``<think>...</think>`` (and variants) from streamed content deltas.
+
+    Handles tag boundaries split across arbitrary SSE chunks so reasoning models
+    served via Ollama/vLLM/OpenRouter do not leak chain-of-thought into visible chat.
+    """
+
+    _OPEN_TAGS = ("<think>", "<thought>", "<thinking>", "<reasoning>")
+    _CLOSE_TAGS = ("</think>", "</thought>", "</thinking>", "</reasoning>")
+    _MAX_TAG_LEN = max(len(t) for t in _OPEN_TAGS + _CLOSE_TAGS)
+
+    def __init__(self) -> None:
+        self._in_thinking = False
+        self._pending = ""
+
+    def feed(self, text: str) -> list[tuple[str, str]]:
+        """Consume a chunk and return ``[(kind, segment), ...]`` where kind is 'delta' or 'thinking'."""
+        if not text:
+            return []
+        buf = self._pending + text
+        self._pending = ""
+        events: list[tuple[str, str]] = []
+
+        while buf:
+            lower_buf = buf.lower()
+            tags = self._CLOSE_TAGS if self._in_thinking else self._OPEN_TAGS
+            earliest_idx = -1
+            matched_tag = ""
+            for tag in tags:
+                idx = lower_buf.find(tag)
+                if idx != -1 and (earliest_idx == -1 or idx < earliest_idx):
+                    earliest_idx = idx
+                    matched_tag = tag
+
+            if earliest_idx != -1:
+                if earliest_idx > 0:
+                    kind = "thinking" if self._in_thinking else "delta"
+                    events.append((kind, buf[:earliest_idx]))
+                self._in_thinking = not self._in_thinking
+                buf = buf[earliest_idx + len(matched_tag) :]
+                continue
+
+            # Hold back a potential partial tag prefix at the tail (e.g. "<thi")
+            hold = 0
+            tail_limit = min(len(buf), self._MAX_TAG_LEN - 1)
+            for size in range(tail_limit, 0, -1):
+                suffix = lower_buf[-size:]
+                if any(tag.startswith(suffix) for tag in tags):
+                    hold = size
+                    break
+            if hold > 0:
+                emit_part = buf[:-hold]
+                self._pending = buf[-hold:]
+            else:
+                emit_part = buf
+            if emit_part:
+                kind = "thinking" if self._in_thinking else "delta"
+                events.append((kind, emit_part))
+            break
+
+        return events
+
+    def flush(self) -> list[tuple[str, str]]:
+        """Flush any buffered partial tag text at stream end."""
+        if not self._pending:
+            return []
+        rem = self._pending
+        self._pending = ""
+        kind = "thinking" if self._in_thinking else "delta"
+        return [(kind, rem)]
 
 
 def _enforce_openai_response_size(resp: Any, max_bytes: int, context: str) -> None:
@@ -474,14 +756,25 @@ def verify_openai_connection(
                     }
 
             data = resp.json()
-            raw_data_val = data.get("data") if isinstance(data, dict) else None
-            raw_models = raw_data_val if isinstance(raw_data_val, list) else []
+            if isinstance(data, list):
+                raw_models = data
+            elif isinstance(data, dict):
+                raw_data_val = data.get("data")
+                if isinstance(raw_data_val, list):
+                    raw_models = raw_data_val
+                else:
+                    alt_models = data.get("models")
+                    raw_models = alt_models if isinstance(alt_models, list) else []
+            else:
+                raw_models = []
             model_ids: list[str] = []
             for item in raw_models:
-                if isinstance(item, dict) and "id" in item:
-                    model_ids.append(str(item["id"]))
-                elif isinstance(item, str):
-                    model_ids.append(item)
+                if isinstance(item, dict):
+                    mid = item.get("id") or item.get("name") or item.get("model")
+                    if mid:
+                        model_ids.append(str(mid))
+                elif isinstance(item, str) and item.strip():
+                    model_ids.append(item.strip())
 
             model_ids = sorted(set(model_ids))
             configured_model = get_openai_model()
@@ -571,12 +864,13 @@ def _extract_and_parse_openai_json(
             return None, raw_content
 
         clean_text = text
-        if any(tag in text for tag in ("<thought>", "<thinking>", "<think>", "<reasoning>")):
+        text_lower = text.lower()
+        if any(tag in text_lower for tag in ("<thought>", "<thinking>", "<think>", "<reasoning>")):
             stripped = re.sub(
                 r"<(?:thought|thinking|think|reasoning)>.*?(?:</(?:thought|thinking|think|reasoning)>|$)",
                 "",
                 text,
-                flags=re.DOTALL,
+                flags=re.DOTALL | re.IGNORECASE,
             ).strip()
             if stripped:
                 clean_text = stripped
@@ -607,17 +901,27 @@ def _extract_and_parse_openai_json(
             def _reject_nonfinite(token: str) -> Any:
                 raise ValueError(f"Non-finite JSON constant not allowed: {token}")
 
-            for parse_fn in (
-                lambda s: json.loads(s, parse_constant=_reject_nonfinite),
-                lambda s: json.loads(s, strict=False, parse_constant=_reject_nonfinite),
-            ):
-                try:
-                    obj = parse_fn(json_str)
-                    if isinstance(obj, dict):
-                        parsed_dict = obj
-                        break
-                except Exception:
-                    pass
+            # Salvage common LLM JSON syntax issue: trailing commas before } or ]
+            json_no_trailing_commas = re.sub(r",\s*([}\]])", r"\1", json_str)
+            candidates = (
+                [json_str]
+                if json_no_trailing_commas == json_str
+                else [json_str, json_no_trailing_commas]
+            )
+            for candidate in candidates:
+                for parse_fn in (
+                    lambda s: json.loads(s, parse_constant=_reject_nonfinite),
+                    lambda s: json.loads(s, strict=False, parse_constant=_reject_nonfinite),
+                ):
+                    try:
+                        obj = parse_fn(candidate)
+                        if isinstance(obj, dict):
+                            parsed_dict = obj
+                            break
+                    except Exception:
+                        pass
+                if parsed_dict is not None:
+                    break
 
     if parsed_dict is not None:
         if _is_stock_analysis_model(pydantic_cls):
@@ -919,8 +1223,9 @@ def call_openai_chat(
     if requires_pydantic_parse and pydantic_cls is not None:
         payload["response_format"] = {"type": "json_object"}
     elif isinstance(response_format, dict):
-        if response_format.get("type") == "json_schema":
+        if response_format.get("type") in ("json_object", "json_schema"):
             payload["response_format"] = {"type": "json_object"}
+            payload["messages"] = _ensure_json_word_in_messages(payload["messages"])
         else:
             payload["response_format"] = response_format
 
@@ -973,106 +1278,72 @@ def call_openai_chat(
                 }
             client = _get_openai_client(base_url, api_key)
             payload_modified = False
-            resp = _bounded_httpx_request(
-                client,
-                "POST",
-                endpoint,
-                max_bytes=_OPENAI_MAX_RESPONSE_BYTES,
-                context="OpenAI chat",
-                json=payload,
-                headers=headers,
-            )
 
-            # Retry handler for common 400 / 422 parameter rejections across diverse OpenAI providers
-            if resp.status_code in (400, 422):
-                resp_text_lower = (resp.text[:_OPENAI_MAX_ERROR_BYTES]).lower()
-
-                # 1. max_tokens / max_completion_tokens incompatibility
-                if (
-                    "max_tokens" in resp_text_lower or "max_completion_tokens" in resp_text_lower
-                ) and (
-                    "unsupported" in resp_text_lower
-                    or "not supported" in resp_text_lower
-                    or "deprecated" in resp_text_lower
-                    or "extra" in resp_text_lower
-                ):
-                    if "max_tokens" in payload:
-                        logger.info(
-                            "OpenAI model %s rejected max_tokens. Retrying with max_completion_tokens.",
-                            model,
+            def _send_chat_with_transient_retry() -> Any:
+                last_resp: Any = None
+                for attempt in range(_OPENAI_TRANSIENT_MAX_RETRIES + 1):
+                    try:
+                        last_resp = _bounded_httpx_request(
+                            client,
+                            "POST",
+                            endpoint,
+                            max_bytes=_OPENAI_MAX_RESPONSE_BYTES,
+                            context="OpenAI chat",
+                            json=payload,
+                            headers=headers,
                         )
-                        payload["max_completion_tokens"] = payload.pop("max_tokens")
-                        payload_modified = True
-                    elif "max_completion_tokens" in payload:
-                        logger.info(
-                            "OpenAI model %s rejected max_completion_tokens. Retrying with max_tokens.",
+                    except (httpx.TimeoutException, httpx.TransportError) as transient_exc:
+                        if attempt >= _OPENAI_TRANSIENT_MAX_RETRIES:
+                            raise
+                        delay = _compute_openai_retry_delay(attempt)
+                        logger.warning(
+                            "OpenAI-compat transient %s on attempt %d/%d model=%s; retrying in %.2fs",
+                            type(transient_exc).__name__,
+                            attempt + 1,
+                            _OPENAI_TRANSIENT_MAX_RETRIES + 1,
                             model,
+                            delay,
                         )
-                        payload["max_tokens"] = payload.pop("max_completion_tokens")
-                        payload_modified = True
+                        time.sleep(delay)
+                        continue
+                    if (
+                        last_resp.status_code in _OPENAI_TRANSIENT_STATUS_CODES
+                        and attempt < _OPENAI_TRANSIENT_MAX_RETRIES
+                    ):
+                        delay = _compute_openai_retry_delay(
+                            attempt, getattr(last_resp, "headers", None)
+                        )
+                        logger.warning(
+                            "OpenAI-compat transient HTTP %d on attempt %d/%d model=%s; retrying in %.2fs",
+                            last_resp.status_code,
+                            attempt + 1,
+                            _OPENAI_TRANSIENT_MAX_RETRIES + 1,
+                            model,
+                            delay,
+                        )
+                        time.sleep(delay)
+                        continue
+                    return last_resp
+                return last_resp
 
-                # 2. temperature rejected (e.g. o1/o3 only supports default temperature)
-                if "temperature" in resp_text_lower and "temperature" in payload:
-                    logger.info(
-                        "OpenAI model %s rejected temperature (HTTP %d). Retrying without temperature.",
-                        model,
-                        resp.status_code,
-                    )
-                    payload.pop("temperature", None)
-                    payload_modified = True
+            resp = _send_chat_with_transient_retry()
 
-                # 3. Tools rejected (common for non-tool reasoning/chat models)
-                if tools and "tool" in resp_text_lower and "tools" in payload:
-                    logger.info(
-                        "OpenAI model %s rejected tools (HTTP %d). Retrying without tools.",
-                        model,
-                        resp.status_code,
-                    )
-                    payload.pop("tools", None)
-                    payload.pop("tool_choice", None)
-                    payload_modified = True
-
-                # 4. Reasoning effort rejected
-                if "reasoning" in resp_text_lower and "reasoning_effort" in payload:
-                    logger.info(
-                        "OpenAI model %s rejected reasoning_effort (HTTP %d). Retrying without reasoning_effort.",
-                        model,
-                        resp.status_code,
-                    )
-                    payload.pop("reasoning_effort", None)
-                    payload_modified = True
-
-                # 5. response_format rejected
-                rf_reject_keywords = (
-                    "response_format",
-                    "response format",
-                    "json_schema",
-                    "json_object",
-                    "structured_output",
-                    "structured output",
+            # Multi-step retry handler for 400 / 422 parameter rejections across diverse OpenAI providers
+            for _fallback_step in range(_OPENAI_4XX_FALLBACK_MAX_RETRIES):
+                if resp.status_code not in (400, 422):
+                    break
+                step_modified = _apply_openai_4xx_payload_fallback(
+                    payload,
+                    resp.text,
+                    model=model,
+                    status_code=resp.status_code,
+                    allow_tools_drop=True,
+                    has_tools=bool(tools),
                 )
-                if (
-                    any(kw in resp_text_lower for kw in rf_reject_keywords)
-                    and "response_format" in payload
-                ):
-                    logger.info(
-                        "OpenAI model %s rejected response_format (HTTP %d). Retrying without response_format.",
-                        model,
-                        resp.status_code,
-                    )
-                    payload.pop("response_format", None)
-                    payload_modified = True
-
-                if payload_modified:
-                    resp = _bounded_httpx_request(
-                        client,
-                        "POST",
-                        endpoint,
-                        max_bytes=_OPENAI_MAX_RESPONSE_BYTES,
-                        context="OpenAI chat",
-                        json=payload,
-                        headers=headers,
-                    )
+                if not step_modified:
+                    break
+                payload_modified = True
+                resp = _send_chat_with_transient_retry()
 
             if _is_redirect_status(resp.status_code):
                 logger.warning(
@@ -1194,17 +1465,26 @@ def call_openai_chat(
                 and isinstance(choices[0].get("message"), dict)
             ):
                 msg = choices[0]["message"]
-                raw_content = (
-                    msg.get("content")
-                    or msg.get("reasoning")
+                reasoning_text = _extract_openai_reasoning_text(
+                    msg.get("reasoning")
                     or msg.get("reasoning_content")
                     or msg.get("thinking")
-                    or ""
-                )
+                ).strip()
+                raw_msg_content = msg.get("content")
+                if isinstance(raw_msg_content, list):
+                    normalized_text = _extract_openai_delta_content(raw_msg_content).strip()
+                    raw_content: Any = normalized_text if normalized_text else raw_msg_content
+                else:
+                    raw_content = raw_msg_content if raw_msg_content else reasoning_text
+
                 if requires_pydantic_parse and pydantic_cls is not None:
                     parsed_dict, orig_content = _extract_and_parse_openai_json(
                         raw_content, pydantic_cls=pydantic_cls
                     )
+                    if parsed_dict is None and reasoning_text and raw_content != reasoning_text:
+                        parsed_dict, _ = _extract_and_parse_openai_json(
+                            reasoning_text, pydantic_cls=pydantic_cls
+                        )
                     if parsed_dict is not None:
                         msg["parsed"] = parsed_dict
                         msg["content"] = parsed_dict
@@ -1217,18 +1497,16 @@ def call_openai_chat(
                     parsed_dict, orig_content = _extract_and_parse_openai_json(
                         raw_content, pydantic_cls=None
                     )
+                    if parsed_dict is None and reasoning_text and raw_content != reasoning_text:
+                        parsed_dict, _ = _extract_and_parse_openai_json(
+                            reasoning_text, pydantic_cls=None
+                        )
                     if parsed_dict is not None:
                         msg["parsed"] = parsed_dict
                     if orig_content and not msg.get("content"):
                         msg["content"] = orig_content
-                elif not msg.get("content"):
-                    reasoning_fallback = (
-                        msg.get("reasoning")
-                        or msg.get("reasoning_content")
-                        or msg.get("thinking")
-                    )
-                    if reasoning_fallback:
-                        msg["content"] = reasoning_fallback
+                elif not msg.get("content") and reasoning_text:
+                    msg["content"] = reasoning_text
 
             # AI-03: the 400/422 retry handler mutates ``payload`` (drops
             # tools/temperature/response_format, swaps the token field). The
@@ -1599,54 +1877,68 @@ def stream_openai_chat(
             stream = None
             prefetched_err_detail: str | None = None
             try:
-                stream_cm = _open_stream(payload)
-                stream = stream_cm.__enter__()
-
-                # Retry handler for common 400 parameter rejections (e.g. reasoning_effort / temperature / max_tokens)
-                if stream.status_code in (400, 422):
-                    err_detail = _read_bounded_stream_error_text(stream)
-                    prefetched_err_detail = err_detail
-                    err_detail_lower = err_detail.lower()
-                    modified = False
-
-                    if "temperature" in err_detail_lower and "temperature" in payload:
-                        logger.info(
-                            "OpenAI stream rejected temperature (HTTP %d). Retrying without temperature.",
-                            stream.status_code,
-                        )
-                        payload.pop("temperature", None)
-                        modified = True
-
-                    if "reasoning" in err_detail_lower and "reasoning_effort" in payload:
-                        logger.info(
-                            "OpenAI stream rejected reasoning_effort (HTTP %d). Retrying without reasoning_effort.",
-                            stream.status_code,
-                        )
-                        payload.pop("reasoning_effort", None)
-                        modified = True
-
-                    if (
-                        "max_tokens" in err_detail_lower
-                        or "max_completion_tokens" in err_detail_lower
-                    ) and (
-                        "unsupported" in err_detail_lower
-                        or "not supported" in err_detail_lower
-                        or "deprecated" in err_detail_lower
-                    ):
-                        if "max_tokens" in payload:
-                            payload["max_completion_tokens"] = payload.pop("max_tokens")
-                            modified = True
-                        elif "max_completion_tokens" in payload:
-                            payload["max_tokens"] = payload.pop("max_completion_tokens")
-                            modified = True
-
-                    if modified:
-                        _close_stream_context(stream_cm, stream)
-                        stream_cm = None
-                        stream = None
-                        prefetched_err_detail = None
+                def _enter_stream_with_transient_retry():
+                    nonlocal stream_cm, stream, prefetched_err_detail
+                    for attempt in range(_OPENAI_TRANSIENT_MAX_RETRIES + 1):
                         stream_cm = _open_stream(payload)
                         stream = stream_cm.__enter__()
+                        if (
+                            stream.status_code in _OPENAI_TRANSIENT_STATUS_CODES
+                            and attempt < _OPENAI_TRANSIENT_MAX_RETRIES
+                        ):
+                            delay = _compute_openai_retry_delay(
+                                attempt, getattr(stream, "headers", None)
+                            )
+                            logger.warning(
+                                "OpenAI stream transient HTTP %d on attempt %d/%d model=%s; retrying in %.2fs",
+                                stream.status_code,
+                                attempt + 1,
+                                _OPENAI_TRANSIENT_MAX_RETRIES + 1,
+                                model,
+                                delay,
+                            )
+                            _close_stream_context(stream_cm, stream)
+                            stream_cm = None
+                            stream = None
+                            prefetched_err_detail = None
+                            time.sleep(delay)
+                            continue
+                        return
+
+                _enter_stream_with_transient_retry()
+
+                # Multi-step retry handler for 400 / 422 parameter rejections
+                for _fallback_step in range(_OPENAI_4XX_FALLBACK_MAX_RETRIES):
+                    if stream is None or stream.status_code not in (400, 422):
+                        break
+                    err_detail = _read_bounded_stream_error_text(stream)
+                    prefetched_err_detail = err_detail
+                    modified = _apply_openai_4xx_payload_fallback(
+                        payload,
+                        err_detail,
+                        model=model,
+                        status_code=stream.status_code,
+                        allow_tools_drop=False,
+                        has_tools=False,
+                    )
+                    if not modified:
+                        break
+                    _close_stream_context(stream_cm, stream)
+                    stream_cm = None
+                    stream = None
+                    prefetched_err_detail = None
+                    _enter_stream_with_transient_retry()
+
+                if stream is None:
+                    stream_errored = True
+                    if circuit_probe_claimed:
+                        app_state.market.release_circuit_probe("openai_compatible")
+                        circuit_probe_claimed = False
+                    yield _stream_error_event(
+                        "AIサービス（OpenAI互換）とのストリーム接続を確立できませんでした。",
+                        502,
+                    )
+                    return
 
                 if _is_redirect_status(stream.status_code):
                     stream_errored = True
@@ -1699,6 +1991,9 @@ def stream_openai_chat(
                     yield _stream_error_event(err_msg, stream.status_code)
                     return
 
+                inline_splitter = (
+                    _InlineThinkingStreamSplitter() if include_thinking is not None else None
+                )
                 for line_str in _iter_bounded_sse_lines(stream, _OPENAI_MAX_STREAM_BYTES):
                     if line_str.startswith("data:"):
                         data_part = line_str.removeprefix("data:").strip()
@@ -1761,8 +2056,18 @@ def stream_openai_chat(
                             )
 
                             if delta_text:
-                                full_parts.append(delta_text)
-                                yield {"type": "delta", "text": delta_text}
+                                if inline_splitter is not None:
+                                    for ev_kind, ev_text in inline_splitter.feed(delta_text):
+                                        if not ev_text:
+                                            continue
+                                        if ev_kind == "delta":
+                                            full_parts.append(ev_text)
+                                            yield {"type": "delta", "text": ev_text}
+                                        elif include_thinking is True:
+                                            yield {"type": "thinking", "text": ev_text}
+                                else:
+                                    full_parts.append(delta_text)
+                                    yield {"type": "delta", "text": delta_text}
                             if r_val:
                                 r_text = _extract_openai_reasoning_text(r_val)
                                 if r_text:
@@ -1771,6 +2076,16 @@ def stream_openai_chat(
                                     elif include_thinking is None and not delta_text:
                                         full_parts.append(r_text)
                                         yield {"type": "delta", "text": r_text}
+
+                if inline_splitter is not None:
+                    for ev_kind, ev_text in inline_splitter.flush():
+                        if not ev_text:
+                            continue
+                        if ev_kind == "delta":
+                            full_parts.append(ev_text)
+                            yield {"type": "delta", "text": ev_text}
+                        elif include_thinking is True:
+                            yield {"type": "thinking", "text": ev_text}
 
                 if not saw_upstream_chunk:
                     stream_errored = True
@@ -1946,6 +2261,30 @@ def call_openai_chat_with_tools(
         if not tool_calls or not isinstance(tool_calls, list):
             # Model gave final direct answer
             if response_format is not None and active_tools:
+                # If the model already returned a valid structured JSON response
+                # matching the requested schema, avoid an extra formatting round-trip.
+                pydantic_target = (
+                    response_format
+                    if isinstance(response_format, type) and issubclass(response_format, BaseModel)
+                    else None
+                )
+                direct_raw = msg.get("parsed") if isinstance(msg.get("parsed"), dict) else msg.get("content")
+                if direct_raw:
+                    parsed_direct, _ = _extract_and_parse_openai_json(
+                        direct_raw, pydantic_cls=pydantic_target
+                    )
+                    if parsed_direct is not None:
+                        if pydantic_target is not None:
+                            try:
+                                validated = pydantic_target.model_validate(parsed_direct).model_dump()
+                                msg["parsed"] = validated
+                                msg["content"] = validated
+                                return response
+                            except Exception:
+                                pass
+                        else:
+                            msg["parsed"] = parsed_direct
+                            return response
                 current_messages.append(build_assistant_text_message(msg))
                 current_messages.append(
                     {

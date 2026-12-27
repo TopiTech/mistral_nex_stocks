@@ -26,8 +26,16 @@ def _api_system_module() -> ModuleType:
 
 @api_system_bp.after_request
 def _set_sensitive_no_store_headers(response):
-    """Prevent shared/browser caches from storing credential or CSRF token responses."""
-    if request.path in ("/api/credentials", "/api/csrf-token"):
+    """Prevent shared/browser caches from storing sensitive system responses."""
+    if request.path in (
+        "/api/credentials",
+        "/api/credentials/verify",
+        "/api/csrf-token",
+        "/api/health",
+        "/api/metrics",
+        "/api/cache-stats",
+        "/api/system/ai-usage",
+    ):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
         response.headers["Pragma"] = "no-cache"
     return response

@@ -573,7 +573,18 @@ def api_credentials_verify():
             )
         return ok_response(res_dict)
 
-    api_key = data.get("mistral_api_key") or data.get("api_key")
+    raw_mistral_key = (
+        data["mistral_api_key"]
+        if "mistral_api_key" in data and data["mistral_api_key"] is not None
+        else data.get("api_key")
+    )
+    if raw_mistral_key is not None and not isinstance(raw_mistral_key, str):
+        return error_response(
+            ErrorCode.INVALID_INPUT,
+            details={"reason": "mistral_api_key must be a string"},
+            status_code=400,
+        )
+    api_key = raw_mistral_key.strip() if raw_mistral_key else ""
     if not api_key:
         from credential_manager import get_mistral_api_key
 

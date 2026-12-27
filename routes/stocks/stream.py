@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import queue
 import threading
 import time
@@ -24,7 +23,6 @@ from flask import (
 
 from app_state import app_state
 from constants import (
-    MAX_SSE_LISTENERS,
     SSE_HEARTBEAT_INTERVAL,
     SSE_MODE2_FULL_SNAPSHOT_INTERVAL_SEC,
 )
@@ -233,16 +231,9 @@ def api_create_sse_ticket() -> Any:
         )
 
     resp = ok_response({"ticket": ticket, "expires_in": SSE_TICKET_TTL_SEC})
-    from utils.env_helpers import _is_production_env
-
-    _cookie_secure = _is_production_env() or os.environ.get(
-        "MNS_COOKIE_SECURE", ""
-    ).strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    resp.headers["Pragma"] = "no-cache"
+    _cookie_secure = bool(current_app.config.get("SESSION_COOKIE_SECURE", False))
     resp.set_cookie(
         "sse_ticket",
         ticket,
@@ -390,6 +381,8 @@ def api_stocks_stream() -> Any:
                             if isinstance(msg, str) and msg.startswith(":"):
                                 return msg
                             if isinstance(seq, int):
+                                if client_last_seq > 0 and seq <= client_last_seq:
+                                    return ""
                                 seq, wire = _emit_client_sse_frame(
                                     sse_mode, seq, str(msg), client_last_seq
                                 )
@@ -414,7 +407,9 @@ def api_stocks_stream() -> Any:
                                     )
                                     dropped = True
                                     break
-                                yield _queued_frame(msg)
+                                wire = _queued_frame(msg)
+                                if wire:
+                                    yield wire
                             except queue.Empty:
                                 break
                         if dropped:
@@ -518,7 +513,9 @@ def api_stocks_stream() -> Any:
                                         "SSE listener dropped id=%s", request_id
                                     )
                                     break
-                                yield _queued_frame(wait_msg)
+                                wire = _queued_frame(wait_msg)
+                                if wire:
+                                    yield wire
                             elif not market_open:
                                 yield ": keepalive\n\n"
         except GeneratorExit:
@@ -527,11 +524,7 @@ def api_stocks_stream() -> Any:
             current_app.logger.debug("SSE client disconnected id=%s", request_id)
             return
         except RuntimeError as exc:
-            if (
-                "too many" in str(exc).lower()
-                or "limit" in str(exc).lower()
-                or app_state.sse_listener_limiter.listener_count() >= MAX_SSE_LISTENERS
-            ):
+            if "too many" in str(exc).lower() or "limit" in str(exc).lower():
                 current_app.logger.warning(
                     "SSE listener limit exceeded concurrently id=%s: %s", request_id, exc
                 )

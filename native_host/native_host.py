@@ -501,6 +501,15 @@ def _sliding_window_allow(
                         pass
                     fd = -1
                     return False
+        elif fail_closed_on_lock_timeout:
+            # Ledger unavailable (disabled, symlink, permission error, or
+            # read-only dir): secret-disclosing buckets must fail closed instead
+            # of falling back to an empty per-process window.
+            logger.warning(
+                "Rate-limit ledger unavailable for fail-closed bucket %r; denying request",
+                bucket,
+            )
+            return False
         merged = sorted(set(merged))
         allowed = len(merged) < max_events
         if allowed:
@@ -1083,7 +1092,7 @@ def _get_windows_win32_signature(image_path: str) -> tuple[str, str] | None:
             ctypes.byref(wtd),
         )
         if status != 0:
-            return None
+            return ("Invalid", "")
 
         CERT_QUERY_OBJECT_FILE = 1
         CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED = 1 << 10

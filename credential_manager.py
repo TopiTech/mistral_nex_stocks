@@ -1055,16 +1055,22 @@ def _get_existing_extension_api_token() -> str | None:
     cfg = config_store.load_config()
     if config_store.is_config_unreadable(cfg) or not isinstance(cfg, dict):
         return None
-    if not cfg.get("extension_api_token"):
+    entry = cfg.get("extension_api_token")
+    if not entry:
         return None
-    master_key = os.environ.get("MNS_MASTER_KEY", "").strip()
-    if not master_key:
-        mk_entry = cfg.get("mns_master_key")
-        if not isinstance(mk_entry, dict):
+    requires_master_key = (
+        isinstance(entry, dict) and str(entry.get("scheme") or "").strip().lower() == "fernet"
+    )
+    master_key = ""
+    if requires_master_key:
+        master_key = os.environ.get("MNS_MASTER_KEY", "").strip()
+        if not master_key:
+            mk_entry = cfg.get("mns_master_key")
+            if not isinstance(mk_entry, dict):
+                return None
+            master_key = config_store._decode_secret(mk_entry, "mns_master_key") or ""
+        if not master_key:
             return None
-        master_key = config_store._decode_secret(mk_entry, "mns_master_key") or ""
-    if not master_key:
-        return None
     try:
         secret, _needs_backfill = _resolve_valid_extension_token(cfg, master_key)
     except RuntimeError:

@@ -12,7 +12,7 @@ import re
 import secrets
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from functools import wraps
 from typing import Any, Literal, cast, overload
 
@@ -256,23 +256,40 @@ def _is_polling_token_inflight(token: str) -> bool:
     """Return True if same-token polling may skip quota.
 
     Returns False only when we positively know the token's job has
-    completed (result cached without inflight entry). Otherwise returns
-    True — the per-token cap (120) bounds the bypass even for unknown
-    tokens, while returning False here would break legitimate polling
-    that has not yet established a conversation scope.
+    completed (result cached without inflight entry). When a Flask request
+    context provides a known analysis endpoint, checks are scoped to that
+    endpoint so a completed or active token on one endpoint cannot affect
+    another. Otherwise returns True — the per-token cap (120) bounds the
+    bypass even for unknown tokens.
     """
     conv: str | None = None
+    endpoint: str | None = None
     try:
         from flask import has_request_context
+        from flask import request as _flask_request
         from flask import session as _flask_session
 
         if has_request_context():
             raw_conv = _flask_session.get("mns_analysis_conversation")  # type: ignore[attr-defined]
             if isinstance(raw_conv, str) and raw_conv:
                 conv = raw_conv
+            raw_ep = getattr(_flask_request, "endpoint", None)
+            if isinstance(raw_ep, str) and raw_ep:
+                endpoint = raw_ep
     except Exception as exc:
         logger.warning("Failed to check polling token inflight state: %s", type(exc).__name__)
         return False
+
+    ep_leaf = endpoint.rsplit(".", 1)[-1] if endpoint else None
+    ep_scope: str | None = None
+    if ep_leaf == "api_chat":
+        ep_scope = "chat"
+    elif ep_leaf == "api_analyze_v2":
+        ep_scope = "analyze"
+    elif ep_leaf == "api_news":
+        ep_scope = "news"
+    elif ep_leaf in ("api_generate_ai_portfolio", "api_rebalance_ai_portfolio"):
+        ep_scope = "ai_portfolio"
 
     try:
         from routes.api_analysis import (  # local import to avoid cycle
@@ -291,77 +308,81 @@ def _is_polling_token_inflight(token: str) -> bool:
 
         inflight_keys = (f"chat:{conv}:{token}", f"analyze:{conv}:{token}") if conv else ()
 
-        with chat_fetch_lock:
-            for k in inflight_keys:
-                if k in chat_fetch_inflight:
-                    return True
-            for stored_key in list(chat_fetch_inflight.keys()):
-                if stored_key.endswith(f":{token}"):
-                    return True
-            for k in inflight_keys:
-                if k in chat_result_cache:
-                    return False
-            for cached_key in list(chat_result_cache.keys()):
-                if cached_key.endswith(f":{token}"):
-                    return False
-            # A finished job whose result cache already expired is not
-            # "unknown": reusing its token must consume quota instead of
-            # starting another paid generation.
-            for completed_key in list(chat_completed_tokens.keys()):
-                if completed_key.endswith(f":{token}"):
-                    return False
-
-        with analyze_fetch_lock:
-            for k in inflight_keys:
-                if k in analyze_fetch_inflight:
-                    return True
-            for stored_key in list(analyze_fetch_inflight.keys()):
-                if stored_key.endswith(f":{token}"):
-                    return True
-            for k in inflight_keys:
-                if k in analyze_result_cache:
-                    return False
-            for cached_key in list(analyze_result_cache.keys()):
-                if cached_key.endswith(f":{token}"):
-                    return False
-            for completed_key in list(analyze_completed_tokens.keys()):
-                if completed_key.endswith(f":{token}"):
-                    return False
-
-        with news_fetch_lock:
-            for cached_key in list(news_result_cache.keys()):
-                if cached_key.endswith(f":{token}"):
-                    return False
-            for completed_key in list(news_completed_tokens.keys()):
-                if completed_key.endswith(f":{token}"):
-                    return False
-
-        from routes.stocks.ai_portfolio import (
-            ai_portfolio_fetch_inflight,
-            ai_portfolio_fetch_lock,
-            ai_portfolio_result_cache,
-            ai_portfolio_token_records,
-        )
-
-        with ai_portfolio_fetch_lock:
-            token_record = ai_portfolio_token_records.get(token)
-            if token_record is not None:
-                if token_record[1]:
-                    return False
-                fingerprint = token_record[0]
-                if isinstance(fingerprint, tuple) and len(fingerprint) == 3:
-                    operation_key = f"{fingerprint[0]}:{fingerprint[1]}:{fingerprint[2]}"
-                    # The polling exemption exists for an in-flight operation or
-                    # its short-lived cached result. Once both are gone (TTL /
-                    # 128-entry eviction), a same-token request would start a NEW
-                    # paid generation, so it must consume the endpoint quota
-                    # instead of bypassing it.
-                    if (
-                        operation_key not in ai_portfolio_fetch_inflight
-                        and operation_key not in ai_portfolio_result_cache
-                    ):
+        if ep_scope in (None, "chat"):
+            with chat_fetch_lock:
+                for k in inflight_keys:
+                    if k in chat_fetch_inflight:
+                        return True
+                for stored_key in list(chat_fetch_inflight.keys()):
+                    if stored_key.endswith(f":{token}"):
+                        return True
+                for k in inflight_keys:
+                    if k in chat_result_cache:
                         return False
-                return True
+                for cached_key in list(chat_result_cache.keys()):
+                    if cached_key.endswith(f":{token}"):
+                        return False
+                # A finished job whose result cache already expired is not
+                # "unknown": reusing its token must consume quota instead of
+                # starting another paid generation.
+                for completed_key in list(chat_completed_tokens.keys()):
+                    if completed_key.endswith(f":{token}"):
+                        return False
+
+        if ep_scope in (None, "analyze"):
+            with analyze_fetch_lock:
+                for k in inflight_keys:
+                    if k in analyze_fetch_inflight:
+                        return True
+                for stored_key in list(analyze_fetch_inflight.keys()):
+                    if stored_key.endswith(f":{token}"):
+                        return True
+                for k in inflight_keys:
+                    if k in analyze_result_cache:
+                        return False
+                for cached_key in list(analyze_result_cache.keys()):
+                    if cached_key.endswith(f":{token}"):
+                        return False
+                for completed_key in list(analyze_completed_tokens.keys()):
+                    if completed_key.endswith(f":{token}"):
+                        return False
+
+        if ep_scope in (None, "news"):
+            with news_fetch_lock:
+                for cached_key in list(news_result_cache.keys()):
+                    if cached_key.endswith(f":{token}"):
+                        return False
+                for completed_key in list(news_completed_tokens.keys()):
+                    if completed_key.endswith(f":{token}"):
+                        return False
+
+        if ep_scope in (None, "ai_portfolio"):
+            from routes.stocks.ai_portfolio import (
+                ai_portfolio_fetch_inflight,
+                ai_portfolio_fetch_lock,
+                ai_portfolio_result_cache,
+                ai_portfolio_token_records,
+            )
+
+            with ai_portfolio_fetch_lock:
+                token_record = ai_portfolio_token_records.get(token)
+                if token_record is not None:
+                    if token_record[1]:
+                        return False
+                    fingerprint = token_record[0]
+                    if isinstance(fingerprint, tuple) and len(fingerprint) == 3:
+                        operation_key = f"{fingerprint[0]}:{fingerprint[1]}:{fingerprint[2]}"
+                        # The polling exemption exists for an in-flight operation or
+                        # its short-lived cached result. Once both are gone (TTL /
+                        # 128-entry eviction), a same-token request would start a NEW
+                        # paid generation, so it must consume the endpoint quota
+                        # instead of bypassing it.
+                        if (
+                            operation_key not in ai_portfolio_fetch_inflight
+                            and operation_key not in ai_portfolio_result_cache
+                        ):
+                            return False
+                    return True
     except Exception as exc:
         logger.warning("Failed to check polling token inflight state: %s", type(exc).__name__)
         return False
@@ -2574,7 +2595,13 @@ def _seconds_until(timestamp: float | None) -> float:
 MAX_EXECUTOR_QUEUE_SIZE = 16
 
 
-def _submit_in_app_context(executor, job_fn, app=None):
+def _submit_in_app_context(
+    executor,
+    job_fn,
+    app=None,
+    *,
+    on_cancel: Callable[[], None] | None = None,
+):
     """Submit job_fn to executor, ensuring it runs inside the current app context.
 
     Args:
@@ -2583,6 +2610,9 @@ def _submit_in_app_context(executor, job_fn, app=None):
         app: Optional Flask application instance. If not provided, falls back
              to ``current_app._get_current_object()``, which is always
              available since this function is called from within route handlers.
+        on_cancel: Optional callback invoked when the submitted Future is
+             cancelled before running (e.g., executor shutdown with
+             ``cancel_futures=True``).
     """
     if app is None:
         _proxy: Any = current_app
@@ -2623,7 +2653,23 @@ def _submit_in_app_context(executor, job_fn, app=None):
                 except Exception as close_exc:
                     logger.warning("Failed to close chat DB in background thread: %s", close_exc)
 
-    executor.submit(_runner)
+    future = executor.submit(_runner)
+    if on_cancel is not None and future is not None and hasattr(future, "add_done_callback"):
+
+        def _handle_cancel(done_future: Any) -> None:
+            try:
+                is_cancelled = bool(done_future.cancelled())
+            except Exception:
+                return
+            if not is_cancelled:
+                return
+            try:
+                on_cancel()
+            except Exception as cancel_exc:
+                logger.warning("Failed to run background job cancel handler: %s", cancel_exc)
+
+        future.add_done_callback(_handle_cancel)
+    return future
 
 
 def clamp_upstream_http_status(raw_status: Any, *, default: int = 502) -> int:

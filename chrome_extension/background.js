@@ -504,13 +504,17 @@ async function refreshBackendPort() {
   return pending;
 }
 
-async function checkHealth(retries = 1, timeoutMs = HEALTH_TIMEOUT_MS) {
+async function checkHealth(
+  retries = 1,
+  timeoutMs = HEALTH_TIMEOUT_MS,
+  { refreshPort = true } = {},
+) {
   await backendPortHydrated;
   let lastError = null;
   const attempts = [];
 
   for (let attempt = 0; attempt <= retries; attempt++) {
-    const port = await refreshBackendPort();
+    const port = refreshPort ? await refreshBackendPort() : backendPort;
     const urls = buildBackendUrls(port);
     for (const base of urls) {
       try {
@@ -823,7 +827,9 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
         const deadline = Date.now() + 15000;
         do {
           await new Promise((r) => setTimeout(r, 1000));
-          health = await checkHealth(0);
+          health = await checkHealth(0, HEALTH_TIMEOUT_MS, {
+            refreshPort: false,
+          });
         } while (!health.ok && Date.now() < deadline);
       }
     } catch (e) {
@@ -1006,7 +1012,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           message.timeoutMs > 0
             ? message.timeoutMs
             : HEALTH_TIMEOUT_MS;
-        return safeSendResponse(await checkHealth(retries, timeoutMs));
+        const refreshPort =
+          typeof message.refreshPort === "boolean" ? message.refreshPort : true;
+        return safeSendResponse(
+          await checkHealth(retries, timeoutMs, { refreshPort }),
+        );
       }
       if (message.action === "getContext") {
         const health = await checkHealth();

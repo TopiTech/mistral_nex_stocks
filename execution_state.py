@@ -27,6 +27,7 @@ class ExecutionState:
         self.data_executor = DaemonThreadPoolExecutor(max_workers=4, max_queue_size=30)
         self.news_executor = DaemonThreadPoolExecutor(max_workers=4, max_queue_size=10)
         self.sync_refresh_executor = DaemonThreadPoolExecutor(max_workers=1, max_queue_size=5)
+        self._sync_executor_lock = threading.Lock()
         self.shutdown_event = threading.Event()
         self._shutdown_lock = threading.Lock()
         self._shutdown_done = False
@@ -34,6 +35,23 @@ class ExecutionState:
         self._shutdown_owner_tid: int | None = None
         self.background_threads: list[threading.Thread] = []
         self._threads_lock = threading.RLock()
+
+    def rotate_sync_refresh_executor(self) -> DaemonThreadPoolExecutor:
+        """Replace a wedged single-worker sync executor so future syncs can run."""
+        with self._sync_executor_lock:
+            old_executor = self.sync_refresh_executor
+            new_executor = DaemonThreadPoolExecutor(max_workers=1, max_queue_size=5)
+            self.sync_refresh_executor = new_executor
+        try:
+            old_executor.shutdown(wait=False, cancel_futures=True)
+        except TypeError:
+            try:
+                old_executor.shutdown(wait=False)
+            except Exception as exc:
+                logger.debug("Old sync executor shutdown failed: %s", exc)
+        except Exception as exc:
+            logger.debug("Old sync executor shutdown failed: %s", exc)
+        return new_executor
 
     def register_background_thread(self, thread: threading.Thread) -> None:
         """Register a background thread under lock for lifecycle tracking."""

@@ -361,17 +361,37 @@ class ShutdownTokenManager:
             try:
                 protected = protect_data(new_token, "shutdown_token")
                 _write_atomic_restricted(self.token_file, json.dumps(protected, allow_nan=False))
-                try:
-                    self.used_marker.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                marker_unlink_failed = False
+                for attempt in range(3):
+                    try:
+                        self.used_marker.unlink(missing_ok=True)
+                        marker_unlink_failed = False
+                        break
+                    except PermissionError as unlink_exc:
+                        marker_unlink_failed = True
+                        if attempt < 2:
+                            time.sleep(0.05 * (attempt + 1))
+                        else:
+                            self.logger.warning(
+                                "Failed to remove shutdown used marker after rotation (%s); "
+                                "keeping rotated token active in memory.",
+                                unlink_exc,
+                            )
+                    except OSError as unlink_exc:
+                        marker_unlink_failed = True
+                        self.logger.warning(
+                            "Failed to remove shutdown used marker after rotation (%s); "
+                            "keeping rotated token active in memory.",
+                            unlink_exc,
+                        )
+                        break
                 try:
                     self._legacy_used_marker.unlink(missing_ok=True)
                 except OSError:
                     pass
                 self.shutdown_token = new_token
                 self.shutdown_token_used = False
-                self._ephemeral_fallback_active = False
+                self._ephemeral_fallback_active = marker_unlink_failed
                 self.logger.info("New shutdown token generated after consumption.")
             except Exception as exc:
                 self.logger.error("Failed to write new shutdown token: %s", exc)

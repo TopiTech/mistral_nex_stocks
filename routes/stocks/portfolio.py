@@ -305,4 +305,7 @@ def api_portfolio_snapshot() -> Any:
             status_code=403,
         )
     stocks = resolve_stocks_for_response(include_portfolio=True)
-    return ok_response({"stocks": stocks})
+    resp = ok_response({"stocks": stocks})
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    resp.headers["Pragma"] = "no-cache"
+    return resp

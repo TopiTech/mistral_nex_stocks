@@ -147,9 +147,8 @@ def get_mistral_embeddings_batch(
     def _mistral_circuit_blocked() -> tuple[bool, str]:
         circuit_st = app_state.market.get_circuit_state("mistral")
         status_label = str(circuit_st.get("status") or "OPEN")
-        blocked = app_state.market.is_circuit_open("mistral") or status_label in (
-            "OPEN",
-            "HALF_OPEN",
+        blocked = status_label in ("OPEN", "HALF_OPEN") or app_state.market.is_circuit_open(
+            "mistral"
         )
         return blocked, status_label
 

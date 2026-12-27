@@ -63,7 +63,7 @@ def _flatten(item, current_depth=0, max_depth=5):
         try:
             parsed_inner = json.loads(txt)
             return _flatten(parsed_inner, current_depth + 1, max_depth)
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError, RecursionError):
             # 末尾カンマ等を考慮した extract_json_payload のロジックの一部を適用
             if txt.startswith(("{", "[")):
                 # String-aware repair: a regex also stripped ", }" / ", ]"
@@ -73,7 +73,7 @@ def _flatten(item, current_depth=0, max_depth=5):
                 fixed_txt = strip_trailing_commas(txt)
                 try:
                     return _flatten(json.loads(fixed_txt), current_depth + 1, max_depth)
-                except (json.JSONDecodeError, ValueError):
+                except (json.JSONDecodeError, ValueError, RecursionError):
                     pass
 
         # JSON風の行から値だけを抽出

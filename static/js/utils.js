@@ -1231,6 +1231,12 @@ async function csrfFetch(url, options = {}) {
     opts.headers.forEach((val, key) => {
       headersObj[key] = val;
     });
+  } else if (Array.isArray(opts.headers)) {
+    opts.headers.forEach((entry) => {
+      if (Array.isArray(entry) && entry.length >= 2) {
+        headersObj[String(entry[0])] = String(entry[1]);
+      }
+    });
   } else if (opts.headers && typeof opts.headers === "object") {
     headersObj = { ...opts.headers };
   }

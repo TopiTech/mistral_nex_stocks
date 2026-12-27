@@ -212,14 +212,25 @@ async function apiFetch(url, options = {}, behaviors = {}) {
     data = await readJsonWithTimeout(response);
   } catch (error) {
     const classified = classifyAPIError(error, undefined, url);
+    if (classified.type === APIErrorType.ABORTED) {
+      $logger.debug(
+        `[apiFetch] aborted while reading JSON: ${url}`,
+        error?.message || "",
+      );
+      const abortErr = new Error(classified.message);
+      abortErr.name = "AbortError";
+      abortErr.type = APIErrorType.ABORTED;
+      throw abortErr;
+    }
     $logger.error(
       `[apiFetch] ${classified.type}: ${classified.message}`,
       error,
     );
     if (showToastOnError) showToast(classified.message, classified.color);
-    throw Object.assign(new Error(classified.message), {
-      type: classified.type,
-    });
+    const err = new Error(classified.message);
+    err.name = error?.name || "APIError";
+    err.type = classified.type;
+    throw err;
   }
   return { response, data };
 }
@@ -396,6 +407,7 @@ function handleYfinanceRateLimitStatus(isLimited) {
 function startSseFallbackPolling() {
   if (sseState.fallbackPolling) return;
   sseState.fallbackPolling = setInterval(() => {
+    if (typeof document !== "undefined" && document.hidden) return;
     // FE-01: fetchInitialStocks() aborts its predecessor, so a tick that fires
     // while the previous request is still running would cancel it and the UI
     // would never update. Skip the tick instead of restarting the request.
@@ -925,6 +937,7 @@ function connectSSE(overrideMode) {
     pollingManager.setInterval(
       "fallback-polling",
       () => {
+        if (typeof document !== "undefined" && document.hidden) return;
         if (sseState.fallbackPollInFlight) return;
         sseState.fallbackPollInFlight = true;
         Promise.resolve(fetchInitialStocks())
@@ -1527,9 +1540,19 @@ function advanceIndicesFetchGeneration() {
 async function loadIndicesLoop() {
   stopLoadIndicesLoop();
   const fetchIndices = async () => {
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (loadIndicesLoop._abortController) {
+      loadIndicesLoop._abortController.abort();
+    }
+    const controller =
+      typeof AbortController === "function" ? new AbortController() : null;
+    loadIndicesLoop._abortController = controller;
     const generation = ++_indicesFetchGeneration;
     try {
-      const { data } = await apiFetch("/api/indices", {}, { showToast: false });
+      const fetchOpts = controller ? { signal: controller.signal } : {};
+      const { data } = await apiFetch("/api/indices", fetchOpts, {
+        showToast: false,
+      });
       // A response slower than the 30s interval can resolve after a newer
       // tick. Only the newest request may publish, otherwise an older index
       // payload (and its FX rate) regresses the bar.
@@ -1538,8 +1561,13 @@ async function loadIndicesLoop() {
         updateIndicesBar(data);
       }
     } catch (e) {
+      if (e?.name === "AbortError") return;
       if (generation === _indicesFetchGeneration) {
         $logger.warn("Index fetch error:", e);
+      }
+    } finally {
+      if (loadIndicesLoop._abortController === controller) {
+        loadIndicesLoop._abortController = null;
       }
     }
   };
@@ -1549,6 +1577,10 @@ async function loadIndicesLoop() {
 
 function stopLoadIndicesLoop() {
   _indicesFetchGeneration++;
+  if (loadIndicesLoop._abortController) {
+    loadIndicesLoop._abortController.abort();
+    loadIndicesLoop._abortController = null;
+  }
   if (_loadIndicesInterval) {
     clearInterval(_loadIndicesInterval);
     _loadIndicesInterval = null;
@@ -2849,19 +2881,6 @@ async function sendChat(wrapper, inputEl = null) {
   }
 
   const stock = getStockByKey(stockKey);
-  const userDiv = document.createElement("div");
-  userDiv.className = "chat-msg user";
-  userDiv.textContent = msg;
-  log.appendChild(userDiv);
-  if (input) input.value = "";
-  log.scrollTop = log.scrollHeight;
-
-  const aiDiv = document.createElement("div");
-  aiDiv.className = "chat-msg ai";
-  aiDiv.textContent = "考え中...";
-  log.appendChild(aiDiv);
-  ensureChatDisclaimer(log);
-
   let resolvedSymbol = stock?.symbol || "";
   let resolvedMarket = stock?.market || "";
 
@@ -2874,6 +2893,28 @@ async function sendChat(wrapper, inputEl = null) {
       resolvedSymbol = stockKey;
     }
   }
+
+  if (!resolvedSymbol) {
+    if (typeof showToast === "function") {
+      showToast("銘柄情報を取得できませんでした", "#ff7d7d");
+    }
+    if (input) input.disabled = false;
+    if (sendBtn) sendBtn.disabled = false;
+    return;
+  }
+
+  const userDiv = document.createElement("div");
+  userDiv.className = "chat-msg user";
+  userDiv.textContent = msg;
+  log.appendChild(userDiv);
+  if (input) input.value = "";
+  log.scrollTop = log.scrollHeight;
+
+  const aiDiv = document.createElement("div");
+  aiDiv.className = "chat-msg ai";
+  aiDiv.textContent = "考え中...";
+  log.appendChild(aiDiv);
+  ensureChatDisclaimer(log);
 
   if (!resolvedMarket) {
     const isJp =

@@ -926,6 +926,11 @@ document.addEventListener("DOMContentLoaded", () => {
       const chosenModel = selectedRadio.value;
       saveModelBtn.disabled = true;
       saveModelBtn.textContent = "保存中...";
+      credentialsStateGeneration += 1;
+      if (credentialsAbortController) {
+        credentialsAbortController.abort();
+        credentialsAbortController = null;
+      }
       try {
         const res = await csrfFetch("/api/credentials", {
           method: "POST",
@@ -1471,6 +1476,11 @@ document.addEventListener("DOMContentLoaded", () => {
     savePromptBtn.addEventListener("click", async () => {
       savePromptBtn.disabled = true;
       savePromptBtn.textContent = "保存中...";
+      credentialsStateGeneration += 1;
+      if (credentialsAbortController) {
+        credentialsAbortController.abort();
+        credentialsAbortController = null;
+      }
       try {
         const res = await csrfFetch("/api/credentials", {
           method: "POST",
@@ -1485,6 +1495,7 @@ document.addEventListener("DOMContentLoaded", () => {
               `保存に失敗しました (HTTP ${res.status})`,
           );
 
+        _currentCredentialsData = data;
         if (promptStatus) {
           promptStatus.textContent = "✓ 保存しました";
           _scheduleStatusClear(promptStatus);

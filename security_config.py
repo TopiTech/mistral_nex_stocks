@@ -79,6 +79,10 @@ def init_security(app: Flask) -> CSRFProtect:
     _effective_cookie_secure = bool(app.config.get("SESSION_COOKIE_SECURE", _cookie_secure))
     _effective_cookie_httponly = bool(app.config.get("SESSION_COOKIE_HTTPONLY", True))
     _effective_cookie_samesite = app.config.get("SESSION_COOKIE_SAMESITE", "Strict")
+    app.config["SESSION_COOKIE_PARTITIONED"] = (
+        bool(app.config.get("SESSION_COOKIE_PARTITIONED", _effective_cookie_secure))
+        and _effective_cookie_secure
+    )
 
     # This must precede CSRFProtect's own before-request hook.  All other
     # routes retain the application-wide 2 MiB DoS guard above.
@@ -121,8 +125,7 @@ def init_security(app: Flask) -> CSRFProtect:
         f"frame-src 'self' https://s3.tradingview.com https://*.tradingview.com https://www.tradingview-widget.com; "
         f"{_connect_src}; "
         f"object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; "
-        f"report-to csp-endpoint; "  # CSP Level 3 ? modern browsers
-        f"report-uri /api/csp-report;",  # Legacy fallback for older browsers
+        f"report-to csp-endpoint;",  # CSP Level 3 — modern browsers (Talisman appends report-uri)
     )
 
     # M-2: Reporting-Endpoints header is injected in app.py's
@@ -193,7 +196,7 @@ def init_security(app: Flask) -> CSRFProtect:
     app.logger.info(
         "Security initialised: prod=%s cookie_secure=%s csrf=%s",
         _is_prod_env,
-        _cookie_secure,
+        _effective_cookie_secure,
         type(csrf).__name__,
     )
 

@@ -36,7 +36,7 @@ from constants import (
     TREND_SYMBOL_QUERY_LIMIT,
 )
 from utils.http_utils import close_response_quietly, decode_http_response_text
-from utils.networking import create_pinned_outbound_httpx_transport
+from utils.networking import _is_non_global_ip, create_pinned_outbound_httpx_transport
 from utils.threading import DaemonThreadPoolExecutor
 
 try:
@@ -367,19 +367,12 @@ def _validate_public_http_url(url: str, *, check_dns: bool = False) -> str:
     bare_host = host[1:-1] if host.startswith("[") and host.endswith("]") else host
     bare_host = bare_host.split("%", 1)[0]
 
-    def _is_non_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-        if not ip_obj.is_global:
-            return True
-        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-            return not ip_obj.ipv4_mapped.is_global
-        return False
-
     try:
         ip_literal = ipaddress.ip_address(bare_host)
     except ValueError:
         ip_literal = None
     if ip_literal is not None:
-        if _is_non_public_ip(ip_literal):
+        if _is_non_global_ip(ip_literal):
             raise ValueError(f"Blocked non-public trend IP: {ip_literal}")
         return cleaned
 
@@ -399,7 +392,7 @@ def _validate_public_http_url(url: str, *, check_dns: bool = False) -> str:
                 resolved_ip = ipaddress.ip_address(raw_ip)
             except ValueError as exc:
                 raise ValueError(f"Invalid resolved IP for trend host {bare_host!r}") from exc
-            if _is_non_public_ip(resolved_ip):
+            if _is_non_global_ip(resolved_ip):
                 raise ValueError(f"Resolved non-public trend IP for {bare_host!r}: {resolved_ip}")
     return cleaned
 
@@ -680,17 +673,58 @@ def _get_trend_session() -> requests.Session:
     return s
 
 
+_ORIG_HTTPX_CLIENT = httpx.Client
+_ORIG_CREATE_PINNED_TRANSPORT = create_pinned_outbound_httpx_transport
+_TREND_HTTPX_CLIENTS: set[httpx.Client] = set()
+
+
+def _get_pooled_pinned_httpx_client() -> httpx.Client:
+    """Return a thread-local pinned httpx.Client reused across GET/redirect hops."""
+    with _TREND_SESSION_LOCK:
+        epoch = _TREND_SESSION_EPOCH
+    client: httpx.Client | None = getattr(_TREND_SESSION_LOCAL, "httpx_client", None)
+    if (
+        client is not None
+        and not client.is_closed
+        and getattr(_TREND_SESSION_LOCAL, "httpx_epoch", -1) == epoch
+    ):
+        return client
+    if client is not None and not client.is_closed:
+        try:
+            client.close()
+        except Exception:
+            pass
+    new_client = httpx.Client(
+        transport=create_pinned_outbound_httpx_transport(strict_public_only=True),
+        follow_redirects=False,
+        trust_env=False,
+    )
+    with _TREND_SESSION_LOCK:
+        _TREND_HTTPX_CLIENTS.add(new_client)
+    _TREND_SESSION_LOCAL.httpx_client = new_client
+    _TREND_SESSION_LOCAL.httpx_epoch = epoch
+    return new_client
+
+
 def _cleanup_trend_session() -> None:
     global _TREND_SESSION_EPOCH
     _TREND_SESSION_LOCAL.session = None
     _TREND_SESSION_LOCAL.guard = None
+    _TREND_SESSION_LOCAL.httpx_client = None
     with _TREND_SESSION_LOCK:
         _TREND_SESSION_EPOCH += 1
         sessions = list(_TREND_SESSIONS)
         _TREND_SESSIONS.clear()
+        httpx_clients = list(_TREND_HTTPX_CLIENTS)
+        _TREND_HTTPX_CLIENTS.clear()
     for s in sessions:
         try:
             s.close()
+        except Exception:
+            pass
+    for hc in httpx_clients:
+        try:
+            hc.close()
         except Exception:
             pass
     with _GOOGLE_TRENDS_CLIENT_LOCK:
@@ -771,52 +805,68 @@ def _pinned_http_get(
     worker, and be reported as an unhandled background-task traceback whenever the
     network merely stalls.
     """
+    req_timeout = httpx.Timeout(
+        connect=timeout_pair[0],
+        read=timeout_pair[1],
+        write=timeout_pair[1],
+        pool=timeout_pair[0],
+    )
+    use_pool = (
+        httpx.Client is _ORIG_HTTPX_CLIENT
+        and create_pinned_outbound_httpx_transport is _ORIG_CREATE_PINNED_TRANSPORT
+    )
     try:
+        if use_pool:
+            client = _get_pooled_pinned_httpx_client()
+            stream_ctx = client.stream(
+                "GET", url, params=params, headers=headers, timeout=req_timeout
+            )
+            with stream_ctx as hresp:
+                return _read_pinned_httpx_stream(hresp)
         with (
             httpx.Client(
                 transport=create_pinned_outbound_httpx_transport(strict_public_only=True),
-                timeout=httpx.Timeout(
-                    connect=timeout_pair[0],
-                    read=timeout_pair[1],
-                    write=timeout_pair[1],
-                    pool=timeout_pair[0],
-                ),
+                timeout=req_timeout,
                 follow_redirects=False,
                 trust_env=False,
             ) as client,
             client.stream("GET", url, params=params, headers=headers) as hresp,
         ):
-            status = int(hresp.status_code)
-            resp_headers = dict(hresp.headers.items())
-            if status in (301, 302, 303, 307, 308):
-                return _PinnedTrendResponse(
-                    status_code=status,
-                    url=str(hresp.url),
-                    headers=resp_headers,
-                    content=b"",
-                    encoding=hresp.encoding,
-                )
-            _check_trend_header_size(SimpleNamespace(headers=resp_headers))
-            buf = bytearray()
-            for chunk in hresp.iter_bytes():
-                if not chunk:
-                    continue
-                buf.extend(chunk)
-                if len(buf) > _MAX_TREND_RESPONSE_BYTES:
-                    raise ValueError("Trend response exceeds size limit")
-            return _PinnedTrendResponse(
-                status_code=status,
-                url=str(hresp.url),
-                headers=resp_headers,
-                content=bytes(buf),
-                encoding=hresp.encoding,
-            )
+            return _read_pinned_httpx_stream(hresp)
     except httpx.TimeoutException as exc:
         raise requests.Timeout(f"{type(exc).__name__}: {exc}") from exc
     except httpx.TransportError as exc:
         raise requests.ConnectionError(f"{type(exc).__name__}: {exc}") from exc
     except httpx.HTTPError as exc:
         raise requests.RequestException(f"{type(exc).__name__}: {exc}") from exc
+
+
+def _read_pinned_httpx_stream(hresp: httpx.Response) -> _PinnedTrendResponse:
+    status = hresp.status_code
+    resp_headers = dict(hresp.headers.items())
+    if status in (301, 302, 303, 307, 308):
+        return _PinnedTrendResponse(
+            status_code=status,
+            url=str(hresp.url),
+            headers=resp_headers,
+            content=b"",
+            encoding=hresp.encoding,
+        )
+    _check_trend_header_size(SimpleNamespace(headers=resp_headers))
+    buf = bytearray()
+    for chunk in hresp.iter_bytes():
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        if len(buf) > _MAX_TREND_RESPONSE_BYTES:
+            raise ValueError("Trend response exceeds size limit")
+    return _PinnedTrendResponse(
+        status_code=status,
+        url=str(hresp.url),
+        headers=resp_headers,
+        content=bytes(buf),
+        encoding=hresp.encoding,
+    )
 
 
 def _trend_get_with_safe_redirects(

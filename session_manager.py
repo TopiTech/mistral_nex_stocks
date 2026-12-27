@@ -40,6 +40,7 @@ from constants import (
     YFINANCE_SESSION_RECLAIM_INTERVAL_SEC,
 )
 from utils.http_utils import parse_retry_after
+from utils.text_utils import sanitize_log_text
 
 logger = logging.getLogger("backend")
 _AUTH_RESET_LOCK = threading.Lock()
@@ -881,7 +882,11 @@ class YFinanceSessionManager:
             return
         url = ""
         try:
-            url = getattr(resp, "url", "") or ""
+            raw_url = getattr(resp, "url", "") or ""
+            if raw_url:
+                base_url, sep, _query = str(raw_url).partition("?")
+                redacted = f"{base_url}?[REDACTED]" if sep else base_url
+                url = sanitize_log_text(redacted)
         except Exception:
             url = ""
         label = {

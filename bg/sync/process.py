@@ -16,6 +16,7 @@ import logging
 import math
 import os
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -673,23 +674,30 @@ def _update_indices_data(
                         # C-03: persist outside user_stocks_lock so slow disk
                         # I/O (encrypt + fsync) never blocks SSE/readers.
                         if should_persist:
-                            if _is_stale_sync_generation(sync_generation, allow_zero=True):
-                                logger.info(
-                                    "Discarding stale stock sync generation %s before USDJPY persist",
-                                    sync_generation,
-                                )
-                                return
-                            try:
-                                save_fn = _get_app_bg_attr("save_user_stocks", save_user_stocks)
-                                save_fn()
-                            except Exception as persist_exc:
-                                logger.warning(
-                                    "Failed to persist fresh USDJPY state: %s",
-                                    persist_exc,
-                                )
-                            else:
-                                with app_state.market.user_stocks_lock:
-                                    app_state.market.last_usdjpy_persisted_ts = now_ts
+                            mutation_lock = (
+                                getattr(app_state.market, "user_stocks_mutation_lock", None)
+                                or nullcontext()
+                            )
+                            with mutation_lock:
+                                if _is_stale_sync_generation(sync_generation, allow_zero=True):
+                                    logger.info(
+                                        "Discarding stale stock sync generation %s before USDJPY persist",
+                                        sync_generation,
+                                    )
+                                    return
+                                try:
+                                    save_fn = _get_app_bg_attr(
+                                        "save_user_stocks", save_user_stocks
+                                    )
+                                    save_fn()
+                                except Exception as persist_exc:
+                                    logger.warning(
+                                        "Failed to persist fresh USDJPY state: %s",
+                                        persist_exc,
+                                    )
+                                else:
+                                    with app_state.market.user_stocks_lock:
+                                        app_state.market.last_usdjpy_persisted_ts = now_ts
                 except (ValueError, TypeError) as save_exc:
                     logger.debug("Failed to parse USDJPY rate: %s", save_exc)
 
@@ -731,59 +739,64 @@ def _auto_remove_invalid_symbols(
     removed: list[tuple[str, str, Any, int]] = []
     restored_symbols: list[tuple[str, str]] = []
     persist_error: Exception | None = None
-    with app_state.market.invalid_symbol_lock, app_state.market.user_stocks_lock:
-        get_cont_fn = _get_app_bg_attr("_get_stock_container", _get_stock_container)
-        mark_removed_fn = getattr(app_state.market, "mark_watchlist_removed", None)
-        for symbol in symbols_to_remove:
-            streak = app_state.market.invalid_symbol_streak.get(symbol, 0)
-            if streak < threshold:
-                continue
-            for market in ("us", "jp"):
-                container = get_cont_fn(market)
-                if container and symbol in container:
-                    original_stock = copy.deepcopy(container[symbol])
-                    del container[symbol]
-                    if callable(mark_removed_fn):
-                        mark_removed_fn(symbol, market)
-                    logger.warning(
-                        "Auto-removed invalid symbol %s from %s (consecutive failures: %d)",
-                        symbol,
-                        market,
-                        streak,
-                    )
-                    removed.append((symbol, market, original_stock, streak))
-                    removed_any = True
-            app_state.market.invalid_symbol_streak.pop(symbol, None)
-
-    # C-03: persist outside the locks so slow disk I/O (encrypt + fsync)
-    # never blocks SSE/readers. Roll back under the same lock order on
-    # failure, preserving the previous in-memory state.
-    if removed_any:
-        try:
-            save_fn = _get_app_bg_attr("save_user_stocks", save_user_stocks)
-            save_fn()
-        except Exception as exc:
-            clear_removed_fn = getattr(app_state.market, "clear_watchlist_removed", None)
-            with app_state.market.invalid_symbol_lock, app_state.market.user_stocks_lock:
-                get_cont_fn = _get_app_bg_attr("_get_stock_container", _get_stock_container)
-                for symbol, market, original_stock, streak in removed:
+    mutation_lock = (
+        getattr(app_state.market, "user_stocks_mutation_lock", None) or nullcontext()
+    )
+    with mutation_lock:
+        with app_state.market.invalid_symbol_lock, app_state.market.user_stocks_lock:
+            get_cont_fn = _get_app_bg_attr("_get_stock_container", _get_stock_container)
+            mark_removed_fn = getattr(app_state.market, "mark_watchlist_removed", None)
+            for symbol in symbols_to_remove:
+                streak = app_state.market.invalid_symbol_streak.get(symbol, 0)
+                if streak < threshold:
+                    continue
+                for market in ("us", "jp"):
                     container = get_cont_fn(market)
-                    if container is not None:
-                        # BE-003: Safety guard: do not overwrite if symbol was re-added or updated by user
-                        # while locks were released during slow disk persistence.
-                        if symbol not in container:
-                            container[symbol] = original_stock
-                            if callable(clear_removed_fn):
-                                clear_removed_fn(symbol, market)
-                            app_state.market.invalid_symbol_streak[symbol] = streak
-                            restored_symbols.append((symbol, market))
-                        else:
-                            logger.info(
-                                "Skipping rollback for %s in %s; modified concurrently by user",
-                                symbol,
-                                market,
-                            )
-            persist_error = exc
+                    if container and symbol in container:
+                        original_stock = copy.deepcopy(container[symbol])
+                        del container[symbol]
+                        if callable(mark_removed_fn):
+                            mark_removed_fn(symbol, market)
+                        logger.warning(
+                            "Auto-removed invalid symbol %s from %s (consecutive failures: %d)",
+                            symbol,
+                            market,
+                            streak,
+                        )
+                        removed.append((symbol, market, original_stock, streak))
+                        removed_any = True
+                app_state.market.invalid_symbol_streak.pop(symbol, None)
+
+        # C-03: persist outside user_stocks_lock so slow disk I/O (encrypt + fsync)
+        # never blocks SSE/readers, while holding user_stocks_mutation_lock to
+        # serialize with HTTP watchlist/portfolio transactions. Roll back under
+        # the same lock order on failure, preserving the previous in-memory state.
+        if removed_any:
+            try:
+                save_fn = _get_app_bg_attr("save_user_stocks", save_user_stocks)
+                save_fn()
+            except Exception as exc:
+                clear_removed_fn = getattr(app_state.market, "clear_watchlist_removed", None)
+                with app_state.market.invalid_symbol_lock, app_state.market.user_stocks_lock:
+                    get_cont_fn = _get_app_bg_attr("_get_stock_container", _get_stock_container)
+                    for symbol, market, original_stock, streak in removed:
+                        container = get_cont_fn(market)
+                        if container is not None:
+                            # BE-003: Safety guard: do not overwrite if symbol was re-added or updated by user
+                            # while locks were released during slow disk persistence.
+                            if symbol not in container:
+                                container[symbol] = original_stock
+                                if callable(clear_removed_fn):
+                                    clear_removed_fn(symbol, market)
+                                app_state.market.invalid_symbol_streak[symbol] = streak
+                                restored_symbols.append((symbol, market))
+                            else:
+                                logger.info(
+                                    "Skipping rollback for %s in %s; modified concurrently by user",
+                                    symbol,
+                                    market,
+                                )
+                persist_error = exc
 
     if persist_error is not None:
         logger.error(

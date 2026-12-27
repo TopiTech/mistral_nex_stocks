@@ -944,8 +944,23 @@ def api_chat():
                             )
                         result_holder["done"].set()
 
+                def _cancel_chat_job() -> None:
+                    with chat_fetch_lock:
+                        chat_fetch_inflight.pop(inflight_key, None)
+                    if not already_fetching:
+                        _rollback_user_message()
+                    if result_holder is not None:
+                        result_holder["error"] = RuntimeError("Chat job cancelled")
+                        result_holder["done"].set()
+
                 try:
-                    _submit_in_app_context(app_state.execution.executor, _run_chat_job)
+                    _chat_fut = _submit_in_app_context(
+                        app_state.execution.executor, _run_chat_job
+                    )
+                    if _chat_fut is not None and hasattr(_chat_fut, "add_done_callback"):
+                        _chat_fut.add_done_callback(
+                            lambda f: _cancel_chat_job() if f.cancelled() else None
+                        )
                 except queue.Full as exc:
                     current_app.logger.warning(
                         "Chat job queue is full id=%s: %s", getattr(g, "request_id", "-"), exc
@@ -1788,8 +1803,18 @@ def api_news():
                     finally:
                         _finalize_news_holder(swr_holder)
 
+                def _cancel_news_job_swr() -> None:
+                    swr_holder["error"] = RuntimeError("SWR news job cancelled")
+                    _finalize_news_holder(swr_holder)
+
                 try:
-                    _submit_in_app_context(app_state.execution.news_executor, _run_news_job_swr)
+                    _swr_fut = _submit_in_app_context(
+                        app_state.execution.news_executor, _run_news_job_swr
+                    )
+                    if _swr_fut is not None and hasattr(_swr_fut, "add_done_callback"):
+                        _swr_fut.add_done_callback(
+                            lambda f: _cancel_news_job_swr() if f.cancelled() else None
+                        )
                 except Exception as exc:
                     current_app.logger.warning("Failed to schedule SWR news job: %s", exc)
                     swr_holder["error"] = exc
@@ -1908,8 +1933,20 @@ def api_news():
             finally:
                 _finalize_news_holder(result_holder)
 
+        def _cancel_news_job() -> None:
+            result_holder["error"] = RuntimeError("News job cancelled")
+            result_holder["step"] = "error"
+            result_holder["message"] = "ニュース要約の取得がキャンセルされました"
+            _finalize_news_holder(result_holder)
+
         try:
-            _submit_in_app_context(app_state.execution.news_executor, _run_news_job)
+            _news_fut = _submit_in_app_context(
+                app_state.execution.news_executor, _run_news_job
+            )
+            if _news_fut is not None and hasattr(_news_fut, "add_done_callback"):
+                _news_fut.add_done_callback(
+                    lambda f: _cancel_news_job() if f.cancelled() else None
+                )
         except queue.Full as exc:
             current_app.logger.warning(
                 "News job queue is full id=%s: %s", getattr(g, "request_id", "-"), exc
@@ -2494,8 +2531,20 @@ def api_analyze_v2():
                     )
                 result_holder["done"].set()
 
+        def _cancel_analyze_job() -> None:
+            with analyze_fetch_lock:
+                analyze_fetch_inflight.pop(inflight_key, None)
+            result_holder["error"] = RuntimeError("Analyze job cancelled")
+            result_holder["done"].set()
+
         try:
-            _submit_in_app_context(app_state.execution.executor, _run_analyze_job)
+            _analyze_fut = _submit_in_app_context(
+                app_state.execution.executor, _run_analyze_job
+            )
+            if _analyze_fut is not None and hasattr(_analyze_fut, "add_done_callback"):
+                _analyze_fut.add_done_callback(
+                    lambda f: _cancel_analyze_job() if f.cancelled() else None
+                )
         except queue.Full as exc:
             current_app.logger.warning(
                 "Analyze job queue is full id=%s: %s", getattr(g, "request_id", "-"), exc

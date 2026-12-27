@@ -168,6 +168,7 @@ class MarketDataState:
         self.is_syncing = False
         self.is_syncing_lock = threading.RLock()
         self.sync_scheduled = False
+        self._sync_scheduled_at = 0.0
         self.sync_schedule_lock = threading.RLock()
         self.sync_pending = False
         self.sync_forced = False

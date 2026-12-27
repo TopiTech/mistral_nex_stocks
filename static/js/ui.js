@@ -386,9 +386,12 @@ async function ensureStockDetails(wrapper) {
       stockDetailsCacheAt.set(stockKey, Date.now());
       renderDetailExtras(wrapper, data);
     } else if (data && data.fetching) {
-      // Still pending after polling window: keep "取得中..." placeholder;
-      // reopening the detail panel (or a user refresh) will re-poll.
-      logger.info("stock-details still fetching after poll window; deferring");
+      // Polling window exhausted while backend is still fetching: surface a
+      // retryable error banner instead of leaving "取得中..." stuck forever.
+      logger.info(
+        "stock-details still fetching after poll window; showing retry banner",
+      );
+      showErrorBanner("詳細データの取得に時間がかかっています");
     } else {
       const errMsg =
         data?.details?.reason ||
@@ -5108,8 +5111,22 @@ function closeFsChartModal() {
     modal.style.zIndex = "";
     modal.setAttribute("aria-hidden", "true");
     modal.setAttribute("inert", "");
+    const activeWrapper = modal._activeWrapper;
     delete modal.dataset.stockKey;
+    modal.dataset.fsToolbarReqId = String(
+      (Number(modal.dataset.fsToolbarReqId) || 0) + 1,
+    );
     modal._activeWrapper = null;
+    if (
+      activeWrapper &&
+      (typeof currentDrawerActiveWrapper === "undefined" ||
+        currentDrawerActiveWrapper !== activeWrapper)
+    ) {
+      activeWrapper._chartAbortController?.abort();
+      activeWrapper._chartAbortController = null;
+      activeWrapper.__aiTechnicalLinesController?.abort();
+      activeWrapper.__aiTechnicalLinesController = null;
+    }
     const fsCanvasWrapper = document.getElementById("fs-chart-canvas-wrapper");
     if (typeof hideAiTechnicalLoading === "function") {
       hideAiTechnicalLoading(fsCanvasWrapper);

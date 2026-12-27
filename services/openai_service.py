@@ -50,9 +50,12 @@ from utils.text_utils import json_safe_tool_value as _json_safe_tool_value
 from utils.text_utils import sanitize_prompt_text as _sanitize_prompt_text
 from utils.threading import DaemonThreadPoolExecutor
 from utils.validators import (
+    _reject_nonfinite,
+    _reject_nonfinite_float,
     build_assistant_text_message,
     extract_chat_content,
     extract_json_payload,
+    strip_trailing_commas,
 )
 
 
@@ -140,6 +143,7 @@ def _apply_openai_4xx_payload_fallback(
     status_code: int,
     allow_tools_drop: bool = True,
     has_tools: bool = False,
+    tried_token_keys: set[str] | None = None,
 ) -> bool:
     """Mutate *payload* in-place to drop/swap a rejected parameter on HTTP 400/422.
 
@@ -170,20 +174,40 @@ def _apply_openai_4xx_payload_fallback(
             "max_completion_tokens" in resp_text_lower
             or "max_tokens" in resp_text_lower
         ):
-            logger.info(
-                "OpenAI model %s rejected max_tokens (HTTP %d). Retrying with max_completion_tokens.",
-                model,
-                status_code,
-            )
-            payload["max_completion_tokens"] = payload.pop("max_tokens")
+            if tried_token_keys is not None:
+                tried_token_keys.add("max_tokens")
+            if tried_token_keys is not None and "max_completion_tokens" in tried_token_keys:
+                logger.info(
+                    "OpenAI model %s rejected both max_tokens and max_completion_tokens (HTTP %d). Dropping max_tokens.",
+                    model,
+                    status_code,
+                )
+                payload.pop("max_tokens", None)
+            else:
+                logger.info(
+                    "OpenAI model %s rejected max_tokens (HTTP %d). Retrying with max_completion_tokens.",
+                    model,
+                    status_code,
+                )
+                payload["max_completion_tokens"] = payload.pop("max_tokens")
             modified = True
         elif "max_completion_tokens" in payload:
-            logger.info(
-                "OpenAI model %s rejected max_completion_tokens (HTTP %d). Retrying with max_tokens.",
-                model,
-                status_code,
-            )
-            payload["max_tokens"] = payload.pop("max_completion_tokens")
+            if tried_token_keys is not None:
+                tried_token_keys.add("max_completion_tokens")
+            if tried_token_keys is not None and "max_tokens" in tried_token_keys:
+                logger.info(
+                    "OpenAI model %s rejected both max_completion_tokens and max_tokens (HTTP %d). Dropping max_completion_tokens.",
+                    model,
+                    status_code,
+                )
+                payload.pop("max_completion_tokens", None)
+            else:
+                logger.info(
+                    "OpenAI model %s rejected max_completion_tokens (HTTP %d). Retrying with max_tokens.",
+                    model,
+                    status_code,
+                )
+                payload["max_tokens"] = payload.pop("max_completion_tokens")
             modified = True
 
     # 2. temperature rejected (e.g. o1/o3 only supports default temperature)
@@ -898,11 +922,8 @@ def _extract_and_parse_openai_json(
                 pass
 
         if parsed_dict is None:
-            def _reject_nonfinite(token: str) -> Any:
-                raise ValueError(f"Non-finite JSON constant not allowed: {token}")
-
             # Salvage common LLM JSON syntax issue: trailing commas before } or ]
-            json_no_trailing_commas = re.sub(r",\s*([}\]])", r"\1", json_str)
+            json_no_trailing_commas = strip_trailing_commas(json_str)
             candidates = (
                 [json_str]
                 if json_no_trailing_commas == json_str
@@ -910,8 +931,17 @@ def _extract_and_parse_openai_json(
             )
             for candidate in candidates:
                 for parse_fn in (
-                    lambda s: json.loads(s, parse_constant=_reject_nonfinite),
-                    lambda s: json.loads(s, strict=False, parse_constant=_reject_nonfinite),
+                    lambda s: json.loads(
+                        s,
+                        parse_constant=_reject_nonfinite,
+                        parse_float=_reject_nonfinite_float,
+                    ),
+                    lambda s: json.loads(
+                        s,
+                        strict=False,
+                        parse_constant=_reject_nonfinite,
+                        parse_float=_reject_nonfinite_float,
+                    ),
                 ):
                     try:
                         obj = parse_fn(candidate)
@@ -1329,6 +1359,7 @@ def call_openai_chat(
             resp = _send_chat_with_transient_retry()
 
             # Multi-step retry handler for 400 / 422 parameter rejections across diverse OpenAI providers
+            tried_token_keys: set[str] = set()
             for _fallback_step in range(_OPENAI_4XX_FALLBACK_MAX_RETRIES):
                 if resp.status_code not in (400, 422):
                     break
@@ -1339,6 +1370,7 @@ def call_openai_chat(
                     status_code=resp.status_code,
                     allow_tools_drop=True,
                     has_tools=bool(tools),
+                    tried_token_keys=tried_token_keys,
                 )
                 if not step_modified:
                     break
@@ -1908,6 +1940,7 @@ def stream_openai_chat(
                 _enter_stream_with_transient_retry()
 
                 # Multi-step retry handler for 400 / 422 parameter rejections
+                tried_token_keys: set[str] = set()
                 for _fallback_step in range(_OPENAI_4XX_FALLBACK_MAX_RETRIES):
                     if stream is None or stream.status_code not in (400, 422):
                         break
@@ -1920,6 +1953,7 @@ def stream_openai_chat(
                         status_code=stream.status_code,
                         allow_tools_drop=False,
                         has_tools=False,
+                        tried_token_keys=tried_token_keys,
                     )
                     if not modified:
                         break

@@ -362,6 +362,11 @@ def load_config() -> dict[str, Any]:
                             except OSError:
                                 pass
                         with open(config_store.CONFIG_FILE, "r", encoding="utf-8") as f:
+                            try:
+                                _st = os.fstat(f.fileno())
+                                read_attempt_key = (_st.st_mtime_ns, _st.st_size)
+                            except OSError:
+                                read_attempt_key = _config_cache_key()
                             data = json.load(f)
                             # Key the cache from the handle we just read so the
                             # stored key always matches the stored content, even
@@ -369,11 +374,7 @@ def load_config() -> dict[str, Any]:
                             # read and the stat (otherwise the stale content
                             # would be cached under the NEW file's key and
                             # served indefinitely).
-                            try:
-                                _st = os.fstat(f.fileno())
-                                read_key = (_st.st_mtime_ns, _st.st_size)
-                            except OSError:
-                                read_key = None
+                            read_key = read_attempt_key
                     finally:
                         if locked:
                             try:
@@ -421,13 +422,14 @@ def load_config() -> dict[str, Any]:
                         if not locked:
                             raise OSError("config read lock busy")
                         with open(config_store.CONFIG_FILE, "r", encoding="utf-8") as f:
-                            data = json.load(f)
-                            # See the Windows branch: fstat the handle we read.
                             try:
                                 _st = os.fstat(f.fileno())
-                                read_key = (_st.st_mtime_ns, _st.st_size)
+                                read_attempt_key = (_st.st_mtime_ns, _st.st_size)
                             except OSError:
-                                read_key = None
+                                read_attempt_key = _config_cache_key()
+                            data = json.load(f)
+                            # See the Windows branch: fstat the handle we read.
+                            read_key = read_attempt_key
                     finally:
                         if locked:
                             try:
@@ -449,12 +451,13 @@ def load_config() -> dict[str, Any]:
                 for attempt in range(3):
                     try:
                         with open(config_store.CONFIG_FILE, "r", encoding="utf-8") as f:
-                            data = json.load(f)
                             try:
                                 _st = os.fstat(f.fileno())
-                                read_key = (_st.st_mtime_ns, _st.st_size)
+                                read_attempt_key = (_st.st_mtime_ns, _st.st_size)
                             except OSError:
-                                read_key = None
+                                read_attempt_key = _config_cache_key()
+                            data = json.load(f)
+                            read_key = read_attempt_key
                         break
                     except (json.JSONDecodeError, UnicodeDecodeError, OSError, RecursionError) as read_exc:
                         # RecursionError (deeply nested JSON) is permanent,

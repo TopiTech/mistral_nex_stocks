@@ -121,12 +121,16 @@ def register_error_handlers(app: Flask) -> None:
 
     @app.errorhandler(405)
     def method_not_allowed_error(error):
-        return _build_error_response(
+        resp, status_code = _build_error_response(
             message="Method Not Allowed",
             status_code=405,
             error_code=ErrorCode.METHOD_NOT_ALLOWED,
             details={"reason": None},
         )
+        valid_methods = getattr(error, "valid_methods", None)
+        if valid_methods:
+            resp.headers["Allow"] = ", ".join(sorted(valid_methods))
+        return resp, status_code
 
     @app.errorhandler(413)
     def payload_too_large_error(error):

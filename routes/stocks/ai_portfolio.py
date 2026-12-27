@@ -107,10 +107,24 @@ def _submit_ai_portfolio_job(
     job_label: str,
 ) -> tuple[Any, int] | None:
     """Submit a background AI portfolio job, handling queue saturation and failure cleanup."""
+    def _cancel_ai_portfolio_job() -> None:
+        with ai_portfolio_fetch_lock:
+            ai_portfolio_fetch_inflight.pop(inflight_key, None)
+            if req_token is not None:
+                ai_portfolio_token_records.pop(req_token, None)
+        result_holder["error"] = RuntimeError(f"{job_label} job cancelled")
+        result_holder["done"].set()
+
     try:
         import route_helpers
 
-        route_helpers._submit_in_app_context(app_state.execution.executor, job_fn)
+        _ap_fut = route_helpers._submit_in_app_context(
+            app_state.execution.executor, job_fn
+        )
+        if _ap_fut is not None and hasattr(_ap_fut, "add_done_callback"):
+            _ap_fut.add_done_callback(
+                lambda f: _cancel_ai_portfolio_job() if f.cancelled() else None
+            )
     except queue.Full as exc:
         current_app.logger.warning(
             "%s job queue is full id=%s: %s",

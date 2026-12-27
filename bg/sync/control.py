@@ -36,6 +36,7 @@ from bg.sync.process import (
 from bg.sync.state import (
     _BG_LOOP_MARKER_ATTR,
     SYNC_STALE_LOCK_WAIT_SEC,
+    SYNC_STALE_TIMEOUT_SEC,
     _clear_wedged_sync_lock,
     _consume_stale_takeover_pending,
     _get_app_bg_attr,
@@ -92,7 +93,13 @@ def sync_all_stocks_now(force_fetch: bool = False) -> None:
                 wait_sec,
             )
             _mark_wedged_sync_lock(lock)
-            _rotate_sync_execution_lock_if_default(lock)
+            rotated = _rotate_sync_execution_lock_if_default(lock)
+            if rotated is not lock:
+                rotate_exec_fn = getattr(
+                    app_state.execution, "rotate_sync_refresh_executor", None
+                )
+                if callable(rotate_exec_fn):
+                    rotate_exec_fn()
             # A forced request carries user intent (manual refresh) that the
             # periodic loop does not reproduce. Record it before returning so
             # the next scheduled run still honours it instead of dropping the
@@ -342,6 +349,7 @@ def _run_scheduled_sync_job(job_token: object | None = None) -> None:
             )
             if is_owner:
                 app_state.market.sync_scheduled = False
+                app_state.market._sync_scheduled_at = 0.0
                 _active_scheduled_job_token = None
             pending = app_state.market.sync_pending
             if pending:
@@ -409,10 +417,36 @@ def schedule_sync_all_stocks_now(
             # Also recover if an earlier stale takeover cleared is_syncing without clearing sync_scheduled.
             stale_recovered = True
             app_state.market.sync_scheduled = False
+            app_state.market._sync_scheduled_at = 0.0
         if app_state.market.sync_scheduled:
-            app_state.market.sync_pending = True
-            return False
+            scheduled_at = float(getattr(app_state.market, "_sync_scheduled_at", 0.0) or 0.0)
+            stale_timeout = float(
+                _get_app_bg_attr("SYNC_STALE_TIMEOUT_SEC", SYNC_STALE_TIMEOUT_SEC)
+            )
+            with app_state.market.is_syncing_lock:
+                currently_syncing = bool(app_state.market.is_syncing)
+            if (
+                not currently_syncing
+                and scheduled_at > 0.0
+                and (time.monotonic() - scheduled_at) > stale_timeout
+            ):
+                logger.warning(
+                    "Queued stock sync stayed unstarted for >%.0fs; rotating sync executor.",
+                    stale_timeout,
+                )
+                rotate_exec_fn = getattr(
+                    app_state.execution, "rotate_sync_refresh_executor", None
+                )
+                if callable(rotate_exec_fn):
+                    rotate_exec_fn()
+                stale_recovered = True
+                app_state.market.sync_scheduled = False
+                app_state.market._sync_scheduled_at = 0.0
+            else:
+                app_state.market.sync_pending = True
+                return False
         app_state.market.sync_scheduled = True
+        app_state.market._sync_scheduled_at = time.monotonic()
         _active_scheduled_job_token = job_token
 
     def _run_bound_job() -> None:
@@ -441,6 +475,7 @@ def schedule_sync_all_stocks_now(
     except queue.Full as exc:
         with app_state.market.sync_schedule_lock:
             app_state.market.sync_scheduled = False
+            app_state.market._sync_scheduled_at = 0.0
             if _active_scheduled_job_token is job_token:
                 _active_scheduled_job_token = prev_token
             if force and not getattr(app_state.market, "sync_pending", False):
@@ -450,6 +485,7 @@ def schedule_sync_all_stocks_now(
     except (RuntimeError, AttributeError, ValueError) as exc:
         with app_state.market.sync_schedule_lock:
             app_state.market.sync_scheduled = False
+            app_state.market._sync_scheduled_at = 0.0
             if _active_scheduled_job_token is job_token:
                 _active_scheduled_job_token = prev_token
             if force and not getattr(app_state.market, "sync_pending", False):

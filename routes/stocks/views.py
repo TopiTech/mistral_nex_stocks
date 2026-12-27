@@ -282,12 +282,14 @@ def api_screener() -> Any:
     filtered.sort(key=lambda x: _safe_sort_key(x, sort_field), reverse=reverse)
 
     return ok_response(
-        {
-            "total": min(len(filtered), limit_val),
-            "totalFiltered": len(filtered),
-            "stocks": filtered[:limit_val],
-            "missing": enrichment_missing,
-        }
+        _common._json_safe(
+            {
+                "total": min(len(filtered), limit_val),
+                "totalFiltered": len(filtered),
+                "stocks": filtered[:limit_val],
+                "missing": enrichment_missing,
+            }
+        )
     )
 
 
@@ -405,6 +407,11 @@ def api_delete_stock() -> Any:
         )
     market = parsed["market"]
     symbol = parsed["symbol"]
+    mismatch = market_symbol_mismatch(symbol, market)
+    if mismatch:
+        return error_response(
+            ErrorCode.INVALID_MARKET, details={"reason": mismatch}, status_code=400
+        )
     storage_aliases = _stored_symbol_aliases(symbol, market)
 
     with _common._user_stocks_mutation_lock():
@@ -418,6 +425,8 @@ def api_delete_stock() -> Any:
                 for stored_symbol in storage_aliases
                 if stored_symbol in container
             }
+        if not previous_values:
+            return ok_response()
 
         try:
             save_user_stocks()

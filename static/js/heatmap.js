@@ -484,6 +484,8 @@ document.addEventListener("DOMContentLoaded", () => {
       // (失敗/中断後のトグル操作が旧市場のタイルを再描画するのを防ぐ)。
       state.rawStocks = [];
       state.rawStocksMarket = null;
+      state.lastRenderedUpdatedAt = null;
+      state.lastRenderedMarket = null;
       state.lastErrorMessage = null;
       // 新規ロードのみキャンバスをクリアしてローディング表示
       clear3DMeshes();
@@ -555,6 +557,16 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       }
       const stocks = Array.isArray(data.stocks) ? data.stocks : [];
+      if (
+        renderingStale &&
+        state.lastRenderedMarket === requestMarket &&
+        state.rawStocksMarket === requestMarket &&
+        state.rawStocks.length > 0 &&
+        data.updated_at !== undefined &&
+        data.updated_at === state.lastRenderedUpdatedAt
+      ) {
+        return;
+      }
       // ヒートマップAPIの行はmarketを含まないことがある(後方互換のため
       // バックエンドが提供する場合はそちらを優先)。書式整形
       // (formatNumber/formatCompact)が正しい通貨記号を使うよう要求市場で補完する。
@@ -587,6 +599,9 @@ document.addEventListener("DOMContentLoaded", () => {
       } else {
         renderHeatmap(normalized);
       }
+      state.lastRenderedUpdatedAt =
+        data && data.updated_at !== undefined ? data.updated_at : null;
+      state.lastRenderedMarket = requestMarket;
       if (els.updateTime) {
         const clock = (d) =>
           d.toLocaleTimeString("ja-JP", {

@@ -1273,7 +1273,7 @@ function openAlertModal(stockKey) {
   });
 
   if ("Notification" in window && Notification.permission === "default") {
-    Notification.requestPermission();
+    Promise.resolve(Notification.requestPermission()).catch(() => {});
   }
 
   const saveBtn = DOM.get("saveAlertBtn");
@@ -1383,7 +1383,7 @@ function checkAlerts(stock, oldPrice) {
     !Number.isFinite(stock.price)
   )
     return;
-  if (oldPrice === undefined || oldPrice === null) return;
+  if (typeof oldPrice !== "number" || !Number.isFinite(oldPrice)) return;
   const stockKey = makeStockKey(stock.market, stock.symbol);
   const cfg = getAlertsConfig()[stockKey];
   if (!cfg) return;

@@ -791,7 +791,11 @@ async function openAppPage(path = "/") {
 async function waitForBackendStopped(maxWaitMs = 5000) {
   const start = Date.now();
   while (Date.now() - start < maxWaitMs) {
-    const health = await send("health", { retries: 0, timeoutMs: 1000 });
+    const health = await send("health", {
+      retries: 0,
+      timeoutMs: 1000,
+      refreshPort: false,
+    });
     if (!health?.ok) {
       return true;
     }
@@ -803,7 +807,11 @@ async function waitForBackendStopped(maxWaitMs = 5000) {
 async function waitForBackendReady(maxWaitMs = 30000) {
   const start = Date.now();
   while (Date.now() - start < maxWaitMs) {
-    const health = await send("health", { retries: 0, timeoutMs: 1500 });
+    const health = await send("health", {
+      retries: 0,
+      timeoutMs: 1500,
+      refreshPort: false,
+    });
     if (health?.ok) {
       return await send("getContext");
     }
@@ -1247,3 +1255,5 @@ async function loadDetectedTickers() {
 // lint/lifecycle baselines.
 window.addEventListener("pagehide", stopStockPolling);
 window.addEventListener("beforeunload", stopStockPolling);
+window.addEventListener("pagehide", clearHealthRetry);
+window.addEventListener("beforeunload", clearHealthRetry);

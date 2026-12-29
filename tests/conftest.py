@@ -310,6 +310,13 @@ def reset_app_state():
             _reset_db_state()
         except Exception:
             pass
+        # The embeddings cache is module-global and keyed only by text hash:
+        # a test that seeds a fixed text (e.g. "hello") would otherwise leak
+        # into later tests sharing the same xdist worker (--dist=loadfile).
+        _embeddings_service: Any = sys.modules.get("services.embeddings_service")
+        if _embeddings_service is not None:
+            with _embeddings_service._EMBEDDINGS_CACHE_LOCK:
+                _embeddings_service._EMBEDDINGS_CACHE.clear()
         # LIFECYCLE-11: the native host caches its verified caller-ancestry
         # verdict process-wide; reset it per test so tests that patch
         # ``_get_ancestor_process_names`` keep observing per-call evaluation.

@@ -1385,6 +1385,69 @@ document.addEventListener("DOMContentLoaded", () => {
     updatePromptCounter();
     promptInput.addEventListener("input", updatePromptCounter);
 
+    const applyCredentialsStateToUI = (data) => {
+      if (!data || !data.ok) return;
+      _currentCredentialsData = data;
+      if (data.custom_ai_prompt && !promptInput.value) {
+        promptInput.value = data.custom_ai_prompt;
+        updatePromptCounter();
+      }
+      if (modelGrid) {
+        renderModelOptions(
+          modelGrid,
+          data.available_models,
+          data.mistral_model,
+          {
+            apiMode: data.api_mode,
+            agentId: data.agent_id,
+            modelSelectable: data.model_selectable,
+            previewMode: data.preview_mode,
+          },
+        );
+      }
+
+      // Update connection mode display in Tab 4
+      updateConnectionModeDisplay(data);
+
+      const oaUrlInput = document.getElementById("openai-base-url-input");
+      // ユーザーが既に入力・編集済みの値は、遅れて到着したGET応答で
+      // 上書きしない(編集内容の喪失を防ぐ)。
+      if (oaUrlInput && data.openai_base_url && !oaUrlInput.value) {
+        oaUrlInput.value = data.openai_base_url;
+      }
+      const oaModelInput = document.getElementById("openai-model-input");
+      if (oaModelInput && data.openai_model && !oaModelInput.value) {
+        oaModelInput.value = data.openai_model;
+      }
+      const oaEmbInput = document.getElementById(
+        "openai-embeddings-model-input",
+      );
+      if (oaEmbInput && data.openai_embeddings_model && !oaEmbInput.value) {
+        oaEmbInput.value = data.openai_embeddings_model;
+      }
+      const oaKeyInput = document.getElementById("openai-api-key-input");
+      if (oaKeyInput) {
+        if (data.has_openai_api_key) {
+          oaKeyInput.placeholder = "設定済み (変更する場合のみ入力)";
+        } else if (data.is_local_openai_base_url) {
+          oaKeyInput.placeholder = "ローカル接続（Ollama等）は未入力で利用可能";
+        }
+      }
+
+      const mistralInput = document.getElementById("mistral-api-key-input");
+      if (mistralInput && data.has_mistral_api_key) {
+        mistralInput.placeholder = "設定済み (変更する場合のみ入力)";
+      }
+      const tavilyInput = document.getElementById("tavily-api-key-input");
+      if (tavilyInput && data.has_tavily_api_key) {
+        tavilyInput.placeholder = "設定済み (変更する場合のみ入力)";
+      }
+      const alphaInput = document.getElementById("alphavantage-api-key-input");
+      if (alphaInput && data.has_alphavantage_api_key) {
+        alphaInput.placeholder = "設定済み (変更する場合のみ入力)";
+      }
+    };
+
     // Load existing credentials state (custom prompt, model catalog, etc.)
     if (credentialsAbortController) {
       credentialsAbortController.abort();
@@ -1405,68 +1468,7 @@ document.addEventListener("DOMContentLoaded", () => {
           return;
         }
         if (data && data.ok) {
-          _currentCredentialsData = data;
-          if (data.custom_ai_prompt && !promptInput.value) {
-            promptInput.value = data.custom_ai_prompt;
-            updatePromptCounter();
-          }
-          if (modelGrid) {
-            renderModelOptions(
-              modelGrid,
-              data.available_models,
-              data.mistral_model,
-              {
-                apiMode: data.api_mode,
-                agentId: data.agent_id,
-                modelSelectable: data.model_selectable,
-                previewMode: data.preview_mode,
-              },
-            );
-          }
-
-          // Update connection mode display in Tab 4
-          updateConnectionModeDisplay(data);
-
-          const oaUrlInput = document.getElementById("openai-base-url-input");
-          // ユーザーが既に入力・編集済みの値は、遅れて到着したGET応答で
-          // 上書きしない(編集内容の喪失を防ぐ)。
-          if (oaUrlInput && data.openai_base_url && !oaUrlInput.value) {
-            oaUrlInput.value = data.openai_base_url;
-          }
-          const oaModelInput = document.getElementById("openai-model-input");
-          if (oaModelInput && data.openai_model && !oaModelInput.value) {
-            oaModelInput.value = data.openai_model;
-          }
-          const oaEmbInput = document.getElementById(
-            "openai-embeddings-model-input",
-          );
-          if (oaEmbInput && data.openai_embeddings_model && !oaEmbInput.value) {
-            oaEmbInput.value = data.openai_embeddings_model;
-          }
-          const oaKeyInput = document.getElementById("openai-api-key-input");
-          if (oaKeyInput) {
-            if (data.has_openai_api_key) {
-              oaKeyInput.placeholder = "設定済み (変更する場合のみ入力)";
-            } else if (data.is_local_openai_base_url) {
-              oaKeyInput.placeholder =
-                "ローカル接続（Ollama等）は未入力で利用可能";
-            }
-          }
-
-          const mistralInput = document.getElementById("mistral-api-key-input");
-          if (mistralInput && data.has_mistral_api_key) {
-            mistralInput.placeholder = "設定済み (変更する場合のみ入力)";
-          }
-          const tavilyInput = document.getElementById("tavily-api-key-input");
-          if (tavilyInput && data.has_tavily_api_key) {
-            tavilyInput.placeholder = "設定済み (変更する場合のみ入力)";
-          }
-          const alphaInput = document.getElementById(
-            "alphavantage-api-key-input",
-          );
-          if (alphaInput && data.has_alphavantage_api_key) {
-            alphaInput.placeholder = "設定済み (変更する場合のみ入力)";
-          }
+          applyCredentialsStateToUI(data);
         } else if (data) {
           throw new Error(
             data.details?.reason ||
@@ -1532,7 +1534,7 @@ document.addEventListener("DOMContentLoaded", () => {
               `保存に失敗しました (HTTP ${res.status})`,
           );
 
-        _currentCredentialsData = data;
+        applyCredentialsStateToUI(data);
         if (promptStatus) {
           promptStatus.textContent = "✓ 保存しました";
           _scheduleStatusClear(promptStatus);

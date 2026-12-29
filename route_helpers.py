@@ -126,7 +126,12 @@ def safe_provider_error_details(details: Any) -> dict[str, Any]:
         return {}
     safe: dict[str, Any] = {}
     retry_after = details.get("retry_after")
-    if isinstance(retry_after, (int, float)) and not isinstance(retry_after, bool):
+    if (
+        isinstance(retry_after, (int, float))
+        and not isinstance(retry_after, bool)
+        and math.isfinite(retry_after)
+        and retry_after >= 0
+    ):
         safe["retry_after"] = retry_after
     provider_error = details.get("provider_error")
     if isinstance(provider_error, dict):

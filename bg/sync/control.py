@@ -458,6 +458,8 @@ def schedule_sync_all_stocks_now(
     try:
         exec_obj = app_state.execution.sync_refresh_executor
         if stale_recovered and isinstance(exec_obj, DaemonThreadPoolExecutor):
+            if app_state.execution.shutdown_event.is_set():
+                raise RuntimeError("Application is shutting down")
             # Stale sync worker is still wedged on max_workers=1 executor; bypass
             # its blocked queue so recovery runs immediately.
             recovery_thread = threading.Thread(

@@ -1909,11 +1909,29 @@ def stream_openai_chat(
             stream = None
             prefetched_err_detail: str | None = None
             try:
-                def _enter_stream_with_transient_retry():
+                def _enter_stream_with_transient_retry() -> bool:
                     nonlocal stream_cm, stream, prefetched_err_detail
                     for attempt in range(_OPENAI_TRANSIENT_MAX_RETRIES + 1):
-                        stream_cm = _open_stream(payload)
-                        stream = stream_cm.__enter__()
+                        candidate_cm = _open_stream(payload)
+                        try:
+                            candidate_stream = candidate_cm.__enter__()
+                        except (httpx.TimeoutException, httpx.TransportError) as transient_exc:
+                            if attempt >= _OPENAI_TRANSIENT_MAX_RETRIES:
+                                raise
+                            delay = _compute_openai_retry_delay(attempt)
+                            logger.warning(
+                                "OpenAI stream transient %s on attempt %d/%d model=%s; retrying in %.2fs",
+                                type(transient_exc).__name__,
+                                attempt + 1,
+                                _OPENAI_TRANSIENT_MAX_RETRIES + 1,
+                                model,
+                                delay,
+                            )
+                            if app_state.execution.shutdown_event.wait(delay):
+                                return False
+                            continue
+                        stream_cm = candidate_cm
+                        stream = candidate_stream
                         if (
                             stream.status_code in _OPENAI_TRANSIENT_STATUS_CODES
                             and attempt < _OPENAI_TRANSIENT_MAX_RETRIES
@@ -1933,11 +1951,22 @@ def stream_openai_chat(
                             stream_cm = None
                             stream = None
                             prefetched_err_detail = None
-                            time.sleep(delay)
+                            if app_state.execution.shutdown_event.wait(delay):
+                                return False
                             continue
-                        return
+                        return True
+                    return True
 
-                _enter_stream_with_transient_retry()
+                if not _enter_stream_with_transient_retry():
+                    stream_errored = True
+                    if circuit_probe_claimed:
+                        app_state.market.release_circuit_probe("openai_compatible")
+                        circuit_probe_claimed = False
+                    yield _stream_error_event(
+                        "サーバー終了処理中のためストリームを中断しました。",
+                        503,
+                    )
+                    return
 
                 # Multi-step retry handler for 400 / 422 parameter rejections
                 tried_token_keys: set[str] = set()
@@ -1961,7 +1990,16 @@ def stream_openai_chat(
                     stream_cm = None
                     stream = None
                     prefetched_err_detail = None
-                    _enter_stream_with_transient_retry()
+                    if not _enter_stream_with_transient_retry():
+                        stream_errored = True
+                        if circuit_probe_claimed:
+                            app_state.market.release_circuit_probe("openai_compatible")
+                            circuit_probe_claimed = False
+                        yield _stream_error_event(
+                            "サーバー終了処理中のためストリームを中断しました。",
+                            503,
+                        )
+                        return
 
                 if stream is None:
                     stream_errored = True

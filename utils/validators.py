@@ -1448,6 +1448,10 @@ def normalize_analysis_result(result: Any) -> dict[str, Any]:
     for key, value in defaults.items():
         if key not in normalized or normalized[key] in (None, ""):
             normalized[key] = value
+        elif isinstance(value, str):
+            raw_val = normalized[key]
+            if not isinstance(raw_val, str) or not raw_val.strip():
+                normalized[key] = value
 
     if not isinstance(normalized.get("key_catalysts"), list):
         normalized["key_catalysts"] = [str(normalized.get("key_catalysts"))]
@@ -1487,16 +1491,19 @@ def validate_analysis_result(result):
 
     normalized = _normalize_analysis_aliases(result)
     # Require at least one core field with a non-empty value to consider the result usable.
-    core_fields = ("analysis_summary", "recommendation", "sentiment", "target_price_3m")
+    text_core_fields = ("analysis_summary", "recommendation", "sentiment")
+    core_fields = (*text_core_fields, "target_price_3m")
 
-    def _has_core_value(val: object) -> bool:
+    def _has_core_value(field: str, val: object) -> bool:
         if val is None:
             return False
+        if field in text_core_fields:
+            return isinstance(val, str) and bool(val.strip())
         if isinstance(val, str):
             return bool(val.strip())
-        return True
+        return not is_bool_like(val)
 
-    if not any(_has_core_value(normalized.get(k)) for k in core_fields):
+    if not any(_has_core_value(k, normalized.get(k)) for k in core_fields):
         return False, "missing core analysis fields"
 
     # If specific fields are present and non-null, sanity-check their types (non-blocking)

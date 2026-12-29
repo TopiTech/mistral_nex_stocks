@@ -321,6 +321,7 @@ def build_screener_enrichment(
                             **info,
                             "name": (
                                 _first_nonempty_str(
+                                    info.get("name"),
                                     info.get("shortName"),
                                     info.get("longName"),
                                     info.get("displayName"),

@@ -3388,10 +3388,26 @@ def stream_mistral_chat(
                         app_state.market.release_circuit_probe("mistral")
                     circuit_probe_claimed = False
 
+                _max_stream_bytes = 10 * 1024 * 1024
+                _stream_bytes = 0
+                _stream_deadline = time.monotonic() + max(float(MISTRAL_API_TIMEOUT_SEC) * 3.0, 180.0)
                 try:
                     while True:
+                        remaining_sec = _stream_deadline - time.monotonic()
+                        if remaining_sec <= 0:
+                            stream_failed = True
+                            logger.warning("Agent SDK stream exceeded overall duration limit")
+                            _report_agent_stream_failure(timed_out=True)
+                            yield {
+                                "type": "error",
+                                "message": "Agent stream timed out",
+                                "status_code": 504,
+                            }
+                            return
                         try:
-                            item = event_queue.get(timeout=MISTRAL_API_TIMEOUT_SEC)
+                            item = event_queue.get(
+                                timeout=min(float(MISTRAL_API_TIMEOUT_SEC), remaining_sec)
+                            )
                         except queue.Empty:
                             stream_failed = True
                             logger.warning("Agent SDK stream timed out waiting for events")
@@ -3410,11 +3426,39 @@ def stream_mistral_chat(
                                 saw_upstream_chunk = True
                                 t_text = item.get("text", "")
                                 if include_thinking and isinstance(t_text, str) and t_text:
+                                    _stream_bytes += len(t_text.encode("utf-8", errors="ignore"))
+                                    if _stream_bytes > _max_stream_bytes:
+                                        stream_failed = True
+                                        logger.warning(
+                                            "Agent SDK stream exceeded size limit (%d bytes)",
+                                            _max_stream_bytes,
+                                        )
+                                        _report_agent_stream_failure(timed_out=True)
+                                        yield {
+                                            "type": "error",
+                                            "message": "ストリーム応答が上限サイズを超えました。",
+                                            "status_code": 502,
+                                        }
+                                        return
                                     yield {"type": "thinking", "text": t_text}
                             elif item_type == "delta":
                                 saw_upstream_chunk = True
                                 d_text = item.get("text", "")
                                 if isinstance(d_text, str) and d_text:
+                                    _stream_bytes += len(d_text.encode("utf-8", errors="ignore"))
+                                    if _stream_bytes > _max_stream_bytes:
+                                        stream_failed = True
+                                        logger.warning(
+                                            "Agent SDK stream exceeded size limit (%d bytes)",
+                                            _max_stream_bytes,
+                                        )
+                                        _report_agent_stream_failure(timed_out=True)
+                                        yield {
+                                            "type": "error",
+                                            "message": "ストリーム応答が上限サイズを超えました。",
+                                            "status_code": 502,
+                                        }
+                                        return
                                     full_parts.append(d_text)
                                     yield {"type": "delta", "text": d_text}
                             elif item_type == "error":
@@ -3520,19 +3564,77 @@ def stream_mistral_chat(
                 sdk_stream = client.agents.stream(**kwargs)
             else:
                 sdk_stream = client.chat.stream(**kwargs)
+            _max_sdk_stream_bytes = 10 * 1024 * 1024
+            _sdk_stream_bytes = 0
+            _sdk_stream_deadline = time.monotonic() + max(
+                float(MISTRAL_API_TIMEOUT_SEC) * 3.0, 180.0
+            )
             for chunk in sdk_stream:
+                if time.monotonic() > _sdk_stream_deadline:
+                    if circuit_probe_claimed:
+                        app_state.market.release_circuit_probe("mistral")
+                        circuit_probe_claimed = False
+                    logger.warning("Mistral SDK stream exceeded overall duration limit model=%s", model)
+                    yield {
+                        "type": "error",
+                        "message": "ストリーム応答がタイムアウトしました。",
+                        "status_code": 504,
+                    }
+                    return
                 saw_upstream_chunk = True
                 if include_thinking:
                     thinking_only = _extract_thinking_delta(chunk)
                     if thinking_only:
+                        _sdk_stream_bytes += len(thinking_only.encode("utf-8", errors="ignore"))
+                        if _sdk_stream_bytes > _max_sdk_stream_bytes:
+                            if circuit_probe_claimed:
+                                app_state.market.release_circuit_probe("mistral")
+                                circuit_probe_claimed = False
+                            logger.warning(
+                                "Mistral SDK stream exceeded size limit model=%s", model
+                            )
+                            yield {
+                                "type": "error",
+                                "message": "ストリーム応答が上限サイズを超えました。",
+                                "status_code": 502,
+                            }
+                            return
                         yield {"type": "thinking", "text": thinking_only}
                     visible_text = _extract_stream_delta(chunk, include_thinking=False)
                     if visible_text:
+                        _sdk_stream_bytes += len(visible_text.encode("utf-8", errors="ignore"))
+                        if _sdk_stream_bytes > _max_sdk_stream_bytes:
+                            if circuit_probe_claimed:
+                                app_state.market.release_circuit_probe("mistral")
+                                circuit_probe_claimed = False
+                            logger.warning(
+                                "Mistral SDK stream exceeded size limit model=%s", model
+                            )
+                            yield {
+                                "type": "error",
+                                "message": "ストリーム応答が上限サイズを超えました。",
+                                "status_code": 502,
+                            }
+                            return
                         full_parts.append(visible_text)
                         yield {"type": "delta", "text": visible_text}
                 else:
                     delta_text = _extract_stream_delta(chunk, include_thinking=False)
                     if delta_text:
+                        _sdk_stream_bytes += len(delta_text.encode("utf-8", errors="ignore"))
+                        if _sdk_stream_bytes > _max_sdk_stream_bytes:
+                            if circuit_probe_claimed:
+                                app_state.market.release_circuit_probe("mistral")
+                                circuit_probe_claimed = False
+                            logger.warning(
+                                "Mistral SDK stream exceeded size limit model=%s", model
+                            )
+                            yield {
+                                "type": "error",
+                                "message": "ストリーム応答が上限サイズを超えました。",
+                                "status_code": 502,
+                            }
+                            return
                         full_parts.append(delta_text)
                         yield {"type": "delta", "text": delta_text}
                 # Best-effort usage capture: some SDK versions attach usage to

@@ -80,10 +80,8 @@ function Protect-FilePermissions {
     }
     & icacls.exe $Path /reset | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls /reset failed with exit code $LASTEXITCODE" }
-    & icacls.exe $Path /inheritance:r | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "icacls /inheritance:r failed with exit code $LASTEXITCODE" }
-    & icacls.exe $Path /grant:r @grants | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "icacls /grant:r failed with exit code $LASTEXITCODE" }
+    & icacls.exe $Path /inheritance:r /grant:r @grants | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls /inheritance:r /grant:r failed with exit code $LASTEXITCODE" }
     Write-Host "[ OK ] Hardened file permissions (NTFS ACL): $Path" -ForegroundColor Green
   } catch {
     if ($Scope -eq 'LocalMachine') {

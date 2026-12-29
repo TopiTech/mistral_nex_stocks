@@ -26,6 +26,7 @@ from services.stock.errors import (
     _is_yfinance_invalid_symbol_error,
 )
 from services.stock.provider import (
+    clear_price_history_last_error,
     ensure_yfinance_exceptions_visible,
     raise_on_price_history_last_error,
 )
@@ -160,10 +161,16 @@ def _history_attempt_with_retry(
             actions=False,
             timeout=YFINANCE_TIMEOUT_SINGLE,
         )
-        if hist is None or (isinstance(hist, pd.DataFrame) and hist.empty):
-            raise_on_price_history_last_error(t, symbol, app_state.market, context="_history_with_timeout")
+        if (
+            hist is None or (isinstance(hist, pd.DataFrame) and hist.empty)
+        ) and raise_on_price_history_last_error(
+            t, symbol, app_state.market, context="_history_with_timeout"
+        ):
+            suppress_yfinance_retry_reset()
+            return pd.DataFrame(), "empty"
         normalized = normalize_history_frame(hist)
         if not normalized.empty:
+            clear_price_history_last_error(t)
             with app_state.yfinance_short_cache_lock:
                 app_state.yfinance_short_cache[short_cache_key] = normalized.copy()
         return normalized, "success"

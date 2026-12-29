@@ -83,14 +83,30 @@ def ensure_yfinance_exceptions_visible() -> None:
                         pass
 
 
+def clear_price_history_last_error(ticker: Any) -> None:
+    """Clear any stale ``_price_history._last_error`` before reusing a cached ticker."""
+    ph = getattr(ticker, "_price_history", None)
+    if ph is None:
+        return
+    try:
+        if getattr(ph, "_last_error", None) is not None:
+            ph._last_error = None
+    except (AttributeError, TypeError, RuntimeError):
+        pass
+
+
 def raise_on_price_history_last_error(
     ticker: Any, symbol: str, m_state: Any, context: str = ""
-) -> None:
-    """Inspect ``ticker._price_history._last_error`` so soft-swallowed failures surface."""
+) -> bool:
+    """Inspect ``ticker._price_history._last_error`` so soft-swallowed failures surface.
+
+    Returns ``True`` when a non-raising soft error was observed (so callers do not
+    treat the empty frame as a healthy probe/reset), ``False`` when clean.
+    """
     ph = getattr(ticker, "_price_history", None)
     last_err = getattr(ph, "_last_error", None)
     if not last_err:
-        return
+        return False
     if isinstance(last_err, Exception):
         err_exc: Exception = last_err
     else:
@@ -104,13 +120,13 @@ def raise_on_price_history_last_error(
         raise TimeoutError(str(last_err))
     if "connection" in err_lower:
         raise ConnectionError(str(last_err))
-    if (
-        _is_yfinance_invalid_symbol_error(err_exc)
-        or "delisted" in err_lower
-        or "no timezone found" in err_lower
-    ) and hasattr(m_state, "mark_negative_cached_symbol"):
+    clear_price_history_last_error(ticker)
+    if _is_yfinance_invalid_symbol_error(err_exc) and hasattr(
+        m_state, "mark_negative_cached_symbol"
+    ):
         m_state.mark_negative_cached_symbol(symbol, str(last_err))
     logger.debug("yfinance _last_error for %s (%s): %s", symbol, context or "history", last_err)
+    return True
 
 
 class _DownloadLogCaptureFilter(logging.Filter):
@@ -459,14 +475,18 @@ class YFinanceProvider(BaseStockProvider):
                 actions=False,
                 timeout=YFINANCE_TIMEOUT_SINGLE,
             )
-            if result is None or (isinstance(result, pd.DataFrame) and result.empty):
-                raise_on_price_history_last_error(t, symbol, m_state, context="get_history")
+            if (
+                result is None or (isinstance(result, pd.DataFrame) and result.empty)
+            ) and raise_on_price_history_last_error(t, symbol, m_state, context="get_history"):
+                suppress_yfinance_retry_reset()
+                return pd.DataFrame(), "empty"
             try:
                 _shim().yf_session_manager.reset_consecutive_401_count()
             except (AttributeError, RuntimeError):
                 pass
             normalized = normalize_history_frame(result)
             if not normalized.empty:
+                clear_price_history_last_error(t)
                 try:
                     with m_state.yfinance_short_cache_lock:
                         m_state.yfinance_short_cache[cache_key] = normalized.copy()
@@ -1026,7 +1046,12 @@ class YFinanceProvider(BaseStockProvider):
                 hist_by_symbol[symbol] = cached_hist.copy()
                 continue
 
-            # b. キャッシュにない場合はフェッチ対象にする
+            # b. キャッシュにない場合はネガティブキャッシュを確認してからフェッチ対象にする
+            if (
+                hasattr(m_state, "is_negative_cached_symbol")
+                and m_state.is_negative_cached_symbol(symbol) is True
+            ):
+                continue
             cache_miss_symbols.append(symbol)
 
         is_rate_limited = bool(m_state.is_yf_rate_limited())

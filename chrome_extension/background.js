@@ -823,6 +823,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
         setBackendPort(startRes.port);
       }
       if (!startRes || startRes.ok !== false) {
+        backendVerified = null;
         // ポーリング間隔を一定に保ちつつ、起動完了次第すぐ続行する（最大15秒）
         const deadline = Date.now() + 15000;
         do {
@@ -831,6 +832,9 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
             refreshPort: false,
           });
         } while (!health.ok && Date.now() < deadline);
+        if (health.ok) {
+          await refreshBackendPort();
+        }
       }
     } catch (e) {
       console.warn("Auto-start failed:", e);
@@ -1037,6 +1041,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const res = await sendNativeMessage({
           action: "start_backend",
         });
+        if (res && res.ok !== false) {
+          backendVerified = null;
+        }
         if (res && res.port) {
           setBackendPort(res.port);
         }

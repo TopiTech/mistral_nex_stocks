@@ -13,9 +13,11 @@ from constants import (
     NEWS_SUMMARY_MAX_TOKENS,
 )
 from credential_manager import (
+    get_agent_id,
     get_model_name,
     get_openai_base_url,
     get_openai_model,
+    is_agents_mode,
     is_openai_provider,
     is_preview_api_key,
 )
@@ -485,7 +487,21 @@ class NewsService:
                 mistral_model = (get_model_name() or "").strip() or "mistral-default"
             except Exception:
                 mistral_model = "mistral-default"
-            cache_scope = f"mistral_{mistral_model}"
+            try:
+                agents_enabled = bool(is_agents_mode())
+                agents_id = (get_agent_id() or "").strip() if agents_enabled else ""
+            except Exception:
+                agents_enabled = False
+                agents_id = ""
+            if agents_enabled:
+                agent_tag = (
+                    hashlib.sha256(agents_id.encode("utf-8")).hexdigest()[:12]
+                    if agents_id
+                    else "local"
+                )
+                cache_scope = f"mistral_agents_{mistral_model}_{agent_tag}"
+            else:
+                cache_scope = f"mistral_{mistral_model}"
         llm_cache_key = f"news_bundle_llm_{cache_scope}_{llm_hash}"
 
         if not (us_context or jp_context or trends_context):

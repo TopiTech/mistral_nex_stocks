@@ -790,11 +790,11 @@ class MarketDataState:
                 YFINANCE_ADAPTIVE_INTERVAL_FACTOR,
                 1.0 + self.yfinance_429_streak * 0.5,
             )
-            try:
-                yf_session_manager.mark_rate_limited("yfinance", int(backoff))
-            except Exception as e:
-                logger.debug("Failed to call yf_session_manager.mark_rate_limited: %s", e)
-            return backoff
+        try:
+            yf_session_manager.mark_rate_limited("yfinance", int(backoff))
+        except Exception as e:
+            logger.debug("Failed to call yf_session_manager.mark_rate_limited: %s", e)
+        return backoff
 
     # --- Web scraper global block detection ---
 
@@ -863,9 +863,9 @@ class MarketDataState:
             # back off too. The scraper worker loops additionally check
             # ``is_yf_rate_limited`` so the reverse direction (yfinance 429 ->
             # scraper pause) is covered.
-            if propagate_to_yfinance:
-                try:
-                    yf_session_manager.mark_rate_limited("yfinance", int(backoff))
-                except Exception as exc:
-                    logger.debug("Failed to propagate scraper block to yfinance pacing: %s", exc)
-            return backoff
+        if propagate_to_yfinance:
+            try:
+                yf_session_manager.mark_rate_limited("yfinance", int(backoff))
+            except Exception as exc:
+                logger.debug("Failed to propagate scraper block to yfinance pacing: %s", exc)
+        return backoff

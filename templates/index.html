@@ -963,7 +963,13 @@ endblock %} {% block meta %}
       </button>
     </div>
     <div class="ai-drawer-body">
-      <div id="ai-drawer-chat-messages" class="ai-drawer-messages">
+      <div
+        id="ai-drawer-chat-messages"
+        class="ai-drawer-messages"
+        role="log"
+        aria-live="polite"
+        aria-relevant="additions text"
+      >
         <!-- Messages will be rendered dynamically -->
       </div>
     </div>

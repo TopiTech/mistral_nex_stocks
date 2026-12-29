@@ -34,7 +34,7 @@ body {
   font-family: var(--font-main);
   color: var(--text-main);
   min-height: 100vh;
-  overflow-x: hidden;
+  overflow-x: clip;
 }
 
 button,
@@ -1253,7 +1253,7 @@ input {
   font-weight: 700;
   color: var(--text-accent);
   margin-bottom: 2px;
-  padding-right: 30px;
+  padding-right: 128px;
   word-break: break-word;
   transition: color 0.2s ease;
 }

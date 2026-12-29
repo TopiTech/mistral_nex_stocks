@@ -402,6 +402,7 @@ def _tool_get_stock_quote(args: dict[str, Any]) -> dict[str, Any]:
                             "status": "データ取得不可",
                         }
                     fast = None
+                    fast_prev_candidates: list[Any] = []
                     try:
                         fast = getattr(ticker, "fast_info", None)
                         if fast is not None:
@@ -410,10 +411,22 @@ def _tool_get_stock_quote(args: dict[str, Any]) -> dict[str, Any]:
                                     fast.get("last_price"),
                                     fast.get("regular_market_price"),
                                 )
+                                fast_prev_candidates.extend(
+                                    (
+                                        fast.get("previous_close"),
+                                        fast.get("regular_market_previous_close"),
+                                    )
+                                )
                             else:
                                 price = _first_finite_number(
                                     getattr(fast, "last_price", None),
                                     getattr(fast, "regular_market_price", None),
+                                )
+                                fast_prev_candidates.extend(
+                                    (
+                                        getattr(fast, "previous_close", None),
+                                        getattr(fast, "regular_market_previous_close", None),
+                                    )
                                 )
                         if price is None:
                             hist = ticker.history(period="1d", timeout=YFINANCE_TIMEOUT_SINGLE)
@@ -444,22 +457,8 @@ def _tool_get_stock_quote(args: dict[str, Any]) -> dict[str, Any]:
                     prev_candidates: list[Any] = [
                         info.get("regularMarketPreviousClose"),
                         info.get("previousClose"),
+                        *fast_prev_candidates,
                     ]
-                    if fast is not None:
-                        if isinstance(fast, Mapping):
-                            prev_candidates.extend(
-                                (
-                                    fast.get("previous_close"),
-                                    fast.get("regular_market_previous_close"),
-                                )
-                            )
-                        else:
-                            prev_candidates.extend(
-                                (
-                                    getattr(fast, "previous_close", None),
-                                    getattr(fast, "regular_market_previous_close", None),
-                                )
-                            )
                     prev_f = _first_finite_number(*prev_candidates)
                     if price is not None and prev_f is not None and prev_f > 0:
                         if change is None:

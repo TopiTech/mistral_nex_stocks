@@ -678,6 +678,32 @@ _ORIG_CREATE_PINNED_TRANSPORT = create_pinned_outbound_httpx_transport
 _TREND_HTTPX_CLIENTS: set[httpx.Client] = set()
 
 
+class _ThreadHttpxClientGuard:
+    """Close and untrack a thread-local httpx.Client when its owning thread exits."""
+
+    def __init__(self, client: httpx.Client) -> None:
+        self._client: httpx.Client | None = client
+
+    def close(self) -> None:
+        client = self._client
+        self._client = None
+        if client is None:
+            return
+        with _TREND_SESSION_LOCK:
+            _TREND_HTTPX_CLIENTS.discard(client)
+        try:
+            if not client.is_closed:
+                client.close()
+        except Exception:
+            pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
 def _get_pooled_pinned_httpx_client() -> httpx.Client:
     """Return a thread-local pinned httpx.Client reused across GET/redirect hops."""
     with _TREND_SESSION_LOCK:
@@ -689,11 +715,17 @@ def _get_pooled_pinned_httpx_client() -> httpx.Client:
         and getattr(_TREND_SESSION_LOCAL, "httpx_epoch", -1) == epoch
     ):
         return client
-    if client is not None and not client.is_closed:
-        try:
-            client.close()
-        except Exception:
-            pass
+    prev_guard = getattr(_TREND_SESSION_LOCAL, "httpx_guard", None)
+    if prev_guard is not None:
+        prev_guard.close()
+    elif client is not None:
+        with _TREND_SESSION_LOCK:
+            _TREND_HTTPX_CLIENTS.discard(client)
+        if not client.is_closed:
+            try:
+                client.close()
+            except Exception:
+                pass
     new_client = httpx.Client(
         transport=create_pinned_outbound_httpx_transport(strict_public_only=True),
         follow_redirects=False,
@@ -703,6 +735,7 @@ def _get_pooled_pinned_httpx_client() -> httpx.Client:
         _TREND_HTTPX_CLIENTS.add(new_client)
     _TREND_SESSION_LOCAL.httpx_client = new_client
     _TREND_SESSION_LOCAL.httpx_epoch = epoch
+    _TREND_SESSION_LOCAL.httpx_guard = _ThreadHttpxClientGuard(new_client)
     return new_client
 
 
@@ -711,6 +744,7 @@ def _cleanup_trend_session() -> None:
     _TREND_SESSION_LOCAL.session = None
     _TREND_SESSION_LOCAL.guard = None
     _TREND_SESSION_LOCAL.httpx_client = None
+    _TREND_SESSION_LOCAL.httpx_guard = None
     with _TREND_SESSION_LOCK:
         _TREND_SESSION_EPOCH += 1
         sessions = list(_TREND_SESSIONS)

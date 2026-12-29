@@ -39,6 +39,8 @@ class ExecutionState:
     def rotate_sync_refresh_executor(self) -> DaemonThreadPoolExecutor:
         """Replace a wedged single-worker sync executor so future syncs can run."""
         with self._sync_executor_lock:
+            if self.shutdown_event.is_set() or self._shutdown_done:
+                return self.sync_refresh_executor
             old_executor = self.sync_refresh_executor
             new_executor = DaemonThreadPoolExecutor(max_workers=1, max_queue_size=5)
             self.sync_refresh_executor = new_executor
@@ -95,11 +97,13 @@ class ExecutionState:
             return
         try:
             self.shutdown_event.set()
+            with self._sync_executor_lock:
+                sync_executor = self.sync_refresh_executor
             for ex in [
                 self.executor,
                 self.data_executor,
                 self.news_executor,
-                self.sync_refresh_executor,
+                sync_executor,
             ]:
                 try:
                     ex.shutdown(wait=wait, cancel_futures=not wait)

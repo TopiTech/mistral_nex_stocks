@@ -479,7 +479,9 @@ def json_safe_tool_value(
                 pass
         if isinstance(value, dict):
             return {
-                str(key): json_safe_tool_value(item, _seen=_seen, _depth=_depth + 1)
+                strip_lone_surrogates(str(key)): json_safe_tool_value(
+                    item, _seen=_seen, _depth=_depth + 1
+                )
                 for key, item in value.items()
             }
         if isinstance(value, (list, tuple)):
@@ -495,6 +497,6 @@ def json_safe_tool_value(
             json.dumps(value, ensure_ascii=False, allow_nan=False)
             return value
         except (TypeError, ValueError):
-            return str(value)[:2_000]
+            return strip_lone_surrogates(str(value)[:2_000])
     finally:
         _seen.discard(obj_id)

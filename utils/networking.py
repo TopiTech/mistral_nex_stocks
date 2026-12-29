@@ -922,6 +922,10 @@ def normalize_chart_image_url(image_data: str) -> tuple[str | None, str | None]:
         header, b64part = clean_img.split(",", 1)
         if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in header):
             return None, "画像データに不正な制御文字が含まれています。"
+        if not re.fullmatch(
+            r"data:image/(?:png|jpe?g|gif|webp);base64", header, re.IGNORECASE
+        ):
+            return None, "サポートされていない画像形式です。"
         if any((ord(ch) < 32 and ch not in ("\r", "\n", "\t")) or ord(ch) == 127 for ch in b64part):
             return None, "画像データに不正な制御文字が含まれています。"
         clean_b64 = "".join(b64part.split())

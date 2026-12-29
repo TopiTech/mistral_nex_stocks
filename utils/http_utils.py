@@ -7,7 +7,7 @@ import re
 import time
 from datetime import UTC
 from email.utils import parsedate_to_datetime
-from typing import Any
+from typing import Any, Self
 
 # Maximum allowed Retry-After value (24 hours). Values beyond this are clamped
 # to prevent overflow errors (int(inf) / int(huge)) and accidental permanent
@@ -255,6 +255,12 @@ class _BoundedHttpResponse:
     def close(self) -> None:
         close_response_quietly(self._raw)
 
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
 
 def _check_http_content_length(resp: Any, max_bytes: int = _MAX_BOUNDED_HTTP_BYTES) -> None:
     headers = getattr(resp, "headers", None)
@@ -332,7 +338,9 @@ def bounded_session_get(
             if total > max_bytes:
                 raise ValueError(f"HTTP response stream exceeds {max_bytes} bytes")
             chunks.append(bytes(chunk))
-        return _BoundedHttpResponse(raw_resp, b"".join(chunks))
+        bounded = _BoundedHttpResponse(raw_resp, b"".join(chunks))
+        close_response_quietly(raw_resp)
+        return bounded
     except Exception:
         close_response_quietly(raw_resp)
         raise

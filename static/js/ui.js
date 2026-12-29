@@ -1556,7 +1556,10 @@ function createStockCard(stock, marketContext) {
   const setupBtn = (sel, cb) =>
     detail.querySelector(sel)?.addEventListener("click", cb);
   setupBtn(".analyze-btn", function () {
-    const aiSection = detail.querySelector(".ai-section");
+    const aiSection =
+      this.parentElement?.querySelector(".ai-section") ||
+      detail.querySelector(".ai-section") ||
+      document.querySelector("#drawerTabAiContent .ai-section");
     const listContainer = wrapper.closest(".stocks-list");
     aiSection?.classList.add("show");
     scheduleCompactLayoutAfterTransition(aiSection, listContainer);

@@ -1069,7 +1069,12 @@ class YFinanceSessionManager:
             mono_now = time.monotonic()
             existing = self._excluded_until.get(key, 0.0)
             new_until = now + duration
-            if new_until <= existing:
+            mono_rec = self._excluded_until_mono.get(key)
+            if mono_rec is not None and mono_rec[0] == existing:
+                if mono_now + duration <= mono_rec[1]:
+                    # Already excluded for at least this long on the monotonic clock.
+                    return
+            elif new_until <= existing:
                 # Already excluded for at least this long: nothing to do.
                 return
             self._excluded_until[key] = new_until

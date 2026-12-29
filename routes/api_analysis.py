@@ -1715,14 +1715,24 @@ def api_news():
         force_refresh or (now - last_update_ts > CACHE_DURATION_NEWS)
     )
 
+    def _live_news_provider_sig() -> str:
+        live_is_openai = credential_manager.is_openai_provider()
+        live_model_slug = (
+            (credential_manager.get_openai_model() or "default").strip()
+            if live_is_openai
+            else ""
+        )
+        return _current_news_provider_sig(is_preview, live_is_openai, live_model_slug)
+
     def _finalize_news_holder(holder: FetchJob) -> None:
+        sig_still_matches = _live_news_provider_sig() == current_news_sig
         with news_fetch_lock:
             raw_result = holder.get("result")
             is_cacheable = isinstance(raw_result, dict) and _is_cacheable_news_bundle(raw_result)
             cached_payload = copy.deepcopy(raw_result) if is_cacheable else None
             cached_exc = holder.get("error")
             rc_keys = list(holder.get("result_cache_keys") or ())
-            if cached_payload is not None or cached_exc is not None:
+            if sig_still_matches and (cached_payload is not None or cached_exc is not None):
                 for rc_key in rc_keys:
                     news_result_cache[rc_key] = (
                         time.time(),
@@ -1731,7 +1741,7 @@ def api_news():
                     )
                     news_result_provider_sigs[rc_key] = current_news_sig
                     news_completed_tokens[rc_key] = True
-            elif isinstance(raw_result, dict):
+            elif sig_still_matches and isinstance(raw_result, dict):
                 for rc_key in rc_keys:
                     news_completed_tokens[rc_key] = True
                     news_uncacheable_results[rc_key] = (
@@ -1785,7 +1795,11 @@ def api_news():
                         swr_holder["result"] = res
                         swr_holder["step"] = "done"
                         swr_holder["message"] = "ニュース要約の生成が完了しました"
-                        if not is_preview and _is_cacheable_news_bundle(res):
+                        if (
+                            not is_preview
+                            and _is_cacheable_news_bundle(res)
+                            and _live_news_provider_sig() == current_news_sig
+                        ):
                             _publish_latest_news_bundle(
                                 latest_cache_key,
                                 res,
@@ -1914,7 +1928,11 @@ def api_news():
                 result_holder["result"] = res
                 result_holder["step"] = "done"
                 result_holder["message"] = "ニュース要約の生成が完了しました"
-                if not is_preview and _is_cacheable_news_bundle(res):
+                if (
+                    not is_preview
+                    and _is_cacheable_news_bundle(res)
+                    and _live_news_provider_sig() == current_news_sig
+                ):
                     _publish_latest_news_bundle(
                         latest_cache_key,
                         res,

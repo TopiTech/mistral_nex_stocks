@@ -343,7 +343,12 @@ def load_sdk_agent(
                 # paths and let a "deleted" stored key resurrect through the
                 # credential_manager env fallback.
                 previous = os.environ.get("MISTRAL_API_KEY")
-                if previous is not None and previous != api_key:
+                if previous == api_key:
+                    return mistral_agents.Agent(
+                        model=chosen_model,
+                        instructions=instructions,
+                    )
+                if previous is not None:
                     logger.warning(
                         "Replacing a conflicting pre-existing MISTRAL_API_KEY with the "
                         "caller-configured credential for the local agents run "
@@ -358,10 +363,12 @@ def load_sdk_agent(
                         instructions=instructions,
                     )
                 finally:
-                    if previous is None:
-                        os.environ.pop("MISTRAL_API_KEY", None)
-                    else:
-                        os.environ["MISTRAL_API_KEY"] = previous
+                    # Only restore when no concurrent credential clear/update changed the env var.
+                    if os.environ.get("MISTRAL_API_KEY") == api_key:
+                        if previous is None:
+                            os.environ.pop("MISTRAL_API_KEY", None)
+                        else:
+                            os.environ["MISTRAL_API_KEY"] = previous
             return mistral_agents.Agent(
                 model=chosen_model,
                 instructions=instructions,

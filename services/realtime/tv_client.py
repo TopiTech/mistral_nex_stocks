@@ -538,6 +538,8 @@ class TradingViewWSClient:
                     ),
                     backoff,
                 )
+                if _shutdown_ev is not None and _shutdown_ev.is_set():
+                    break
                 backoff = min(backoff * 1.5, 10.0)
         finally:
             restart_pending = False

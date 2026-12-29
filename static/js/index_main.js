@@ -492,6 +492,9 @@ async function initializeApp() {
     });
   loadIndicesLoop();
   loadTrending();
+  if (typeof loadNews === "function") {
+    void loadNews(false);
+  }
 
   handleUrlSearchParam();
 }

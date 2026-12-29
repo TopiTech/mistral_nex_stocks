@@ -1307,9 +1307,20 @@ def _get_windows_win32_signature(image_path: str) -> tuple[str, str] | None:
         return None
 
 
+_PS_SINGLE_QUOTE_CHARS = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
+
+
 def _ps_single_quote(value: str) -> str:
-    """Escape *value* for safe inclusion inside a PowerShell single-quoted string."""
-    return "'" + value.replace("'", "''") + "'"
+    """Escape *value* for safe inclusion inside a PowerShell single-quoted string.
+
+    Windows PowerShell 5.1 treats ASCII ``'`` and Unicode single quote variants
+    (U+2018..U+201B) as string delimiters, so each must be doubled.
+    """
+    escaped = value
+    for quote_char in _PS_SINGLE_QUOTE_CHARS:
+        if quote_char in escaped:
+            escaped = escaped.replace(quote_char, quote_char * 2)
+    return "'" + escaped + "'"
 
 
 def _ps_module_path_env() -> dict[str, str] | None:
@@ -1350,11 +1361,6 @@ def _get_windows_powershell_signature(image_path: str) -> tuple[str, str] | None
     powershell_path = _get_windows_powershell_path()
     if not powershell_path:
         return None
-    # -Command consumes the following argument as script text appended to the
-    # command itself, NOT as $args[0] input — passing the image path as a
-    # separate argv entry produced "ConvertTo-Json)) C:\...chrome.exe" and a
-    # permanent ParserError. Embed the (pre-validated, single-quoted) path in
-    # the script text instead.
     script = _AUTHENTICODE_POWERSHELL_COMMAND_TEMPLATE.format(path=_ps_single_quote(image_path))
     run_kwargs: dict[str, Any] = {}
     clean_env = _ps_module_path_env()
@@ -2038,7 +2044,7 @@ def main():
                 legacy_token_file = ROOT / ".mns_shutdown_token"
                 primary_used_marker = _TOKEN_STATE_DIR / ".mns_shutdown_token.used"  # type: ignore[operator]
                 legacy_used_marker = ROOT / ".mns_shutdown_token.used"
-                if primary_token_file.exists():
+                if primary_token_file.exists() or primary_used_marker.exists():
                     token_file = primary_token_file
                     used_marker = primary_used_marker
                 else:

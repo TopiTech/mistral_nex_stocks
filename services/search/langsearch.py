@@ -334,22 +334,8 @@ class _LangSearchCircuitOpenError(requests.HTTPError):
     """Sentinel HTTPError when the LangSearch circuit opens mid-retry."""
 
 
-@retry(
-    retry=retry_if_exception(_langsearch_request_retryable),
-    # Bound one logical HTTP operation, not just each requests timeout. This
-    # keeps transient LangSearch failures from occupying an executor worker for
-    # the full sum of four request timeouts plus exponential backoff.
-    stop=stop_any(
-        stop_after_attempt(4),
-        stop_before_delay(LANGSEARCH_TOTAL_TIMEOUT_SEC),
-        _STOP_BEFORE_SHARED_LANGSEARCH_DEADLINE,
-    ),
-    wait=wait_exponential(multiplier=1, min=1, max=16),
-    reraise=True,
-    before_sleep=_log_langsearch_retry,
-)
-def _langsearch_post_json_attempt(endpoint, payload, headers, deadline: float):
-    """One retryable LangSearch attempt within a bounded operation deadline."""
+def _langsearch_post_json_single(endpoint, payload, headers, deadline: float):
+    """Single LangSearch attempt within a bounded operation deadline (no retry)."""
     if app_state.market.is_circuit_open("langsearch"):
         logger.warning("LangSearch circuit is OPEN. Skipping API call.")
         raise _LangSearchCircuitOpenError("LangSearch circuit is OPEN", response=None)
@@ -385,6 +371,25 @@ def _langsearch_post_json_attempt(endpoint, payload, headers, deadline: float):
         raise
 
 
+@retry(
+    retry=retry_if_exception(_langsearch_request_retryable),
+    # Bound one logical HTTP operation, not just each requests timeout. This
+    # keeps transient LangSearch failures from occupying an executor worker for
+    # the full sum of four request timeouts plus exponential backoff.
+    stop=stop_any(
+        stop_after_attempt(4),
+        stop_before_delay(LANGSEARCH_TOTAL_TIMEOUT_SEC),
+        _STOP_BEFORE_SHARED_LANGSEARCH_DEADLINE,
+    ),
+    wait=wait_exponential(multiplier=1, min=1, max=16),
+    reraise=True,
+    before_sleep=_log_langsearch_retry,
+)
+def _langsearch_post_json_attempt(endpoint, payload, headers, deadline: float):
+    """One retryable LangSearch attempt within a bounded operation deadline."""
+    return _langsearch_post_json_single(endpoint, payload, headers, deadline)
+
+
 def _langsearch_post_json(endpoint, payload, headers):
     """Run a bounded LangSearch operation with retry and circuit protection."""
     allowed, circuit_probe_claimed, deny_reason = app_state.market.enter_circuit_call(
@@ -407,7 +412,11 @@ def _langsearch_post_json(endpoint, payload, headers):
         if deadline <= time.monotonic():
             raise _LangSearchDeadlineExceeded("LangSearch operation deadline exceeded")
         try:
-            result = _langsearch_post_json_attempt(endpoint, payload, headers, deadline)
+            if circuit_probe_claimed:
+                # HALF_OPEN recovery probe: run a single attempt without retry amplification.
+                result = _langsearch_post_json_single(endpoint, payload, headers, deadline)
+            else:
+                result = _langsearch_post_json_attempt(endpoint, payload, headers, deadline)
             circuit_probe_claimed = False
             return result
         except (_LangSearchCircuitOpenError, _LangSearchDeadlineExceeded):
@@ -421,7 +430,7 @@ def _langsearch_post_json(endpoint, payload, headers):
                 )
                 circuit_probe_claimed = False
             raise
-        except (requests.Timeout, requests.ConnectionError):
+        except requests.RequestException:
             app_state.market.report_circuit_result(
                 "langsearch", success=False, threshold=3, open_sec=60
             )
@@ -689,13 +698,16 @@ def _collect_langsearch_items(
         return []
 
     items: list[dict[str, Any]] = []
-    deadline_token = _LANGSEARCH_SHARED_DEADLINE.set(
-        time.monotonic() + LANGSEARCH_TOTAL_TIMEOUT_SEC
-    )
+    shared_deadline = time.monotonic() + LANGSEARCH_TOTAL_TIMEOUT_SEC
+    deadline_token = _LANGSEARCH_SHARED_DEADLINE.set(shared_deadline)
     try:
         query_list = list(itertools.islice(queries, eff_query_limit))
         for q in query_list:
             if len(items) >= eff_limit * 2:
+                break
+            if time.monotonic() >= shared_deadline:
+                break
+            if app_state.market.is_circuit_open("langsearch"):
                 break
             try:
                 results = langsearch_search(
@@ -712,6 +724,16 @@ def _collect_langsearch_items(
                     len(str(q)),
                     _summarize_http_error(exc),
                 )
+                if isinstance(
+                    exc,
+                    (_LangSearchDeadlineExceeded, _LangSearchCircuitOpenError, RuntimeError),
+                ):
+                    break
+                if isinstance(exc, requests.HTTPError):
+                    resp = getattr(exc, "response", None)
+                    code = getattr(resp, "status_code", None)
+                    if code in (401, 403, 429):
+                        break
                 continue
 
         unique_items = ts.dedupe_items(items)

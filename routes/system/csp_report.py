@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -13,6 +12,7 @@ from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 from constants import MAX_JSON_SIZE
 from route_helpers import rate_limit
 from routes.system.blueprint import api_system_bp
+from utils.normalization import finite_float
 from utils.text_utils import _read_bounded_request_body, strip_lone_surrogates
 
 _CSP_LOG_URI_FIELDS = frozenset({"document-uri", "blocked-uri", "source-file", "referrer"})
@@ -49,7 +49,10 @@ def _csp_origin_for_log(value: Any) -> str | None:
         if host:
             host = host.lower()
             port = parsed.port
-            authority = f"{host}:{port}" if port is not None else host
+            # IPv6 literals must keep RFC 3986 brackets so ``host:port`` stays
+            # unambiguous in logs (a bare ``::1:8080`` looks like another address).
+            formatted_host = f"[{host}]" if ":" in host else host
+            authority = f"{formatted_host}:{port}" if port is not None else formatted_host
             return f"{scheme}://{authority}" if scheme else authority
         if scheme:
             return f"{scheme}:"
@@ -76,7 +79,10 @@ def _sanitize_csp_report_for_log(report: dict[str, Any]) -> dict[str, Any]:
             key in _CSP_LOG_NUMERIC_FIELDS
             and isinstance(value, (int, float))
             and not isinstance(value, bool)
-            and math.isfinite(value)
+            # ``math.isfinite`` raises OverflowError for ints beyond float range
+            # (e.g. a JSON ``line-number`` of 10**400), so route the check through
+            # the overflow-safe helper shared with the rest of the codebase.
+            and finite_float(value) is not None
         ):
             sanitized[key] = value
     return sanitized
@@ -134,7 +140,7 @@ def api_csp_report():
         # CSP reports are fire-and-forget: an oversized report is ignored
         # exactly like an empty one (the endpoint still returns 204).
         current_app.logger.info("CSP report received: %s", "[{}]")
-    except (BadRequest, RecursionError, TypeError, ValueError) as exc:
+    except (BadRequest, OverflowError, RecursionError, TypeError, ValueError) as exc:
         current_app.logger.debug("Failed to parse CSP report error_type=%s", type(exc).__name__)
     # Return 204 No Content as recommended for CSP reports
     return ("", 204)

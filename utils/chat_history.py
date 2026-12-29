@@ -153,6 +153,33 @@ def _decrypt_content(content: str, fernet: Any = None) -> str:
         return ""
 
 
+def _decrypted_equals(
+    stored: Any,
+    expected: Any,
+    fernet: Any = None,
+    normalize: Callable[[Any], Any] | None = None,
+) -> bool:
+    """Compare stored content with *expected* without trusting the decryption fallback.
+
+    _decrypt_content surfaces an undecryptable ciphertext as an empty string
+    for display. A dedup / rollback comparison must not read that fallback as
+    a real empty message: an incoming empty string would otherwise be
+    mistaken for a duplicate of (or a match against) a row whose plaintext is
+    unknown. *normalize* is applied to the decrypted stored value, mirroring
+    the dedup contract.
+    """
+    decrypted = _decrypt_content(stored, fernet)
+    if decrypted == "" and isinstance(stored, str) and stored.startswith(_FERNET_PREFIX):
+        return False
+    if normalize is not None:
+        try:
+            decrypted = normalize(decrypted)
+        except Exception as exc:
+            logger.debug("Chat history normalize callback failed: %s", exc)
+            return False
+    return bool(decrypted == expected)
+
+
 def _reset_db_state() -> None:
     """Reset the module-level DB initialization state for testing.
 
@@ -225,6 +252,32 @@ def _run_migration(conn: sqlite3.Connection) -> None:
             conn.execute("ALTER TABLE chat_sessions ADD COLUMN created_at REAL DEFAULT 0")
         if "message_count" not in existing_columns:
             conn.execute("ALTER TABLE chat_sessions ADD COLUMN message_count INTEGER DEFAULT 0")
+        # Backfill the metadata for v1 rows: the ALTER defaults would otherwise
+        # leave every pre-existing session reporting 0 messages / created_at 0
+        # forever, since nothing else rewrites those rows.
+        conn.execute(
+            """
+            UPDATE chat_sessions
+            SET message_count = (
+                SELECT COUNT(*) FROM chat_messages m
+                WHERE m.session_id = chat_sessions.session_id
+            )
+            WHERE message_count IS NULL OR message_count = 0
+            """
+        )
+        conn.execute(
+            """
+            UPDATE chat_sessions
+            SET created_at = COALESCE(
+                (
+                    SELECT MIN(m.timestamp) FROM chat_messages m
+                    WHERE m.session_id = chat_sessions.session_id
+                ),
+                0
+            )
+            WHERE created_at IS NULL OR created_at <= 0
+            """
+        )
         current_version = 2
     conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
     conn.commit()
@@ -256,22 +309,46 @@ def init_db() -> None:
                 except OSError:
                     pass
             conn: sqlite3.Connection | None = None
+            # isolation_level=None: the migration manages its own explicit
+            # transaction (see BEGIN IMMEDIATE below).
             if _os.name != "nt":
                 with restrictive_umask_lock():
                     old_umask = _os.umask(0o077)
                     try:
-                        conn = sqlite3.connect(str(db_path), timeout=30.0)
+                        conn = sqlite3.connect(
+                            str(db_path), timeout=30.0, isolation_level=None
+                        )
                     finally:
                         _os.umask(old_umask)
             else:
-                conn = sqlite3.connect(str(db_path), timeout=30.0)
+                conn = sqlite3.connect(str(db_path), timeout=30.0, isolation_level=None)
             if conn is None:
                 raise RuntimeError("Failed to open SQLite connection")
             try:
                 conn.execute("PRAGMA journal_mode=WAL;")
                 conn.execute("PRAGMA wal_autocheckpoint=100;")
                 conn.execute("PRAGMA foreign_keys=ON;")
-                _run_migration(conn)
+                conn.execute("PRAGMA busy_timeout = 30000;")
+                # Run the schema probe, every DDL statement and the
+                # user_version bump inside ONE write transaction. BEGIN
+                # IMMEDIATE takes the write lock before the column probe, so
+                # two processes initializing a legacy database can no longer
+                # both observe a missing column and race ALTER TABLE (the
+                # loser used to fail with "duplicate column name", failing
+                # init); and a failure mid-migration rolls the partial schema
+                # back instead of leaving it autocommitted at user_version 1.
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    _run_migration(conn)
+                    if conn.in_transaction:
+                        conn.commit()
+                except Exception:
+                    try:
+                        if conn.in_transaction:
+                            conn.rollback()
+                    except sqlite3.Error as rollback_exc:
+                        logger.debug("Chat history migration rollback failed: %s", rollback_exc)
+                    raise
             finally:
                 conn.close()
             if _os.name != "nt":
@@ -935,13 +1012,19 @@ class SQLiteChatHistoryStore:
         messages: list[dict[str, Any]] = []
         has_undecryptable = False
         for role, stored in rows:
-            content = _decrypt_content(stored, fernet)
+            # The v1 schema allows NULL in both columns. Normalize to the
+            # storage contract (str role / str content) so the transcript can
+            # be returned to callers and rewritten by the next record_turn();
+            # an unknown role falls back to "user" and NULL content to "".
+            role_text = role if isinstance(role, str) and role.strip() else "user"
+            stored_text = stored if isinstance(stored, str) else ""
+            content = _decrypt_content(stored_text, fernet)
             # ``_encrypt_content`` never prefixes empty content, so an empty
             # result for a prefixed row means decryption failed (or the key
             # was unavailable) rather than a legitimately empty message.
-            if content == "" and isinstance(stored, str) and stored.startswith(_FERNET_PREFIX):
+            if content == "" and stored_text.startswith(_FERNET_PREFIX):
                 has_undecryptable = True
-            messages.append({"role": role, "content": content})
+            messages.append({"role": role_text, "content": content})
         return messages, has_undecryptable
 
     def _read_messages(self, cursor: sqlite3.Cursor, key: str) -> list[dict[str, Any]]:
@@ -952,6 +1035,41 @@ class SQLiteChatHistoryStore:
         """
         messages, _has_undecryptable = self._read_messages_checked(cursor, key)
         return messages
+
+    @staticmethod
+    def _upsert_session_row(cursor: sqlite3.Cursor, session_id: str, now: float) -> None:
+        """Create or touch the session row, stamping created_at only on creation.
+
+        created_at (v2) is written once (when the row is created, or when a
+        migrated legacy row still carries its 0 default), so touching an
+        existing session never moves its creation time forward. message_count
+        is left to _refresh_message_count because only the message writers
+        know the resulting transcript size.
+        """
+        cursor.execute(
+            """
+            INSERT INTO chat_sessions (session_id, last_accessed, created_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(session_id) DO UPDATE SET
+                last_accessed = excluded.last_accessed,
+                created_at = CASE
+                    WHEN chat_sessions.created_at IS NULL OR chat_sessions.created_at <= 0
+                    THEN excluded.created_at
+                    ELSE chat_sessions.created_at
+                END
+            """,
+            (session_id, now, now),
+        )
+
+    @staticmethod
+    def _refresh_message_count(cursor: sqlite3.Cursor, session_id: str) -> None:
+        """Keep the v2 message_count metadata equal to the stored row count."""
+        cursor.execute(
+            "UPDATE chat_sessions SET message_count = "
+            "(SELECT COUNT(*) FROM chat_messages WHERE session_id = ?) "
+            "WHERE session_id = ?",
+            (session_id, session_id),
+        )
 
     def _write_messages(
         self, cursor: sqlite3.Cursor, key: str, value: list[dict[str, Any]]
@@ -965,14 +1083,7 @@ class SQLiteChatHistoryStore:
         for msg in value:
             self._validate_message(msg)
         cursor.execute("DELETE FROM chat_messages WHERE session_id = ?", (key,))
-        cursor.execute(
-            """
-            INSERT INTO chat_sessions (session_id, last_accessed)
-            VALUES (?, ?)
-            ON CONFLICT(session_id) DO UPDATE SET last_accessed = excluded.last_accessed
-            """,
-            (key, _get_timestamp()),
-        )
+        self._upsert_session_row(cursor, key, _get_timestamp())
         if value:
             to_insert = value
             if len(to_insert) > self.max_msgs_per_session:
@@ -1007,6 +1118,7 @@ class SQLiteChatHistoryStore:
                     for msg in to_insert
                 ],
             )
+        self._refresh_message_count(cursor, key)
         self._enforce_session_limit(cursor)
 
     def _append_message_row(
@@ -1020,14 +1132,7 @@ class SQLiteChatHistoryStore:
         it cannot clobber a concurrent append.
         """
         self._validate_message(message)
-        cursor.execute(
-            """
-            INSERT INTO chat_sessions (session_id, last_accessed)
-            VALUES (?, ?)
-            ON CONFLICT(session_id) DO UPDATE SET last_accessed = excluded.last_accessed
-            """,
-            (session_id, _get_timestamp()),
-        )
+        self._upsert_session_row(cursor, session_id, _get_timestamp())
         # Insert the new message (content encrypted at rest, M-3)
         cursor.execute(
             """
@@ -1063,6 +1168,7 @@ class SQLiteChatHistoryStore:
                 """,
                 (session_id, session_id, msg_count - self.max_msgs_per_session),
             )
+        self._refresh_message_count(cursor, session_id)
         self._enforce_session_limit(cursor)
 
     # ------------------------------------------------------------------
@@ -1094,14 +1200,7 @@ class SQLiteChatHistoryStore:
         """
 
         def _op(conn, cursor):
-            cursor.execute(
-                """
-                INSERT INTO chat_sessions (session_id, last_accessed)
-                VALUES (?, ?)
-                ON CONFLICT(session_id) DO UPDATE SET last_accessed = excluded.last_accessed
-                """,
-                (session_id, _get_timestamp()),
-            )
+            self._upsert_session_row(cursor, session_id, _get_timestamp())
             msgs, has_undecryptable = self._read_messages_checked(cursor, session_id)
             changed = False
             if not msgs and init_messages:
@@ -1175,9 +1274,8 @@ class SQLiteChatHistoryStore:
                 cursor.execute("SELECT 1 FROM chat_sessions WHERE session_id = ?", (session_id,))
                 if cursor.fetchone() is None:
                     return False
-            elif (
-                last[0] == message.get("role")
-                and norm(_decrypt_content(last[1])) == message.get("content")
+            elif last[0] == message.get("role") and _decrypted_equals(
+                last[1], message.get("content"), _get_fernet_safe(), normalize=norm
             ):
                 return False
             self._append_message_row(cursor, session_id, message)
@@ -1207,8 +1305,9 @@ class SQLiteChatHistoryStore:
             if last is None:
                 return False
             last_id, last_role, last_content = last
-            if last_role == "user" and _decrypt_content(last_content) == content:
+            if last_role == "user" and _decrypted_equals(last_content, content):
                 cursor.execute("DELETE FROM chat_messages WHERE id = ?", (last_id,))
+                self._refresh_message_count(cursor, session_id)
                 return True
             return False
 
@@ -1229,7 +1328,8 @@ class SQLiteChatHistoryStore:
 
         try:
             return bool(self._execute_in_transaction(_check))
-        except (sqlite3.Error, OSError):
+        except (sqlite3.Error, OSError) as e:
+            logger.warning("Failed to check chat history session %s: %s", key, e)
             return False
 
     def __getitem__(self, key: str) -> list[dict[str, Any]]:
@@ -1263,36 +1363,34 @@ class SQLiteChatHistoryStore:
             raise
 
     def _enforce_session_limit(self, cursor: sqlite3.Cursor) -> None:
-        try:
-            cursor.execute("SELECT COUNT(*) FROM chat_sessions")
-            count = cursor.fetchone()[0]
-            if count > self.max_sessions:
-                limit_to_delete = count - self.max_sessions
-                cursor.execute(
-                    "SELECT session_id FROM chat_sessions ORDER BY last_accessed ASC LIMIT ?",
-                    (limit_to_delete,),
+        """Evict the least-recently-used sessions beyond max_sessions.
+
+        Runs inside the caller's transaction and deliberately lets storage
+        errors propagate: swallowing them used to commit the surrounding
+        write with the session cap silently unenforced (e.g. the cap DELETE
+        failed while the new session row still committed). The exception
+        rolls the whole write back instead.
+        """
+        cursor.execute("SELECT COUNT(*) FROM chat_sessions")
+        count = cursor.fetchone()[0]
+        if count > self.max_sessions:
+            limit_to_delete = count - self.max_sessions
+            cursor.execute(
+                "SELECT session_id FROM chat_sessions ORDER BY last_accessed ASC LIMIT ?",
+                (limit_to_delete,),
+            )
+            sessions_to_delete = [r[0] for r in cursor.fetchall()]
+            if sessions_to_delete:
+                cursor.executemany(
+                    "DELETE FROM chat_sessions WHERE session_id = ?",
+                    [(session_id,) for session_id in sessions_to_delete],
                 )
-                sessions_to_delete = [r[0] for r in cursor.fetchall()]
-                if sessions_to_delete:
-                    cursor.executemany(
-                        "DELETE FROM chat_sessions WHERE session_id = ?",
-                        [(session_id,) for session_id in sessions_to_delete],
-                    )
-        except (sqlite3.Error, OSError, ValueError) as e:
-            logger.error("Failed to enforce session limit: %s", e)
 
     def move_to_end(self, key: str) -> None:
         """Touch the session to update last_accessed timestamp."""
 
         def _touch(conn, cursor):
-            cursor.execute(
-                """
-                INSERT INTO chat_sessions (session_id, last_accessed)
-                VALUES (?, ?)
-                ON CONFLICT(session_id) DO UPDATE SET last_accessed = excluded.last_accessed
-                """,
-                (key, _get_timestamp()),
-            )
+            self._upsert_session_row(cursor, key, _get_timestamp())
             # R7: move_to_end can insert a new empty session (e.g. via
             # upstream callers touching a non-existent key). Enforce the
             # session cap so a spray of distinct keys cannot bypass the limit.
@@ -1348,8 +1446,11 @@ class SQLiteChatHistoryStore:
         try:
             self._execute_in_transaction(_del)
         except (sqlite3.Error, OSError, ValueError) as e:
+            # A storage failure is not "key missing": re-raise it instead of
+            # disguising it as KeyError (callers branch on KeyError as a
+            # normal absent-key outcome).
             logger.error("Failed to delete chat session %s: %s", key, e)
-            raise KeyError(key) from e
+            raise
 
         if not deleted:
             raise KeyError(key)
@@ -1379,10 +1480,10 @@ class SQLiteChatHistoryStore:
                 return args[0]
             raise
         except (sqlite3.Error, OSError, ValueError) as e:
+            # Only a genuinely missing key may return *default*; a storage
+            # failure must surface instead of being reported as "absent".
             logger.error("Failed to pop chat history for session %s: %s", key, e)
-            if args:
-                return args[0]
-            raise KeyError(key) from e
+            raise
 
     def clear(self) -> None:
         def _clear(conn, cursor):
@@ -1402,5 +1503,6 @@ class SQLiteChatHistoryStore:
         try:
             res = self._execute_in_transaction(_count)
             return int(res) if res is not None else 0
-        except (sqlite3.Error, OSError):
+        except (sqlite3.Error, OSError) as e:
+            logger.warning("Failed to count chat history sessions: %s", e)
             return 0

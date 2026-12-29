@@ -545,7 +545,11 @@ def api_generate_ai_portfolio() -> Any:
     if not already_fetching:
 
         def _run_ai_portfolio_job() -> None:
-            current_app.logger.info("Starting background AI portfolio generation job id=%s theme=%s", req_id, theme)
+            current_app.logger.info(
+                "Starting background AI portfolio generation job id=%s theme=%s",
+                req_id,
+                sanitize_upstream_log_message(theme),
+            )
             try:
                 res = generate_ai_portfolio_by_theme(theme, api_key=api_key)
                 if not isinstance(res, dict) or not res:
@@ -555,7 +559,9 @@ def api_generate_ai_portfolio() -> Any:
                 result_holder["message"] = "AIポートフォリオの生成が完了しました"
             except Exception as exc:
                 current_app.logger.exception(
-                    "AI portfolio generate job failed id=%s theme=%s", req_id, theme
+                    "AI portfolio generate job failed id=%s theme=%s",
+                    req_id,
+                    sanitize_upstream_log_message(theme),
                 )
                 result_holder["error"] = exc
                 result_holder["step"] = "error"
@@ -722,7 +728,11 @@ def api_rebalance_ai_portfolio() -> Any:
     if not already_fetching:
 
         def _run_ai_rebalance_job() -> None:
-            current_app.logger.info("Starting background AI portfolio rebalance job id=%s theme=%s", req_id, theme)
+            current_app.logger.info(
+                "Starting background AI portfolio rebalance job id=%s theme=%s",
+                req_id,
+                sanitize_upstream_log_message(theme),
+            )
             try:
                 res = generate_ai_portfolio_by_theme(theme, force_rebalance=True, api_key=api_key)
                 if not isinstance(res, dict) or not res:
@@ -732,7 +742,9 @@ def api_rebalance_ai_portfolio() -> Any:
                 result_holder["message"] = "リバランスが完了しました"
             except Exception as exc:
                 current_app.logger.exception(
-                    "AI portfolio rebalance job failed id=%s theme=%s", req_id, theme
+                    "AI portfolio rebalance job failed id=%s theme=%s",
+                    req_id,
+                    sanitize_upstream_log_message(theme),
                 )
                 result_holder["error"] = exc
                 result_holder["step"] = "error"

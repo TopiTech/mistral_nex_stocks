@@ -842,13 +842,23 @@ def extract_json_payload(content, required_fields=None):
         return s
 
     def _replace_single_quoted_keys(src: str) -> str:
-        """Convert single-quoted object keys like ``'key':`` to ``"key":`` outside strings."""
+        """Convert Python-dict style single-quoted keys and values to double-quoted JSON.
+
+        Keys were converted before, but a single-quoted *value* ('key': 'v') left
+        the document invalid, so the repair pipeline fell through to the
+        progressive cutback and returned an empty object, discarding every field
+        of an otherwise well-formed LLM response. A single-quoted literal is
+        converted only when it occupies a JSON value position (after ':', ',' or
+        '[') and is followed by a structural delimiter (',', '}', ']' or end),
+        so apostrophes inside prose are left untouched.
+        """
         out: list[str] = []
         in_dquote = False
         escape = False
         i = 0
         n = len(src)
         key_re = re.compile(r"'([a-zA-Z0-9_]+)'(\s*:)")
+        value_re = re.compile(r"'((?:[^'\\\r\n]|\\.)*)'")
         while i < n:
             ch = src[i]
             if in_dquote:
@@ -872,6 +882,26 @@ def extract_json_payload(content, required_fields=None):
                     out.append(f'"{m_key.group(1)}"{m_key.group(2)}')
                     i = m_key.end()
                     continue
+                prev_idx = i - 1
+                while prev_idx >= 0 and src[prev_idx].isspace():
+                    prev_idx -= 1
+                prev_char = src[prev_idx] if prev_idx >= 0 else ""
+                if prev_char in (":", ",", "["):
+                    m_val = value_re.match(src, i)
+                    if m_val:
+                        after = m_val.end()
+                        while after < n and src[after].isspace():
+                            after += 1
+                        if after >= n or src[after] in ",}]":
+                            inner = (
+                                m_val.group(1)
+                                .replace('\\"', '"')
+                                .replace('"', '\\"')
+                                .replace("\\'", "'")
+                            )
+                            out.append(f'"{inner}"')
+                            i = m_val.end()
+                            continue
             out.append(ch)
             i += 1
         return "".join(out)
@@ -1115,19 +1145,37 @@ def extract_json_payload(content, required_fields=None):
             recovered = {}
             for f in set(fields_to_check + ["summary", "trend_bias", "analysis_summary", "lines"]):
                 escaped = re.escape(f)
-                m = re.search(rf'"{escaped}"\s*:\s*"([^"]*)"', text)
+                # Both quote styles: single-quoted (Python-dict style) fields are
+                # listed by matched_fields above, so the extractor must be able
+                # to read them or the salvage returns nothing.
+                m = re.search(
+                    rf"""["']{escaped}["']\s*:\s*(?:"([^"]*)"|'([^']*)')""", text
+                )
                 if m:
-                    recovered[f] = m.group(1)[:2000]
+                    recovered[f] = (
+                        m.group(1) if m.group(1) is not None else m.group(2)
+                    )[:2000]
                 else:
-                    m_arr = re.search(rf'"{escaped}"\s*:\s*(\[[^\]]*\]|\{{[^\}}]*\}})', text)
+                    m_arr = re.search(
+                        rf"""["']{escaped}["']\s*:\s*(\[[^\]]*\]|\{{[^\}}]*\}})""", text
+                    )
                     if m_arr:
+                        raw_arr = m_arr.group(1)
                         try:
-                            recovered[f] = json.loads(
-                                m_arr.group(1),
-                                strict=False,
-                                parse_constant=_reject_nonfinite,
-                                parse_float=_reject_nonfinite_float,
-                            )
+                            try:
+                                recovered[f] = json.loads(
+                                    raw_arr,
+                                    strict=False,
+                                    parse_constant=_reject_nonfinite,
+                                    parse_float=_reject_nonfinite_float,
+                                )
+                            except (json.JSONDecodeError, ValueError):
+                                recovered[f] = json.loads(
+                                    _replace_single_quoted_keys(raw_arr),
+                                    strict=False,
+                                    parse_constant=_reject_nonfinite,
+                                    parse_float=_reject_nonfinite_float,
+                                )
                         except (json.JSONDecodeError, ValueError, TypeError) as exc:
                             logger.debug(
                                 "Failed to parse field '%s' JSON during salvage error_type=%s",
@@ -1136,13 +1184,16 @@ def extract_json_payload(content, required_fields=None):
                             )
                     else:
                         m_num = re.search(
-                            rf'"{escaped}"\s*:\s*(-?\d+(?:\.\d+)?)(?=\s*[,}}\]])', text
+                            rf"""["']{escaped}["']\s*:\s*(-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)(?=\s*[,}}\]])""",
+                            text,
                         )
                         if m_num:
                             raw_num = m_num.group(1)
                             try:
                                 parsed_num: int | float = (
-                                    float(raw_num) if "." in raw_num else int(raw_num)
+                                    float(raw_num)
+                                    if ("." in raw_num or "e" in raw_num.lower())
+                                    else int(raw_num)
                                 )
                                 if math.isfinite(parsed_num):
                                     recovered[f] = parsed_num
@@ -1224,7 +1275,10 @@ def _clean_numeric_price(val: Any) -> float | None:
         return _finite_float_or_none(val)
     if isinstance(val, str):
         cleaned = re.sub(r"[¥$€£,]", "", val.strip())
-        m = re.search(r"[-+]?\d+(?:\.\d+)?", cleaned)
+        # Leading-dot decimals (".5") and scientific notation ("1.5e2") are
+        # valid numeric spellings: the old pattern matched "5" / "1.5" and
+        # silently returned a value 10x / 100x off.
+        m = re.search(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?", cleaned)
         if m:
             try:
                 num = float(m.group(0))

@@ -404,6 +404,8 @@ class StockDiskCache:
                 raise DiskCacheLockTimeout(
                     f"Could not open disk cache lock file: {self._process_lock_path} ({exc})"
                 ) from exc
+            import errno as _errno
+
             with os.fdopen(fd, "a+", encoding="utf-8") as handle:
                 while True:
                     try:
@@ -411,7 +413,22 @@ class StockDiskCache:
                             handle.fileno(), fcntl_module.LOCK_EX | fcntl_module.LOCK_NB
                         )
                         break
-                    except OSError:
+                    except OSError as fl_err:
+                        # Only EAGAIN/EWOULDBLOCK mean "another holder". Any
+                        # other flock failure (EBADF, EIO, ENOLCK, a filesystem
+                        # without flock support) is not contention: treating it
+                        # as busy polled for the full 10 s budget before
+                        # degrading. It is the same "cache unavailable"
+                        # condition as an open failure (M18), so surface it
+                        # immediately as DiskCacheLockTimeout.
+                        if getattr(fl_err, "errno", None) not in (
+                            _errno.EAGAIN,
+                            _errno.EWOULDBLOCK,
+                        ):
+                            raise DiskCacheLockTimeout(
+                                f"Could not acquire disk cache lock: {self._process_lock_path} "
+                                f"({fl_err})"
+                            ) from fl_err
                         if time.monotonic() >= deadline:
                             raise DiskCacheLockTimeout(
                                 f"Could not acquire disk cache lock within "
@@ -906,7 +923,11 @@ class StockDiskCache:
         the critical section is kept minimal; periodic yields cap consecutive
         lock-hold time.
         """
-        fields = frozenset(name for name in field_names if name)
+        # A bare string is one field name, not an iterable of characters:
+        # iterating it used to turn "secret_field" into {"s", "e", ...} and
+        # strip every single-character key instead of the named field.
+        names = (field_names,) if isinstance(field_names, str) else field_names
+        fields = frozenset(name for name in names if name)
         if not fields:
             return 0
 
@@ -1046,16 +1067,25 @@ class StockDiskCache:
             with self._lock, self._process_lock():
                 try:
                     entries = list(self._cache_dir.glob("*.json"))
-                    total_size = sum(e.stat().st_size for e in entries)
-                    return {
-                        "disk_cache_entries": len(entries),
-                        "disk_cache_total_size_bytes": total_size,
-                        "disk_cache_max_entries": self._max_entries,
-                        "disk_cache_default_ttl": self._default_ttl,
-                        "disk_cache_last_cleanup_ts": self._last_cleanup_ts,
-                    }
                 except OSError:
                     return empty_stats
+                # One unreadable/disappearing entry must not zero the whole
+                # report: skip it and count the entries that are still there.
+                total_size = 0
+                counted = 0
+                for entry in entries:
+                    try:
+                        total_size += entry.stat().st_size
+                        counted += 1
+                    except OSError:
+                        continue
+                return {
+                    "disk_cache_entries": counted,
+                    "disk_cache_total_size_bytes": total_size,
+                    "disk_cache_max_entries": self._max_entries,
+                    "disk_cache_default_ttl": self._default_ttl,
+                    "disk_cache_last_cleanup_ts": self._last_cleanup_ts,
+                }
         except DiskCacheLockTimeout as exc:
             _note_lock_timeout()
             logger.warning(

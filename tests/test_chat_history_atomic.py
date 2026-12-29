@@ -11,6 +11,8 @@ boundary (``_validate_message``), and ``add_chat_history`` dispatches on type
 instead of falling through to an implicit write.
 """
 
+import logging
+import sqlite3
 import threading
 
 import pytest
@@ -275,3 +277,329 @@ def test_append_and_pop_concurrent_consistency(temp_db):
     assert loaded[0]["role"] == "system"
     # Every append is preserved (distinct contents -> no dedup skips).
     assert len(loaded) == 1 + n_threads * 4
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-29 data-layer hardening: schema migration atomicity, cap errors,
+# v2 metadata columns, legacy NULL rows, undecryptable comparisons
+# ---------------------------------------------------------------------------
+
+
+def _create_v1_db(db_file):
+    """Create a database with the v1 schema (user_version = 1)."""
+    conn = sqlite3.connect(str(db_file))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE chat_sessions (session_id TEXT PRIMARY KEY, last_accessed REAL);
+            CREATE TABLE chat_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT,
+                role TEXT,
+                content TEXT,
+                timestamp REAL,
+                FOREIGN KEY(session_id) REFERENCES chat_sessions(session_id) ON DELETE CASCADE
+            );
+            CREATE INDEX idx_messages_session ON chat_messages(session_id, id);
+            PRAGMA user_version = 1;
+            """
+        )
+    finally:
+        conn.close()
+
+
+def _read_schema(db_file):
+    conn = sqlite3.connect(str(db_file))
+    try:
+        columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(chat_sessions)")}
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        return columns, version
+    finally:
+        conn.close()
+
+
+def test_failed_v2_migration_rolls_back_partial_schema_and_retries(tmp_path, monkeypatch):
+    """A failure between the two v2 ALTERs must not persist a half-applied schema.
+
+    The migration previously ran each DDL statement in autocommit while
+    user_version stayed at 1; the retry then had to rely on the column probe
+    and any concurrent initializer tripped "duplicate column name".
+    """
+    db_file = tmp_path / "chat_v1_fail.db"
+    _create_v1_db(db_file)
+    monkeypatch.setattr(chat_history_module, "DB_PATH", db_file)
+    chat_history_module._reset_db_state()
+
+    real_connect = sqlite3.connect
+
+    class _FailingConn(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            if isinstance(sql, str) and "ADD COLUMN message_count" in sql:
+                raise sqlite3.OperationalError("disk I/O error")
+            return super().execute(sql, *args, **kwargs)
+
+    def failing_connect(*args, **kwargs):
+        kwargs["factory"] = _FailingConn
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(chat_history_module.sqlite3, "connect", failing_connect)
+    try:
+        chat_history_module.init_db()
+    finally:
+        monkeypatch.setattr(chat_history_module.sqlite3, "connect", real_connect)
+
+    assert chat_history_module._last_init_error is not None
+    columns, version = _read_schema(db_file)
+    assert "created_at" not in columns
+    assert "message_count" not in columns
+    assert version == 1
+
+    # Retry without the injected failure completes the migration atomically.
+    chat_history_module.init_db()
+    columns, version = _read_schema(db_file)
+    assert {"created_at", "message_count"} <= columns
+    assert version == 2
+    SQLiteChatHistoryStore._reset_for_testing()
+
+
+def test_migration_ddl_runs_inside_single_write_transaction(tmp_path, monkeypatch):
+    """Schema DDL must execute inside the migration transaction (BEGIN IMMEDIATE).
+
+    Without an explicit transaction each DDL statement autocommits, so two
+    processes initializing a v1 database could both read "column missing" and
+    the loser failed with "duplicate column name".
+    """
+    db_file = tmp_path / "chat_tx.db"
+    monkeypatch.setattr(chat_history_module, "DB_PATH", db_file)
+    chat_history_module._reset_db_state()
+
+    in_tx_at_ddl = []
+    real_connect = sqlite3.connect
+
+    class _SpyConn(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            if isinstance(sql, str) and sql.lstrip().upper().startswith(("CREATE TABLE", "ALTER TABLE")):
+                in_tx_at_ddl.append(bool(self.in_transaction))
+            return super().execute(sql, *args, **kwargs)
+
+    def spy_connect(*args, **kwargs):
+        kwargs["factory"] = _SpyConn
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(chat_history_module.sqlite3, "connect", spy_connect)
+    try:
+        chat_history_module.init_db()
+    finally:
+        monkeypatch.setattr(chat_history_module.sqlite3, "connect", real_connect)
+
+    assert in_tx_at_ddl, "migration DDL was never observed"
+    assert all(in_tx_at_ddl), "schema DDL executed outside the migration transaction"
+    SQLiteChatHistoryStore._reset_for_testing()
+
+
+def test_session_cap_delete_failure_rolls_back_instead_of_exceeding_cap(temp_db):
+    """A failing cap DELETE must abort the write, not silently commit over the cap."""
+    store = SQLiteChatHistoryStore(max_sessions=1, max_msgs_per_session=10)
+    store["keep_me"] = [{"role": "user", "content": "first"}]
+
+    conn = sqlite3.connect(str(temp_db))
+    conn.execute(
+        "CREATE TRIGGER fail_session_delete BEFORE DELETE ON chat_sessions "
+        "BEGIN SELECT RAISE(ABORT, 'simulated delete failure'); END"
+    )
+    conn.commit()
+    conn.close()
+
+    with pytest.raises(sqlite3.DatabaseError):
+        store["second"] = [{"role": "user", "content": "second"}]
+
+    assert "keep_me" in store
+    assert "second" not in store
+    assert len(store) == 1
+
+
+def test_v2_session_metadata_columns_are_populated_and_maintained(temp_db):
+    """created_at / message_count (v2) must reflect the stored transcript."""
+    store = SQLiteChatHistoryStore(max_sessions=5, max_msgs_per_session=10)
+
+    def meta(session_id):
+        conn = sqlite3.connect(str(temp_db))
+        try:
+            row = conn.execute(
+                "SELECT created_at, message_count FROM chat_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        assert row is not None
+        return row[0], row[1]
+
+    store["meta"] = [
+        {"role": "user", "content": "one"},
+        {"role": "assistant", "content": "two"},
+    ]
+    created_at, message_count = meta("meta")
+    assert created_at > 0
+    assert message_count == 2
+
+    store.add_message("meta", {"role": "user", "content": "three"})
+    assert meta("meta")[1] == 3
+    assert meta("meta")[0] == created_at
+
+    store.move_to_end("meta")
+    assert meta("meta")[0] == created_at
+    assert meta("meta")[1] == 3
+
+    assert store.pop_last_user_message_if_matches("meta", "three") is True
+    assert meta("meta")[1] == 2
+
+    store.record_turn("meta", append={"role": "assistant", "content": "tail"}, max_msgs=3)
+    assert meta("meta")[1] == 3
+
+    store.move_to_end("brand_new")
+    new_created_at, new_count = meta("brand_new")
+    assert new_created_at > 0
+    assert new_count == 0
+
+    small = SQLiteChatHistoryStore(max_sessions=5, max_msgs_per_session=2)
+    small["trim"] = [
+        {"role": "user", "content": "a"},
+        {"role": "user", "content": "b"},
+    ]
+    small.add_message("trim", {"role": "user", "content": "c"})
+    assert meta("trim")[1] == 2
+
+
+def test_v1_to_v2_migration_backfills_session_metadata(tmp_path, monkeypatch):
+    """Legacy v1 sessions get created_at / message_count backfilled by the v2 migration."""
+    db_file = tmp_path / "chat_v1_backfill.db"
+    _create_v1_db(db_file)
+    conn = sqlite3.connect(str(db_file))
+    try:
+        conn.execute(
+            "INSERT INTO chat_sessions (session_id, last_accessed) VALUES ('old', 500.0)"
+        )
+        conn.execute(
+            "INSERT INTO chat_messages (session_id, role, content, timestamp) VALUES ('old', 'user', 'hi', 111.5)"
+        )
+        conn.execute(
+            "INSERT INTO chat_messages (session_id, role, content, timestamp) VALUES ('old', 'assistant', 'yo', 222.5)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(chat_history_module, "DB_PATH", db_file)
+    chat_history_module._reset_db_state()
+    chat_history_module.init_db()
+
+    conn = sqlite3.connect(str(db_file))
+    try:
+        created_at, message_count = conn.execute(
+            "SELECT created_at, message_count FROM chat_sessions WHERE session_id = 'old'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert created_at == pytest.approx(111.5)
+    assert message_count == 2
+    SQLiteChatHistoryStore._reset_for_testing()
+
+
+def test_legacy_null_content_and_role_rows_are_normalized(temp_db):
+    """NULL legacy columns must read back as contract-conforming strings and stay rewritable."""
+    conn = sqlite3.connect(str(temp_db))
+    try:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute(
+            "INSERT INTO chat_sessions (session_id, last_accessed) VALUES ('legacy_null', 1.0)"
+        )
+        conn.execute(
+            "INSERT INTO chat_messages (session_id, role, content, timestamp) "
+            "VALUES ('legacy_null', 'user', NULL, 1.0)"
+        )
+        conn.execute(
+            "INSERT INTO chat_messages (session_id, role, content, timestamp) "
+            "VALUES ('legacy_null', NULL, 'hi', 2.0)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    store = SQLiteChatHistoryStore(max_sessions=5, max_msgs_per_session=10)
+    msgs = store["legacy_null"]
+    assert [m["role"] for m in msgs] == ["user", "user"]
+    assert [m["content"] for m in msgs] == ["", "hi"]
+
+    # The normalized transcript must be rewritable (record_turn validates it).
+    store.record_turn("legacy_null", append={"role": "assistant", "content": "ok"})
+    assert [m["content"] for m in store["legacy_null"]] == ["", "hi", "ok"]
+
+
+def test_undecryptable_trailing_row_is_not_treated_as_empty_content(temp_db):
+    """Decryption fallback "" must never match a real empty-content message."""
+    store = SQLiteChatHistoryStore(max_sessions=5, max_msgs_per_session=10)
+    store["s"] = [{"role": "assistant", "content": "placeholder"}]
+    conn = sqlite3.connect(str(temp_db))
+    try:
+        conn.execute(
+            "UPDATE chat_messages SET content = 'fernet:not-a-valid-token' WHERE session_id = 's'"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert (
+        store.append_message_if_not_duplicate("s", {"role": "assistant", "content": ""}) is True
+    )
+    assert [m["content"] for m in store["s"]] == ["", ""]
+
+    store["p"] = [{"role": "user", "content": "x"}]
+    conn = sqlite3.connect(str(temp_db))
+    try:
+        conn.execute(
+            "UPDATE chat_messages SET content = 'fernet:not-a-valid-token' WHERE session_id = 'p'"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    assert store.pop_last_user_message_if_matches("p", "") is False
+    assert len(store["p"]) == 1
+
+
+def test_contains_and_len_log_storage_failures_instead_of_failing_silently(temp_db, caplog):
+    """__contains__/__len__ keep their dict-like fallbacks but must not hide the error."""
+    from unittest.mock import patch
+
+    store = SQLiteChatHistoryStore(max_sessions=5, max_msgs_per_session=10)
+    with patch.object(
+        store, "_execute_in_transaction", side_effect=sqlite3.OperationalError("io error")
+    ):
+        with caplog.at_level(logging.WARNING):
+            assert ("x" in store) is False
+            assert len(store) == 0
+    messages = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any("chat history" in m.lower() for m in messages), messages
+
+
+def test_pop_and_delitem_propagate_storage_errors_instead_of_reporting_missing_key(temp_db):
+    """A storage failure is not "key missing": pop/del must not mask it."""
+    from unittest.mock import patch
+
+    store = SQLiteChatHistoryStore(max_sessions=5, max_msgs_per_session=10)
+    store["s"] = [{"role": "user", "content": "hi"}]
+
+    with patch.object(
+        store, "_execute_in_transaction", side_effect=sqlite3.OperationalError("disk I/O error")
+    ):
+        with pytest.raises(sqlite3.OperationalError):
+            store.pop("s", "fallback")
+    with patch.object(
+        store, "_execute_in_transaction", side_effect=sqlite3.OperationalError("disk I/O error")
+    ):
+        with pytest.raises(sqlite3.OperationalError):
+            del store["s"]
+
+    # A genuinely missing key keeps the dict-like contract.
+    assert store.pop("missing", "fallback") == "fallback"
+    with pytest.raises(KeyError):
+        del store["missing"]

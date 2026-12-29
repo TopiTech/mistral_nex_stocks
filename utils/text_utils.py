@@ -51,7 +51,9 @@ def wrap_cdata(text: str | None) -> str:
 
 def sanitize_log_text(value: object) -> str:
     """Strip C0 control characters (0x00-0x1F, 0x7F) to prevent CRLF log injection."""
-    text = str(value or "")
+    # Only None is "no value": falsy-but-meaningful values (0, False) must not
+    # collapse to an empty string in log output.
+    text = "" if value is None else str(value)
     return "".join(ch for ch in text if ord(ch) >= 32 and ord(ch) != 127)
 
 

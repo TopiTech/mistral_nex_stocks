@@ -692,7 +692,9 @@
       // 一致する場合、または所有者が不明な場合のみ解除する)。
       if (
         activeMessageHandler &&
-        (!activeMessageHandlerOwner || activeMessageHandlerOwner === el)
+        (!activeMessageHandlerOwner ||
+          activeMessageHandlerOwner === el ||
+          activeMessageHandlerOwner.isConnected === false)
       ) {
         window.removeEventListener("message", activeMessageHandler);
         activeMessageHandler = null;
@@ -952,6 +954,18 @@
       // window-level listener exists at any time (R9).
       const messageHandler = (event) => {
         try {
+          // The handler lives on window while its closure owns the chart
+          // container. If that container was removed from the DOM without a
+          // clearContainer() call (e.g. markup swap), detach instead of
+          // keeping a dead listener alive for the rest of the page lifetime.
+          if (!container || container.isConnected === false) {
+            window.removeEventListener("message", messageHandler);
+            if (activeMessageHandler === messageHandler) {
+              activeMessageHandler = null;
+              activeMessageHandlerOwner = null;
+            }
+            return;
+          }
           const trustedOrigins = new Set([
             "https://www.tradingview.com",
             "https://s.tradingview.com",
@@ -1009,6 +1023,13 @@
         // 古い閉包はマウントしない。重複ウィジェット/旧シンボル描画を防ぐ。
         if (chartGen !== _chartGeneration) return;
         if (!container.isConnected || !document.getElementById(innerId)) {
+          // No widget will ever mount for this render, so its message
+          // listener must not outlive the aborted mount.
+          if (activeMessageHandler === messageHandler) {
+            window.removeEventListener("message", messageHandler);
+            activeMessageHandler = null;
+            activeMessageHandlerOwner = null;
+          }
           return;
         }
         if (window.TradingView && window.TradingView.widget) {
@@ -1125,6 +1146,16 @@
                 target.container?.isConnected === false
               ) {
                 continue;
+              }
+              // A failed tv.js load means no tradingview iframe will exist in
+              // this container; drop the render's window message listener.
+              if (
+                activeMessageHandler &&
+                activeMessageHandlerOwner === target.container
+              ) {
+                window.removeEventListener("message", activeMessageHandler);
+                activeMessageHandler = null;
+                activeMessageHandlerOwner = null;
               }
               const chartHost =
                 document.getElementById(target.containerId) ||

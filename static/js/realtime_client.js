@@ -396,30 +396,56 @@
       const marketHint =
         data && typeof data.market === "string" ? data.market : null;
 
-      // Drop the state entries first (splice-safe: in-place mutation keeps
-      // the arrays api.js renders from consistent for the next snapshot).
+      // Drop the state entries through the state manager so every
+      // subscribe("stocks") listener (not only the ad-hoc updateTabCounts
+      // call below) observes the removal. Splicing state.stocks[m] in place
+      // skipped _notify entirely and left listeners blind to the removal.
       if (window.state && window.state.stocks) {
+        const currentStocks = window.state.stocks;
+        const nextStocks = { ...currentStocks };
+        let removedAny = false;
         ["us", "jp", "idx"].forEach((m) => {
           if (marketHint && m !== marketHint) return;
-          const list = window.state.stocks[m];
+          const list = currentStocks[m];
           if (!Array.isArray(list)) return;
-          for (let i = list.length - 1; i >= 0; i -= 1) {
-            const st = list[i];
-            if (
-              st &&
-              (st.symbol === symbol ||
-                st.symbol === cached.bareSymbol ||
-                st.symbol === `${cached.cleanCode}.T` ||
-                st.symbol === cached.cleanCode)
-            ) {
-              list.splice(i, 1);
-            }
+          const remaining = list.filter(
+            (st) =>
+              !(
+                st &&
+                (st.symbol === symbol ||
+                  st.symbol === cached.bareSymbol ||
+                  st.symbol === `${cached.cleanCode}.T` ||
+                  st.symbol === cached.cleanCode)
+              ),
+          );
+          if (remaining.length !== list.length) {
+            nextStocks[m] = remaining;
+            removedAny = true;
           }
         });
-        if (typeof window.state.invalidateStockKeyIndex === "function") {
-          window.state.invalidateStockKeyIndex();
-        } else if (typeof window.invalidateStockKeyIndex === "function") {
-          window.invalidateStockKeyIndex();
+        if (removedAny && typeof window.state.updateStocks === "function") {
+          window.state.updateStocks(nextStocks);
+        } else {
+          if (removedAny) {
+            // Minimal state stubs (tests / embedded consumers) may not expose
+            // the state manager's updateStocks; keep the previous in-place
+            // contract for those while the real StateManager path notifies.
+            ["us", "jp", "idx"].forEach((m) => {
+              if (nextStocks[m] === currentStocks[m]) return;
+              const list = currentStocks[m];
+              if (Array.isArray(list)) {
+                list.length = 0;
+                list.push(...nextStocks[m]);
+              } else {
+                currentStocks[m] = nextStocks[m];
+              }
+            });
+          }
+          if (typeof window.state.invalidateStockKeyIndex === "function") {
+            window.state.invalidateStockKeyIndex();
+          } else if (typeof window.invalidateStockKeyIndex === "function") {
+            window.invalidateStockKeyIndex();
+          }
         }
       }
 

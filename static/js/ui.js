@@ -174,6 +174,14 @@ if (
     } catch (_e) {
       // ignore TDZ ReferenceError if evaluated before declaration
     }
+    const aiDrawerOverlayForCleanup =
+      typeof document !== "undefined"
+        ? document.getElementById("ai-drawer-overlay")
+        : null;
+    if (aiDrawerOverlayForCleanup && aiDrawerOverlayForCleanup._aiFocusTimer) {
+      clearTimeout(aiDrawerOverlayForCleanup._aiFocusTimer);
+      aiDrawerOverlayForCleanup._aiFocusTimer = null;
+    }
   }
   window.addEventListener("beforeunload", cleanupIntersectionObserver);
   window.addEventListener("pagehide", cleanupIntersectionObserver);
@@ -374,7 +382,10 @@ async function ensureStockDetails(wrapper) {
 
     clearTimeout(timeoutId);
     if (timedOut) {
-      if (isCurrentRequest()) showErrorBanner("タイムアウト");
+      if (isCurrentRequest()) {
+        wrapper.__detailsReqController = null;
+        showErrorBanner("タイムアウト");
+      }
       return;
     }
     if (!isCurrentRequest()) return;
@@ -589,7 +600,16 @@ function updateStockUI(wrapper, stock) {
 
   wrapper.__stockData = { ...stock };
   stockRealtimeUpdateAt.set(stockKey, Date.now());
-  checkAlerts(stock, oldPrice);
+  // Alert evaluation is optional side work: one malformed row must not abort
+  // the price/UI render of this card (and of the remaining cards in the same
+  // SSE diff frame).
+  try {
+    checkAlerts(stock, oldPrice);
+  } catch (alertErr) {
+    if (typeof logger !== "undefined" && logger && logger.warn) {
+      logger.warn("Alert evaluation failed:", alertErr);
+    }
+  }
   updateOpenStockDetailDrawerHeader(wrapper, stock);
 
   // Update Compact View
@@ -1843,7 +1863,16 @@ function toggleDetail(wrapper) {
     const _prefersReduced =
       typeof window.matchMedia === "function" &&
       window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    setTimeout(() => {
+    if (detail.__detailScrollTimer) {
+      clearTimeout(detail.__detailScrollTimer);
+      detail.__detailScrollTimer = null;
+    }
+    detail.__detailScrollTimer = setTimeout(() => {
+      detail.__detailScrollTimer = null;
+      // Closing within 100ms must not scroll the viewport to a panel the user
+      // just collapsed (the timer used to be untracked and survived close).
+      if (!detail.classList.contains("open")) return;
+      if (typeof wrapper.scrollIntoView !== "function") return;
       wrapper.scrollIntoView({
         behavior: _prefersReduced ? "auto" : "smooth",
         block: "nearest",
@@ -1882,6 +1911,10 @@ function toggleDetail(wrapper) {
 
     const cleanupOpenTransition = () => {
       clearTimeout(openFallbackTimer);
+      if (detail.__detailScrollTimer) {
+        clearTimeout(detail.__detailScrollTimer);
+        detail.__detailScrollTimer = null;
+      }
       detail.removeEventListener("transitionend", onOpenTransitionEnd);
       if (detail.__detailTransitionCleanup === cleanupOpenTransition) {
         detail.__detailTransitionCleanup = null;
@@ -2694,11 +2727,17 @@ function setDetailItemVisibility(wrapper, field, visible) {
   row.setAttribute("aria-hidden", visible ? "false" : "true");
 }
 
+let bulkAnalyzeStatusHideTimer = null;
+
 function hideBulkAnalyzeStatus() {
   const box = DOM.get("bulkAnalyzeStatus");
   if (!box) return;
   box.classList.remove("show", "running", "success", "error");
-  setTimeout(() => {
+  if (bulkAnalyzeStatusHideTimer !== null) {
+    clearTimeout(bulkAnalyzeStatusHideTimer);
+  }
+  bulkAnalyzeStatusHideTimer = setTimeout(() => {
+    bulkAnalyzeStatusHideTimer = null;
     if (!box.classList.contains("show")) box.textContent = "";
   }, 350);
 }
@@ -2706,6 +2745,10 @@ function hideBulkAnalyzeStatus() {
 function setBulkAnalyzeStatus(message = "", type = "", structuredData = null) {
   const box = DOM.get("bulkAnalyzeStatus");
   if (!box) return;
+  if (bulkAnalyzeStatusHideTimer !== null) {
+    clearTimeout(bulkAnalyzeStatusHideTimer);
+    bulkAnalyzeStatusHideTimer = null;
+  }
   if (!message && !structuredData) {
     hideBulkAnalyzeStatus();
     return;
@@ -2892,6 +2935,10 @@ function destroyChart(el) {
 
 function cancelScheduledDestroy(root) {
   if (!root) return;
+  if (root.__detailScrollTimer) {
+    clearTimeout(root.__detailScrollTimer);
+    root.__detailScrollTimer = null;
+  }
   if (typeof root.__detailTransitionCleanup === "function") {
     root.__detailTransitionCleanup();
   }
@@ -3267,7 +3314,17 @@ function openAiDrawer(symbol, name, market) {
   if (inputEl) {
     inputEl.disabled = false;
     inputEl.value = "";
-    setTimeout(() => {
+    const focusGeneration = aiDrawerSendGeneration;
+    const focusTimerHost = overlay || inputEl;
+    if (focusTimerHost._aiFocusTimer) {
+      clearTimeout(focusTimerHost._aiFocusTimer);
+      focusTimerHost._aiFocusTimer = null;
+    }
+    focusTimerHost._aiFocusTimer = setTimeout(() => {
+      focusTimerHost._aiFocusTimer = null;
+      // The drawer was closed, or another send cycle started, while this
+      // timer was pending: never steal focus back.
+      if (focusGeneration !== aiDrawerSendGeneration) return;
       // Do not restore focus into an inert, already-closed drawer when the
       // user opens and immediately dismisses it.
       if (
@@ -3288,6 +3345,10 @@ function closeAiDrawer() {
     aiDrawerAbortController = null;
   }
   const overlay = document.getElementById("ai-drawer-overlay");
+  if (overlay && overlay._aiFocusTimer) {
+    clearTimeout(overlay._aiFocusTimer);
+    overlay._aiFocusTimer = null;
+  }
   if (overlay && !overlay.classList.contains("hidden")) {
     if (overlay.contains(document.activeElement)) {
       document.activeElement.blur();
@@ -3449,7 +3510,7 @@ async function sendAiDrawerMessage() {
                 }
               : async (url, opts) => {
                   const res = await fetchWithTimeout(url, opts);
-                  const json = await res.json().catch(() => ({}));
+                  const json = await readJsonWithTimeout(res).catch(() => ({}));
                   return { response: res, data: json };
                 };
         for (let attempt = 0; attempt <= pollMax; attempt++) {

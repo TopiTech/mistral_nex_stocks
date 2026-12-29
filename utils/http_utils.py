@@ -127,6 +127,17 @@ _META_CHARSET_RE = re.compile(
 )
 
 
+def _strip_leading_bom(text: str) -> str:
+    """Drop a leading U+FEFF code point left by a UTF-8 BOM after decoding.
+
+    b"\xef\xbb\xbf{...}".decode("utf-8") keeps the BOM as a real character,
+    which then breaks json.loads and corrupts the first token of any text
+    parser. "utf-8-sig" only strips it when the caller happens to pick that
+    codec, so normalize every decoded string at this single boundary.
+    """
+    return text.removeprefix("\ufeff")
+
+
 def decode_http_response_text(resp: Any, *, default_encoding: str = "utf-8") -> str:
     """Decode an HTTP response body without triggering requests' ISO-8859-1 fallback.
 
@@ -172,20 +183,20 @@ def decode_http_response_text(resp: Any, *, default_encoding: str = "utf-8") -> 
 
         for enc in candidates:
             try:
-                return raw_bytes.decode(enc)
+                return _strip_leading_bom(raw_bytes.decode(enc))
             except (LookupError, UnicodeDecodeError):
                 continue
 
         # Try strict UTF-8 before apparent_encoding so clean UTF-8 pages succeed fast.
         try:
-            return raw_bytes.decode("utf-8")
+            return _strip_leading_bom(raw_bytes.decode("utf-8"))
         except UnicodeDecodeError:
             pass
 
         apparent = getattr(resp, "apparent_encoding", None)
         if isinstance(apparent, str) and apparent.strip():
             try:
-                return raw_bytes.decode(apparent.strip())
+                return _strip_leading_bom(raw_bytes.decode(apparent.strip()))
             except (LookupError, UnicodeDecodeError):
                 pass
 
@@ -193,11 +204,11 @@ def decode_http_response_text(resp: Any, *, default_encoding: str = "utf-8") -> 
             if not fallback_enc:
                 continue
             try:
-                return raw_bytes.decode(fallback_enc)
+                return _strip_leading_bom(raw_bytes.decode(fallback_enc))
             except (LookupError, UnicodeDecodeError):
                 continue
 
-        return raw_bytes.decode(default_encoding or "utf-8", errors="replace")
+        return _strip_leading_bom(raw_bytes.decode(default_encoding or "utf-8", errors="replace"))
 
     text = getattr(resp, "text", None)
     return text if isinstance(text, str) else ""
@@ -231,7 +242,10 @@ class _BoundedHttpResponse:
     def json(self) -> Any:
         import json as _json
 
-        return _json.loads(self.content.decode("utf-8", errors="replace"))
+        # json.loads(bytes) auto-detects UTF-8/16/32 (with or without a BOM),
+        # matching requests.Response.json(). Decoding to str first kept a UTF-8
+        # BOM as U+FEFF and raised JSONDecodeError for an otherwise valid body.
+        return _json.loads(self.content)
 
     def raise_for_status(self) -> None:
         fn = getattr(self._raw, "raise_for_status", None)

@@ -44,6 +44,7 @@ from utils.normalization import (
     normalize_history_candle,
     normalize_history_frame,
     sanitize_history_payload,
+    to_utc_epoch_ms,
 )
 
 logger = logging.getLogger(__name__)
@@ -495,7 +496,13 @@ def fetch_history_sync_impl(symbol, market, period, interval="auto"):
                 cutoff = hist.index[-1] - period_offset_map[fetch_period]
                 hist = hist[hist.index >= cutoff]
 
-        timestamps = [int(dt.timestamp() * 1000) for dt in hist.index]
+        # Naive daily bars carry the exchange date without a zone. datetime.timestamp()
+        # would interpret them in the server's local timezone, shifting the same bar by
+        # the UTC offset between hosts; to_utc_epoch_ms pins naive values to UTC.
+        timestamps: list[int | None] = []
+        for dt in hist.index:
+            ts_ms = to_utc_epoch_ms(dt)
+            timestamps.append(int(ts_ms) if ts_ms is not None else None)
         # A missing OHLC column is passed as None and becomes a flat bar at the
         # close.  A present-but-non-finite value stays NaN/Inf and is rejected
         # by the candle writer, so corrupt market data is dropped rather than

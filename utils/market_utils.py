@@ -83,6 +83,21 @@ def _to_jst_datetime(dt: datetime | None = None) -> datetime:
         return (dt_utc + timedelta(hours=9)).replace(tzinfo=None)
 
 
+# Year-specific exceptions to the regular JP holiday rules.
+# 2019: imperial transition (Apr 30 / May 1 / May 2 and Oct 22) and no
+# Emperor's Birthday because the date moved to Feb 23 from 2020.
+# 2020/2021: Tokyo Olympics moved Marine Day, Mountain Day and Sports Day.
+_JP_HOLIDAY_YEAR_OVERRIDES: dict[int, frozenset[tuple[int, int]]] = {
+    2019: frozenset({(4, 30), (5, 1), (5, 2), (10, 22)}),
+    2020: frozenset({(7, 23), (7, 24), (8, 10)}),
+    2021: frozenset({(7, 22), (7, 23), (8, 8)}),
+}
+_JP_HOLIDAY_YEAR_EXCLUSIONS: dict[int, frozenset[tuple[int, int]]] = {
+    2020: frozenset({(7, 20), (8, 11), (10, 12)}),
+    2021: frozenset({(7, 19), (8, 11), (10, 11)}),
+}
+
+
 def is_jp_market_holiday(target_date: Any = None) -> bool:
     """Determine whether the specified date is a Japanese stock exchange holiday (JPX).
 
@@ -114,12 +129,15 @@ def is_jp_market_holiday(target_date: Any = None) -> bool:
     holidays.add((2, 11))  # 建国記念の日
     if year >= 2020:
         holidays.add((2, 23))  # 天皇誕生日
+    elif year <= 2018:
+        holidays.add((12, 23))  # 天皇誕生日 (旧日付)
     holidays.add((3, _vernal_equinox_day(year)))  # 春分の日
     holidays.add((4, 29))  # 昭和の日
     holidays.add((5, 3))  # 憲法記念日
     holidays.add((5, 4))  # みどりの日
     holidays.add((5, 5))  # こどもの日
-    holidays.add((8, 11))  # 山の日
+    if year >= 2016:
+        holidays.add((8, 11))  # 山の日 (2016年制定)
     holidays.add((9, _autumnal_equinox_day(year)))  # 秋分の日
     holidays.add((11, 3))  # 文化の日
     holidays.add((11, 23))  # 勤労感謝の日
@@ -129,6 +147,11 @@ def is_jp_market_holiday(target_date: Any = None) -> bool:
     holidays.add((7, _get_nth_weekday_of_month(year, 7, 0, 3)))  # 海の日: 7月第3月曜日
     holidays.add((9, _get_nth_weekday_of_month(year, 9, 0, 3)))  # 敬老の日: 9月第3月曜日
     holidays.add((10, _get_nth_weekday_of_month(year, 10, 0, 2)))  # スポーツの日: 10月第2月曜日
+
+    # Apply year-specific exceptions (imperial transition, Olympic year moves)
+    for excluded in _JP_HOLIDAY_YEAR_EXCLUSIONS.get(year, ()):
+        holidays.discard(excluded)
+    holidays.update(_JP_HOLIDAY_YEAR_OVERRIDES.get(year, ()))
 
     # Exact date check
     if (month, day) in holidays:
@@ -335,7 +358,11 @@ def _market_state_from_metadata(metadata):
                 )
                 regular_start = float(start_val)
                 regular_end = float(end_val)
-            except (TypeError, ValueError, OSError):
+            except (TypeError, ValueError, OSError, OverflowError):
+                # float() raises OverflowError for an out-of-range int
+                # (e.g. 10**400 from a malformed metadata payload): treat it as
+                # "no usable live state" so the caller falls back to the
+                # weekday/hours heuristic instead of failing the whole lookup.
                 return None
             if not (math.isfinite(regular_start) and math.isfinite(regular_end)):
                 return None

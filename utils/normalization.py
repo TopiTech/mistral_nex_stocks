@@ -4,6 +4,7 @@ import math
 import numbers
 import re
 import unicodedata
+from datetime import UTC
 from decimal import Decimal
 from typing import Any
 
@@ -248,9 +249,37 @@ def _fmt(v):
         num = float(v)
         if not math.isfinite(num):
             return None
-        return round(num, 2)
+        rounded = round(num, 2)
+        # IEEE-754 negative zero: round(-0.001, 2) is -0.0, which json.dumps
+        # emits as "-0.0" and the UI renders as "-0.00" for a flat value.
+        # Normalize to positive zero so the wire value has one spelling.
+        return 0.0 if rounded == 0 else rounded
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+def to_utc_epoch_ms(value: Any) -> float | None:
+    """Return epoch milliseconds for a datetime-like value with naive = UTC.
+
+    datetime.timestamp() interprets a naive value in the *server's local
+    timezone*, so the same daily bar (naive exchange date 2026-01-02T00:00Z)
+    produced 1767312000000 on a UTC host and 1767283200000 on a JST host.
+    Naive market dates carry no zone, so pin them to UTC for a deterministic,
+    host-independent x coordinate. Values without timestamp() (e.g. strings)
+    return None for the caller to handle.
+    """
+    ts_method = getattr(value, "timestamp", None)
+    if not callable(ts_method):
+        return None
+    try:
+        is_naive = getattr(value, "tzinfo", None) is None and callable(
+            getattr(value, "replace", None)
+        )
+        aware = value.replace(tzinfo=UTC) if is_naive else value
+        ms = float(aware.timestamp()) * 1000.0
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+    return ms if math.isfinite(ms) else None
 
 
 def _fmt_vol(v):

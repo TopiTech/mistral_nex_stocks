@@ -14,6 +14,13 @@
       this.els = elements || {};
       this._abortController = null;
       this._unsubState = null;
+      // In-flight AI comparison state captured by suspend() so a persisted
+      // bfcache restore can resume polling the SAME request_token (idempotent,
+      // no second paid LLM call) instead of silently dropping the analysis.
+      this._activeRequestToken = null;
+      this._resumeRequestToken = null;
+      this._suspendedAiToken = null;
+      this._suspendedAiSymbols = null;
 
       this.bindEvents();
       this.bindState();
@@ -65,6 +72,10 @@
         this._abortController.abort();
         this._abortController = null;
       }
+      this._activeRequestToken = null;
+      this._resumeRequestToken = null;
+      this._suspendedAiToken = null;
+      this._suspendedAiSymbols = null;
       if (this.els.aiResultContainer) {
         this.els.aiResultContainer.textContent = "";
         this.els.aiResultContainer.classList?.add("hidden");
@@ -94,8 +105,14 @@
     suspend() {
       const hadInFlightAi = Boolean(this._abortController);
       if (this._abortController) {
+        const connected = this.state?.state?.connectedSymbols;
+        this._suspendedAiToken = this._activeRequestToken;
+        this._suspendedAiSymbols = Array.isArray(connected)
+          ? connected.slice()
+          : null;
         this._abortController.abort();
         this._abortController = null;
+        this._activeRequestToken = null;
       }
       if (hadInFlightAi) {
         if (this.els.aiCompareBtn) {
@@ -116,7 +133,29 @@
       }
     }
 
+    resume() {
+      const token = this._suspendedAiToken;
+      const symbols = this._suspendedAiSymbols;
+      this._suspendedAiToken = null;
+      this._suspendedAiSymbols = null;
+      if (!token || !Array.isArray(symbols)) return;
+      if (this._abortController) return;
+      const current = this.state?.state?.connectedSymbols || [];
+      if (
+        current.length !== symbols.length ||
+        symbols.some((sym, idx) => current[idx] !== sym)
+      ) {
+        return;
+      }
+      this._resumeRequestToken = token;
+      this.runAiComparison();
+    }
+
     destroy() {
+      this._activeRequestToken = null;
+      this._resumeRequestToken = null;
+      this._suspendedAiToken = null;
+      this._suspendedAiSymbols = null;
       if (typeof this._unsubState === "function") {
         this._unsubState();
         this._unsubState = null;
@@ -457,6 +496,8 @@
     }
 
     async runAiComparison() {
+      const resumeToken = this._resumeRequestToken;
+      this._resumeRequestToken = null;
       const symbols = this.state.state.connectedSymbols;
       const stockObjs = (symbols || [])
         .map((s) => this.state.state.stocks?.get?.(s))
@@ -526,13 +567,15 @@
             "比較対象銘柄の市場を特定できません。銘柄リストを更新して再試行してください。",
           );
         }
+        const requestToken = resumeToken || global.createRequestToken();
+        this._activeRequestToken = requestToken;
         const payload = {
           symbol: primaryStock.symbol,
           market: primaryStock.market,
           message: prompt,
           // M-5: delegate to the single createRequestToken system; it throws
           // rather than fabricating a predictable Math.random()-based token.
-          request_token: global.createRequestToken(),
+          request_token: requestToken,
         };
 
         let data = null;
@@ -644,6 +687,7 @@
       } finally {
         if (abortController === this._abortController) {
           this._abortController = null;
+          this._activeRequestToken = null;
           if (aiCompareBtn) {
             const currentSymbols = this.state?.state?.connectedSymbols || [];
             const stocksMap = this.state?.state?.stocks;

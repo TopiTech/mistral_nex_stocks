@@ -1312,37 +1312,37 @@ function connectSSE(overrideMode) {
   openSseWithTicket();
 }
 
+function _sseStockList(value) {
+  return Array.isArray(value) ? value : [];
+}
+
 function _prepareSseIncomingStocks(rawStocks, { isDiff, isInitialSnapshot }) {
-  const stocks = rawStocks || {};
+  const stocks =
+    rawStocks && typeof rawStocks === "object" && !Array.isArray(rawStocks)
+      ? rawStocks
+      : {};
   const removedEntries = [];
   if (isDiff) {
     ["us", "jp", "idx"].forEach((market) => {
-      (stocks[market] || []).forEach((s) => {
+      _sseStockList(stocks[market]).forEach((s) => {
         if (s && s._removed && s.symbol) {
           removedEntries.push({ market, symbol: s.symbol });
         }
       });
     });
   }
-  const incomingData = {
-    us: (stocks.us || []).map((s) => ({
+  // Copy only markets that actually arrive as arrays: a malformed frame must
+  // not throw (which would drop the whole event) and a missing market must
+  // keep the existing list instead of being replaced with [].
+  const incomingData = {};
+  ["us", "jp", "idx"].forEach((market) => {
+    if (!Array.isArray(stocks[market])) return;
+    incomingData[market] = stocks[market].map((s) => ({
       ...s,
-      market: "us",
-      __live_update: !isInitialSnapshot,
-    })),
-    jp: (stocks.jp || []).map((s) => ({
-      ...s,
-      market: "jp",
-      __live_update: !isInitialSnapshot,
-    })),
-  };
-  if (stocks.idx) {
-    incomingData.idx = stocks.idx.map((s) => ({
-      ...s,
-      market: "idx",
+      market,
       __live_update: !isInitialSnapshot,
     }));
-  }
+  });
   return { incomingData, removedEntries };
 }
 
@@ -1541,9 +1541,13 @@ async function loadIndicesLoop() {
   stopLoadIndicesLoop();
   const fetchIndices = async () => {
     if (typeof document !== "undefined" && document.hidden) return;
-    if (loadIndicesLoop._abortController) {
-      loadIndicesLoop._abortController.abort();
-    }
+    // FE-01 contract (same as startSseFallbackPolling): skip the tick while the
+    // previous /api/indices request is still in flight instead of aborting it.
+    // Aborting cancelled a response slower than the 30s interval and the
+    // already-advanced generation silently discarded it, so the index bar and
+    // FX rate never updated while the server stayed slow. stopLoadIndicesLoop()
+    // still aborts on teardown / generation invalidation.
+    if (loadIndicesLoop._abortController) return;
     const controller =
       typeof AbortController === "function" ? new AbortController() : null;
     loadIndicesLoop._abortController = controller;
@@ -2464,7 +2468,15 @@ async function addStock(symbol, name, market) {
         searchInput.dispatchEvent(new CustomEvent("searchresultschange"));
       }
     }
-    await fetchInitialStocks();
+    // The add already succeeded and was announced above. A failure of the
+    // follow-up list refresh must not fall into the add-error handler and tell
+    // the user the symbol was not added.
+    try {
+      await fetchInitialStocks();
+    } catch (refreshErr) {
+      $logger.warn("Add stock succeeded but list refresh failed:", refreshErr);
+      showToast("⚠️ 追加は完了しましたが一覧の更新に失敗しました", "#ffd166");
+    }
   } catch (e) {
     $logger.error("Add stock error:", e);
     if (e?.type !== APIErrorType.ABORTED) {

@@ -545,7 +545,7 @@ class YFinanceProvider(BaseStockProvider):
                     market_time_sec = float(ts_attr())  # type: ignore[arg-type, operator]
                 elif ts_attr is not None:
                     market_time_sec = float(ts_attr)
-            except (AttributeError, TypeError, ValueError):
+            except (AttributeError, TypeError, ValueError, OverflowError):
                 market_time_sec = None
 
             price_value = _finite_float(price)

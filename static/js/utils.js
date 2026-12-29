@@ -221,6 +221,9 @@ function setButtonLoading(btn, loadingText) {
   // (2回目の呼出でスピナーテキストを original として上書きするのを防ぐ)。
   if (!("originalText" in btn.dataset)) {
     btn.dataset.originalText = btn.textContent || "";
+    // textContent で消すとアイコン span 等の子ノードが失われるため、実ノード
+    // を保持して resetButton でそのまま復元する(例: newsRefreshBtn の更新アイコン)。
+    btn._originalChildNodes = Array.from(btn.childNodes || []);
   }
   btn.disabled = true;
   btn.textContent = "";
@@ -234,7 +237,21 @@ function setButtonLoading(btn, loadingText) {
 function resetButton(btn) {
   if (!btn) return;
   btn.disabled = false;
-  btn.textContent = btn.dataset.originalText || "";
+  if (
+    Array.isArray(btn._originalChildNodes) &&
+    typeof btn.replaceChildren === "function"
+  ) {
+    const originalNodes = btn._originalChildNodes;
+    btn._originalChildNodes = null;
+    btn.replaceChildren(...originalNodes);
+    delete btn.dataset.originalText;
+    return;
+  }
+  // setButtonLoading を通っていないボタンは既存ラベルを消さない。
+  if ("originalText" in btn.dataset) {
+    btn.textContent = btn.dataset.originalText || "";
+    delete btn.dataset.originalText;
+  }
 }
 
 /* --- Modal & Drawer Scroll Lock Helpers --- */
@@ -1019,11 +1036,24 @@ function fetchWithTimeout(
  * @param {number} [timeoutMs]
  * @returns {Promise<any>}
  */
-async function readJsonWithTimeout(
+/**
+ * Read a response body under a bounded wait and release the stream on timeout.
+ *
+ * fetchWithTimeout stops its timer when the headers arrive (so streaming
+ * bodies are not cut off), which left ordinary JSON responses able to wait
+ * forever on a stalled body. This bounds that phase and cancels the body so
+ * the connection is not leaked.
+ * @param {Response} response
+ * @param {(response: Response) => Promise<any>} read
+ * @param {number} [timeoutMs]
+ * @returns {Promise<any>}
+ */
+async function readResponseBodyWithTimeout(
   response,
+  read,
   timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
 ) {
-  if (!timeoutMs || timeoutMs <= 0) return response.json();
+  if (!timeoutMs || timeoutMs <= 0) return read(response);
   let timeoutId;
   const timeoutPromise = new Promise((_, reject) => {
     timeoutId = setTimeout(() => {
@@ -1035,7 +1065,7 @@ async function readJsonWithTimeout(
     }, timeoutMs);
   });
   try {
-    return await Promise.race([response.json(), timeoutPromise]);
+    return await Promise.race([read(response), timeoutPromise]);
   } catch (error) {
     if (error?.name === "TimeoutError") {
       try {
@@ -1048,6 +1078,42 @@ async function readJsonWithTimeout(
   } finally {
     clearTimeout(timeoutId);
   }
+}
+
+function readJsonWithTimeout(response, timeoutMs = DEFAULT_FETCH_TIMEOUT_MS) {
+  return readResponseBodyWithTimeout(response, (res) => res.json(), timeoutMs);
+}
+
+function readTextWithTimeout(response, timeoutMs = DEFAULT_FETCH_TIMEOUT_MS) {
+  return readResponseBodyWithTimeout(response, (res) => res.text(), timeoutMs);
+}
+
+/**
+ * Bind json()/text() readers of a csrfFetch response to the same timeout as
+ * the request, so callers that read a Response directly (settings, setup,
+ * AI portfolio, screener, etc.) cannot hang forever on a stalled body.
+ * @param {Response} response
+ * @param {number} timeoutMs
+ * @returns {Response}
+ */
+function _bindResponseBodyTimeout(response, timeoutMs) {
+  if (!response || typeof response !== "object") return response;
+  if (!timeoutMs || timeoutMs <= 0) return response;
+  for (const method of ["json", "text"]) {
+    const original = response[method];
+    if (typeof original !== "function") continue;
+    const bound = original.bind(response);
+    try {
+      Object.defineProperty(response, method, {
+        configurable: true,
+        value: () =>
+          readResponseBodyWithTimeout(response, () => bound(), timeoutMs),
+      });
+    } catch {
+      // Non-extensible Response objects keep their native reader.
+    }
+  }
+  return response;
 }
 
 /** Read the CSRF token from the <meta name="csrf-token"> tag. */
@@ -1284,7 +1350,7 @@ async function csrfFetch(url, options = {}) {
       response = await fetchWithTimeout(url, opts, timeoutMs);
     }
   }
-  return response;
+  return _bindResponseBodyTimeout(response, timeoutMs);
 }
 
 // #region Global Error Handler (window.onerror + unhandledrejection)

@@ -10,6 +10,7 @@ import stat
 import subprocess  # nosec B404
 import sys
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from logging.handlers import RotatingFileHandler
@@ -35,6 +36,35 @@ try:
 except OSError:
     pass
 LOG = _STATE_DIR / "backend.log"
+# Keep references to detached backend processes so Popen.__del__ does not warn
+# while they run, and reap them in daemon threads (POSIX zombies otherwise).
+_DETACHED_BACKEND_PROCS: list[subprocess.Popen[Any]] = []
+
+
+def _track_detached_backend_process(proc: subprocess.Popen[Any]) -> None:
+    """Register *proc* for background reaping without faking its returncode."""
+    _DETACHED_BACKEND_PROCS.append(proc)
+    wait = getattr(proc, "wait", None)
+    if not callable(wait):
+        return
+
+    def _reap() -> None:
+        try:
+            if os.name == "posix" and getattr(proc, "returncode", None) is not None:
+                # The healthy-start path records returncode=0 as a compatibility
+                # marker; Popen.wait() would return immediately without reaping.
+                os.waitpid(proc.pid, 0)
+            else:
+                wait()
+        except Exception:
+            pass
+        finally:
+            try:
+                _DETACHED_BACKEND_PROCS.remove(proc)
+            except ValueError:
+                pass
+
+    threading.Thread(target=_reap, name="mns-backend-reaper", daemon=True).start()
 PID_FILE = _STATE_DIR / ".backend.pid"
 _LEGACY_PID_FILE = ROOT / ".backend.pid"
 STARTUP_LOCK_FILE = _STATE_DIR / ".backend.start.lock"
@@ -765,6 +795,8 @@ def _start(extension_id=None):
             proc = subprocess.Popen([python_exe, str(APP)], **kwargs)  # pylint: disable=consider-using-with
         else:
             raise
+
+    _track_detached_backend_process(proc)
 
     tmp_pid = PID_FILE.with_suffix(".tmp")
     try:

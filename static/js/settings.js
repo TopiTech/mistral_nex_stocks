@@ -458,7 +458,10 @@ async function executeDeleteStock(market, symbol) {
         // storage blocked — nothing else to clean on this page
       }
     }
-    loadStocks();
+    // Await the list refresh so deletingStockKeys protects the still-visible
+    // row until the row is actually removed (otherwise a second click on the
+    // restored delete button could POST again before the refresh lands).
+    await loadStocks();
     showToast(`✓ ${symbol} を削除しました`, "#10b981");
   } catch (e) {
     logger.error(e);
@@ -1464,12 +1467,46 @@ document.addEventListener("DOMContentLoaded", () => {
           if (alphaInput && data.has_alphavantage_api_key) {
             alphaInput.placeholder = "設定済み (変更する場合のみ入力)";
           }
+        } else if (data) {
+          throw new Error(
+            data.details?.reason ||
+              data.error ||
+              "認証設定の読み込みに失敗しました",
+          );
         }
       })
       .catch((err) => {
-        if (err?.name !== "AbortError") {
-          logger.error("Failed to load credentials state:", err);
+        if (err?.name === "AbortError") return;
+        logger.error("Failed to load credentials state:", err);
+        if (
+          initialCredsCtrl.signal.aborted ||
+          initialCredsGen !== credentialsStateGeneration
+        ) {
+          return;
         }
+        // Do not leave the model grid stuck on "読み込み中..." with no way to
+        // recover. Keep an already rendered model list intact.
+        if (
+          !modelGrid ||
+          modelGrid.querySelector('input[name="mistralModel"]')
+        ) {
+          return;
+        }
+        modelGrid.textContent = "";
+        const errorBox = document.createElement("div");
+        errorBox.className = "model-loading";
+        errorBox.setAttribute("role", "alert");
+        errorBox.textContent = "認証設定の読み込みに失敗しました。";
+        const retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = "retry-btn";
+        retryBtn.textContent = "再試行";
+        retryBtn.addEventListener("click", () => {
+          window.location.reload();
+        });
+        errorBox.appendChild(document.createTextNode(" "));
+        errorBox.appendChild(retryBtn);
+        modelGrid.appendChild(errorBox);
       });
 
     // Save prompt

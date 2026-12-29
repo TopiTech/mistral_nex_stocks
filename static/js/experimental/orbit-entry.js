@@ -919,6 +919,7 @@ document.addEventListener("DOMContentLoaded", () => {
     renderer.start?.();
     temporalController.resume?.();
     aiDiveController.resume?.();
+    constellationController.resume?.();
     const hasExisting = (state.state.stockList || []).length > 0;
     loadObservatoryData(0, null, { silent: hasExisting });
   });

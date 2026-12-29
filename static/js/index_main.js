@@ -1426,9 +1426,14 @@ function checkAlerts(stock, oldPrice) {
   // MA Cross Check
   if (cfg.maCross) {
     const history = stock.chart_data;
-    if (history && history.length > 0) {
-      const ma5 = history[history.length - 1].ma5;
-      if (ma5) {
+    if (Array.isArray(history) && history.length > 0) {
+      // chart_data entries may be numbers or malformed (see stockRenderHash /
+      // drawSparkline which guard "typeof point === number"). Reading .ma5
+      // from a null entry threw and aborted the whole SSE update pass.
+      const lastPoint = history[history.length - 1];
+      const ma5 =
+        lastPoint && typeof lastPoint === "object" ? lastPoint.ma5 : undefined;
+      if (typeof ma5 === "number" && Number.isFinite(ma5) && ma5 > 0) {
         if (oldPrice < ma5 && currentPrice >= ma5) {
           if (!cfg.triggeredMaCrossUp) {
             const msg = `5日移動平均線を上抜けました！`;

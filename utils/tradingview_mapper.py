@@ -328,7 +328,7 @@ def resolve_exchange_prefix(exchange: str | None) -> str | None:
 
 def register_ticker_exchange(ticker: str, exchange: str | None) -> None:
     """Register or cache a resolved exchange prefix for a given ticker."""
-    if not ticker:
+    if not isinstance(ticker, str) or not ticker.strip():
         return
     prefix = resolve_exchange_prefix(exchange)
     if prefix:
@@ -353,7 +353,7 @@ def is_ticker_exchange_cached(ticker: str) -> bool:
     Lets callers (e.g. stock_provider exchange extraction) skip network-backed
     lookups once the mapping is known, avoiding repeat yfinance requests.
     """
-    if not ticker:
+    if not isinstance(ticker, str) or not ticker.strip():
         return False
     clean_ticker = ticker.strip().upper()
     with _CACHE_LOCK:
@@ -365,7 +365,7 @@ def get_ticker_exchange(ticker: str) -> str | None:
 
     Cache-only lookup: never performs network I/O.
     """
-    if not ticker:
+    if not isinstance(ticker, str) or not ticker.strip():
         return None
     clean_ticker = ticker.strip().upper()
     with _CACHE_LOCK:
@@ -448,7 +448,10 @@ def get_tradingview_symbol_meta(
     ticker: str, exchange: str | None = None
 ) -> tuple[str, bool, str | None]:
     """Convert ticker to TradingView symbol, returning (tv_symbol, is_fallback, resolved_prefix)."""
-    if not ticker:
+    # Callers pass symbols loaded from cache/JSON rows, which are data rather
+    # than validated code: a non-string symbol must degrade to "no symbol"
+    # instead of raising AttributeError from .strip().
+    if not isinstance(ticker, str) or not ticker.strip():
         return ("", False, None)
 
     ticker_clean = ticker.strip().upper()
@@ -523,7 +526,7 @@ def get_internal_symbol_from_tv_symbol(tv_symbol: str) -> str:
         - "FOREXCOM:SPXUSD" -> "^GSPC"
         - "INDEX:NKY" -> "^N225"
     """
-    if not tv_symbol:
+    if not isinstance(tv_symbol, str) or not tv_symbol.strip():
         return ""
     clean = tv_symbol.strip().upper()
     if clean in REVERSE_INDEX_MAP:
@@ -611,9 +614,10 @@ def get_tradingview_ticker_tape_symbols(
         for item in stocks:
             if len(results) >= limit:
                 break
-            symbol = item.get("symbol") or item.get("ticker", "")
-            name = item.get("name") or symbol
-            if not symbol:
+            symbol = item.get("symbol") or item.get("ticker") or ""
+            raw_name = item.get("name")
+            name = raw_name if isinstance(raw_name, str) and raw_name else symbol
+            if not isinstance(symbol, str) or not symbol.strip():
                 continue
             # Skip Japanese TSE equity tickers (.T / TSE:XXXX) to prevent invalid symbol errors in embed widget
             if symbol.strip().upper().endswith(".T"):

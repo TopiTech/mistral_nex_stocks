@@ -45,9 +45,10 @@ def _parse_datetime_to_utc(value):
     except (ValueError, TypeError):
         pass
 
-    # ISO 8601 variants
+    # ISO 8601 variants. RFC 3339 permits a lowercase "z" UTC designator as
+    # well as "Z"; without this the same instant parsed only in uppercase.
     try:
-        if text.endswith("Z"):
+        if text.endswith(("Z", "z")):
             text = text[:-1] + "+00:00"
         parsed = datetime.fromisoformat(text)
         if parsed.tzinfo is None:

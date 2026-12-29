@@ -21,6 +21,7 @@ from utils.normalization import (
     is_bool_like,
     is_valid_symbol,
     market_symbol_mismatch,
+    normalize_symbol,
     normalize_symbol_for_market,
 )
 
@@ -45,7 +46,11 @@ class AIPortfolioItemSchema(BaseModel):
     @field_validator("symbol")
     @classmethod
     def validate_symbol(cls, value: str) -> str:
-        symbol = value.strip().upper()
+        # normalize_symbol applies the NFKC + upper-case transform that
+        # is_valid_symbol validates against; strip().upper() alone let a
+        # fullwidth input such as "ＡＡＰＬ" pass validation yet be stored
+        # un-normalized (unquotable and unable to match its own holdings).
+        symbol = normalize_symbol(value)
         if not is_valid_symbol(symbol):
             raise ValueError("invalid stock symbol")
         return symbol
@@ -247,7 +252,7 @@ class AIPortfolioCopyToMyItem(BaseModel):
     @field_validator("symbol")
     @classmethod
     def validate_symbol_format(cls, v: str) -> str:
-        s = v.strip().upper()
+        s = normalize_symbol(v)
         if not s:
             raise ValueError("Symbol cannot be empty")
         return s

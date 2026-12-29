@@ -18,6 +18,13 @@
   let savedAiPortfoliosError = "";
   let savedAiPortfoliosRequestGeneration = 0;
   let savedAiPortfoliosAbortController = null;
+  // Action to replay after a persisted bfcache resume. pagehide aborts the
+  // active generate/rebalance request (so nothing keeps running while frozen),
+  // and without remembering what was interrupted the restored page shows an
+  // empty panel with no request in flight.
+  let activeAiPortfolioResume = null;
+  let suspendedAiPortfolioResume = null;
+  let suspendedSavedAiPortfoliosReload = false;
   const deletingSavedAiPortfolioIds = new Set();
   const AI_PORTFOLIO_PRESET_IDS = new Set(["tech", "dividend", "balanced"]);
 
@@ -237,7 +244,8 @@
 
     if (rebalanceBtn) {
       rebalanceBtn.addEventListener("click", () => {
-        if (!currentAiPortfolio) return;
+        if (!currentAiPortfolio || rebalanceBtn.disabled || isLoadingPortfolio)
+          return;
         // 保存済み選択時に activeAiPreset は "custom" になるが、これはUI状態
         // トークンであってテーマ名ではない。テーマ不明時は既定テーマへ落とす。
         const theme =
@@ -580,6 +588,7 @@
 
   function cancelAiPortfolioRequest() {
     aiPortfolioRequestGeneration += 1;
+    activeAiPortfolioResume = null;
     if (aiPortfolioAbortController) aiPortfolioAbortController.abort();
     aiPortfolioAbortController = null;
     // The aborted request's finally() sees a stale generation and refuses to
@@ -628,6 +637,10 @@
 
   async function loadAiPortfolio(presetOrTheme) {
     const { requestGeneration, abortController } = beginAiPortfolioRequest();
+    const resumeAction = () => {
+      void loadAiPortfolio(presetOrTheme);
+    };
+    activeAiPortfolioResume = resumeAction;
     showLoadingState(true);
     try {
       // One operation token for the initial request and every poll. The server
@@ -783,6 +796,9 @@
       showAiPortfolioFailure(errorMsg);
     } finally {
       if (isCurrentAiPortfolioRequest(requestGeneration)) {
+        if (activeAiPortfolioResume === resumeAction) {
+          activeAiPortfolioResume = null;
+        }
         showLoadingState(false);
         if (aiPortfolioAbortController === abortController) {
           aiPortfolioAbortController = null;
@@ -793,6 +809,10 @@
 
   async function rebalanceAiPortfolio(theme) {
     const { requestGeneration, abortController } = beginAiPortfolioRequest();
+    const resumeAction = () => {
+      void rebalanceAiPortfolio(theme);
+    };
+    activeAiPortfolioResume = resumeAction;
     showLoadingState(true);
     try {
       // Same contract as generate: one token identifies this rebalance operation
@@ -940,6 +960,9 @@
       showAiPortfolioFailure(errorMsg);
     } finally {
       if (isCurrentAiPortfolioRequest(requestGeneration)) {
+        if (activeAiPortfolioResume === resumeAction) {
+          activeAiPortfolioResume = null;
+        }
         showLoadingState(false);
         if (aiPortfolioAbortController === abortController) {
           aiPortfolioAbortController = null;
@@ -976,6 +999,10 @@
                 String(currentAiPortfolio?.id ?? "") === expectedId));
           if (stillSamePortfolio) {
             currentAiPortfolio = data.portfolio;
+            // The saved response carries the id/title the pre-save object
+            // lacked: repaint cards/KPIs and the saved-list active marker.
+            renderAiPortfolio(currentAiPortfolio);
+            renderSavedAiPortfolios();
           }
         }
         if (typeof showToast === "function") {
@@ -1588,11 +1615,18 @@
       // (FE-08, 2026-11-08 review) the top-level copy button guards against
       // double submits but this per-card one did not: a double click queued
       // two POSTs and the second overwrote the first's target/weight.
+      // Share the in-flight flag with the toolbar button so two cards (or a
+      // card + toolbar) cannot POST copy-to-my concurrently.
       addBtn.addEventListener("click", () => {
         if (addBtn.disabled) return;
+        if (isCopyingPortfolio) return;
+        isCopyingPortfolio = true;
         addBtn.disabled = true;
+        syncActionButtonStates();
         void copyAiPortfolioToMy([item]).finally(() => {
+          isCopyingPortfolio = false;
           addBtn.disabled = false;
+          syncActionButtonStates();
         });
       });
 
@@ -2008,8 +2042,12 @@
       destroyAiPortfolioCharts();
     });
     window.addEventListener("pagehide", (event) => {
+      const persisted = Boolean(event?.persisted);
+      suspendedAiPortfolioResume =
+        persisted && isLoadingPortfolio ? activeAiPortfolioResume : null;
+      suspendedSavedAiPortfoliosReload = persisted && savedAiPortfoliosLoading;
       cleanupAiPortfolioResources();
-      if (!event?.persisted) {
+      if (!persisted) {
         destroyAiPortfolioCharts();
       }
     });
@@ -2018,8 +2056,30 @@
       savedAiPortfoliosLoading = false;
       showLoadingState(false);
       renderSavedAiPortfolios();
-      if (!savedAiPortfoliosLoaded) {
+      if (!savedAiPortfoliosLoaded || suspendedSavedAiPortfoliosReload) {
+        suspendedSavedAiPortfoliosReload = false;
         void loadSavedAiPortfolios();
+      }
+      const resume = suspendedAiPortfolioResume;
+      suspendedAiPortfolioResume = null;
+      if (resume) {
+        resume();
+        return;
+      }
+      if (currentAiPortfolio) {
+        const container = document.getElementById("ai-portfolio-stocks");
+        if (container && container.childNodes.length === 0) {
+          renderAiPortfolio(currentAiPortfolio);
+        }
+        return;
+      }
+      const aiView = document.getElementById("ai-portfolio-view");
+      if (
+        aiView &&
+        !aiView.classList.contains("hidden") &&
+        AI_PORTFOLIO_PRESET_IDS.has(activeAiPreset)
+      ) {
+        void loadAiPortfolio(activeAiPreset);
       }
     });
   }

@@ -307,7 +307,14 @@ class StateManager {
     if (!Array.isArray(list)) return false;
     const idx = list.findIndex((s) => s && s.symbol === symbol);
     if (idx === -1) return false;
-    const prevStocks = this._stocks;
+    // Capture a true pre-mutation snapshot for subscribers. The previous code
+    // passed this._stocks as oldValue, but list is this._stocks[market] and
+    // was mutated in place, so newValue === oldValue and listeners that diff
+    // old/new saw "no change".
+    const prevStocks = {
+      ...this._stocks,
+      [market]: list.slice(),
+    };
     list[idx] = updated;
     _invalidateStockKeyIndex();
     this._notify("stocks", this._stocks, prevStocks);

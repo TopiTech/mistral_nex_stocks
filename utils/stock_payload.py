@@ -32,6 +32,7 @@ from utils.normalization import (
     is_bool_like,
     normalize_history_candle,
     normalize_history_frame,
+    to_utc_epoch_ms,
 )
 from utils.text_utils import _sanitize_error_message
 
@@ -593,7 +594,12 @@ def _finite_or_none(value, *, allow_negative=True, decimals=None):
         return None
     if not allow_negative and num <= 0:
         return None
-    return round(num, decimals) if decimals is not None else num
+    if decimals is None:
+        return num
+    rounded = round(num, decimals)
+    # Same negative-zero normalization as utils.normalization._fmt: a tiny
+    # negative value rounded to 0 must not serialize as "-0.0".
+    return 0.0 if rounded == 0 else rounded
 
 
 def _build_chart_ohlc_data(df, chart_data_limit=100, ohlc_data_limit=365):
@@ -626,7 +632,12 @@ def _build_chart_ohlc_data(df, chart_data_limit=100, ohlc_data_limit=365):
         dt = rd.get(date_col)
         if dt is None or pd.isna(dt):
             continue
-        ts_ms: float | str = dt.timestamp() * 1000 if hasattr(dt, "timestamp") else str(dt)
+        # Naive timestamps are exchange dates (no zone): pin them to UTC so the
+        # epoch-ms x value does not shift with the server's local timezone.
+        # A timestamp() failure (e.g. out-of-range date) degrades to str like
+        # any other non-numeric timestamp and is dropped below.
+        epoch_ms = to_utc_epoch_ms(dt)
+        ts_ms: float | str = epoch_ms if epoch_ms is not None else str(dt)
         c_val = _finite_or_none(rd.get("Close"))
 
         try:

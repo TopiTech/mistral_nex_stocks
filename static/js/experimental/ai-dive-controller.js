@@ -203,10 +203,7 @@
             ? "🔄 AI分析を再実行"
             : "✨ AI深層分析を開始";
         }
-        if (
-          !this._hasAnalysisResult &&
-          this.els.tier4Container?.querySelector(".ai-loading-box")
-        ) {
+        if (this.els.tier4Container?.querySelector(".ai-loading-box")) {
           this.resetTier4Ai();
         }
       }
@@ -681,6 +678,7 @@
       }
 
       if (container) {
+        this._hasAnalysisResult = false;
         container.textContent = "";
         const loadingDiv = document.createElement("div");
         loadingDiv.className = "ai-loading-box";

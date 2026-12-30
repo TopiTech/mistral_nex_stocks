@@ -360,7 +360,11 @@ class SBISecuritiesScraper(_BaseFallbackScraper):
         if not pts_match:
             self._record_fetch_failure(symbol, kind="pts")
             return None
-        idx = pts_match.start()
+        if pts_match.group(0).lower().startswith("class="):
+            gt = search_slice.find(">", pts_match.end())
+            idx = gt + 1 if gt >= 0 else pts_match.end()
+        else:
+            idx = pts_match.start()
         raw_window = re.sub(r"<[^>]+>", " ", search_slice[idx : idx + 600])
         time_match = re.search(r"\b(\d{1,2}:\d{2})\b", raw_window)
         pts_time = time_match.group(1) if time_match else ""

@@ -1048,6 +1048,17 @@ kbd {
     gap: 6px;
   }
 
+  .observatory-disclaimer {
+    position: static;
+  }
+
+  .observatory-disclaimer-panel {
+    top: calc(100% + 4px);
+    left: 12px;
+    right: 12px;
+    width: auto;
+  }
+
   .observatory-viewport {
     position: relative;
     top: auto;

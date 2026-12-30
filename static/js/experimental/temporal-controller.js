@@ -371,6 +371,25 @@
         return;
       }
 
+      if (attempt === 0) {
+        if (this.state && this.state.data) {
+          this.state.data.activeHistory = [];
+        }
+        if (typeof this.syncGranularityUI === "function") {
+          this.syncGranularityUI(period);
+        }
+        if (this.els?.timeSlider) {
+          this.els.timeSlider.disabled = true;
+        }
+        if (this.els?.timeDisplay) {
+          this.els.timeDisplay.textContent = "リアルタイム (最新)";
+        }
+        if (this.els?.timeBadge) {
+          this.els.timeBadge.textContent = "LIVE";
+          this.els.timeBadge.className = "time-badge live";
+        }
+      }
+
       const controller = new AbortController();
       this.inFlightRequests.set(cacheKey, controller);
 

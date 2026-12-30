@@ -1561,8 +1561,10 @@ function createStockCard(stock, marketContext) {
       detail.querySelector(".ai-section") ||
       document.querySelector("#drawerTabAiContent .ai-section");
     const listContainer = wrapper.closest(".stocks-list");
-    aiSection?.classList.add("show");
-    scheduleCompactLayoutAfterTransition(aiSection, listContainer);
+    if (!state.isAnalyzing) {
+      aiSection?.classList.add("show");
+      scheduleCompactLayoutAfterTransition(aiSection, listContainer);
+    }
     analyzeStock(this, wrapper);
   });
   setupBtn(".chat-toggle-btn", () => {

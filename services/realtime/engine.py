@@ -1171,14 +1171,20 @@ class RealtimeMarketEngine:
                 self.running = True
                 self._restart_pending = False
                 logger.info("Starting RealtimeMarketEngine producers...")
-                reg_tokens = getattr(self, "_registration_tokens", None)
-                scraper_syms = getattr(getattr(self, "yahoojp_scraper", None), "symbols", None)
-                if isinstance(reg_tokens, dict) and isinstance(scraper_syms, (set, list, tuple)):
-                    with self.store_lock:
-                        for sym in list(scraper_syms):
-                            reg_tokens.setdefault(("jp", sym), object())
                 created_executor: DaemonThreadPoolExecutor | None = None
                 try:
+                    reg_tokens = getattr(self, "_registration_tokens", None)
+                    scraper = getattr(self, "yahoojp_scraper", None)
+                    scraper_syms = getattr(scraper, "symbols", None)
+                    if isinstance(reg_tokens, dict) and isinstance(
+                        scraper_syms, (set, list, tuple)
+                    ):
+                        scraper_lock = getattr(scraper, "lock", None)
+                        with scraper_lock if scraper_lock is not None else nullcontext():
+                            scraper_syms_snapshot = list(scraper_syms)
+                        with self.store_lock:
+                            for sym in scraper_syms_snapshot:
+                                reg_tokens.setdefault(("jp", sym), object())
                     if self._bg_executor is None or getattr(self._bg_executor, "_shutdown", True):
                         created_executor = DaemonThreadPoolExecutor(
                             max_workers=4, max_queue_size=64, thread_name_prefix="RealtimeBg"

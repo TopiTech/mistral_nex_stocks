@@ -883,6 +883,8 @@ def _is_mistral_tier_restriction_error(
     status_code: int = 0,
 ) -> bool:
     """Free Tierでのモデル制限やTier不一致エラー（403等）かどうかを判定。"""
+    if status_code in (401, 429) or status_code >= 500 or _is_mistral_capacity_error(err_payload):
+        return False
     if status_code == 403:
         return True
     if isinstance(err_payload, dict):

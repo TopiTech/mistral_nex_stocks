@@ -2063,10 +2063,27 @@ def stream_openai_chat(
                     yield _stream_error_event(err_msg, stream.status_code)
                     return
 
+                _stream_deadline = time.monotonic() + max(
+                    float(MISTRAL_API_TIMEOUT_SEC) * 3.0, 180.0
+                )
                 inline_splitter = (
                     _InlineThinkingStreamSplitter() if include_thinking is not None else None
                 )
                 for line_str in _iter_bounded_sse_lines(stream, _OPENAI_MAX_STREAM_BYTES):
+                    if time.monotonic() > _stream_deadline:
+                        stream_errored = True
+                        logger.warning(
+                            "OpenAI stream exceeded total duration deadline model=%s",
+                            model,
+                        )
+                        if circuit_probe_claimed:
+                            app_state.market.release_circuit_probe("openai_compatible")
+                            circuit_probe_claimed = False
+                        yield _stream_error_event(
+                            "ストリーム応答がタイムアウトしました。",
+                            504,
+                        )
+                        return
                     if line_str.startswith("data:"):
                         data_part = line_str.removeprefix("data:").strip()
                         if data_part == "[DONE]":

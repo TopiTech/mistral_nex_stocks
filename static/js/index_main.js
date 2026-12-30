@@ -579,6 +579,7 @@ async function loadPortfolioSnapshot() {
         "portfolio_value",
         "portfolio_pl",
       ];
+      const marketsWithNewRows = new Set();
       for (const market of ["us", "jp", "idx"]) {
         const snapRows = Array.isArray(data.stocks[market])
           ? data.stocks[market]
@@ -619,12 +620,18 @@ async function loadPortfolioSnapshot() {
             typeof row.symbol === "string" &&
             !knownSymbols.has(row.symbol)
           ) {
-            mergedByMarket[market].push(row);
+            mergedByMarket[market].push({ ...row, market });
             knownSymbols.add(row.symbol);
+            marketsWithNewRows.add(market);
           }
         }
       }
       state.updateStocks(mergedByMarket);
+      if (typeof renderStocks === "function") {
+        for (const market of marketsWithNewRows) {
+          renderStocks(market, state.stocks[market]);
+        }
+      }
     }
     if (document.querySelector(".tab.active")?.id === "tab-portfolio") {
       renderPortfolio();

@@ -468,6 +468,19 @@ const debouncedRenderPortfolio = (
     renderPortfolio();
   }, delay);
 };
+if (
+  typeof window !== "undefined" &&
+  typeof window.addEventListener === "function"
+) {
+  const _clearPortfolioRenderTimer = () => {
+    if (_portfolioRenderTimer !== null) {
+      clearTimeout(_portfolioRenderTimer);
+      _portfolioRenderTimer = null;
+    }
+  };
+  window.addEventListener("beforeunload", _clearPortfolioRenderTimer);
+  window.addEventListener("pagehide", _clearPortfolioRenderTimer);
+}
 
 function isReducedMotionPreferred() {
   return !!(

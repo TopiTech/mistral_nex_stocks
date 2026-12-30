@@ -2594,6 +2594,9 @@ def api_analyze_v2():
     if not finished:
         with analyze_fetch_lock:
             cached = analyze_result_cache.get(inflight_key)
+            stored_fp = analyze_result_fingerprints.get(inflight_key)
+            if cached is not None and stored_fp is not None and stored_fp != analyze_fingerprint:
+                cached = None
         if cached is not None:
             _cached_ts, cached_result, cached_err = cached
             if cached_err is not None:

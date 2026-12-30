@@ -350,6 +350,7 @@ async function bootstrapLegacyCredentials() {
       window.location.href = "/main";
       return;
     }
+    return;
   } catch (error) {
     console.warn("Failed to read backend credential state:", error);
   }

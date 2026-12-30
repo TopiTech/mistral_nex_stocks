@@ -796,7 +796,8 @@ def _start(extension_id=None):
         else:
             raise
 
-    _track_detached_backend_process(proc)
+    # Health probe below decides whether to track as detached.
+    # Avoid spawning a reaper thread before wait_for_backend_ready / returncode=0.
 
     tmp_pid = PID_FILE.with_suffix(".tmp")
     try:
@@ -823,6 +824,7 @@ def _start(extension_id=None):
     # probe so an instantly-healthy backend still reports ok without extra round trips.
     if wait_for_backend_ready(timeout_sec=2.0):
         proc.returncode = 0
+        _track_detached_backend_process(proc)
         return {
             "ok": True,
             "message": f"Backend started (pid={proc.pid})",
@@ -832,6 +834,7 @@ def _start(extension_id=None):
 
     if is_running(proc.pid):
         proc.returncode = 0
+        _track_detached_backend_process(proc)
         return {
             "ok": True,
             "message": (

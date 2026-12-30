@@ -30,6 +30,7 @@ _TAVILY_CIRCUIT_NAME = "tavily"
 _TAVILY_SHARED_DEADLINE: ContextVar[float | None] = ContextVar(
     "tavily_shared_deadline", default=None
 )
+_TAVILY_SINGLE_ATTEMPT: ContextVar[bool] = ContextVar("_tavily_single_attempt", default=False)
 
 
 class _StopBeforeSharedTavilyDeadline(stop_base):
@@ -228,9 +229,16 @@ def _tavily_request_retryable(exc: BaseException) -> bool:
     reraise=True,
     before_sleep=_log_tavily_retry,
 )
-def _tavily_client_search(client: Any, kwargs: dict[str, Any]) -> Any:
+def _tavily_client_search_retrying(client: Any, kwargs: dict[str, Any]) -> Any:
     """Tavily client.search with bounded retry for transient failures."""
     return client.search(**kwargs)
+
+
+def _tavily_client_search(client: Any, kwargs: dict[str, Any]) -> Any:
+    """Dispatch Tavily client.search with retry disabled during HALF_OPEN probes."""
+    if _TAVILY_SINGLE_ATTEMPT.get():
+        return client.search(**kwargs)
+    return _tavily_client_search_retrying(client, kwargs)
 
 
 def _get_tavily_client(api_key: str):
@@ -328,7 +336,11 @@ def tavily_search(
         if time_range:
             kwargs["time_range"] = time_range
 
-        response = _tavily_client_search(client, kwargs)
+        single_attempt_token = _TAVILY_SINGLE_ATTEMPT.set(circuit_probe_claimed)
+        try:
+            response = _tavily_client_search(client, kwargs)
+        finally:
+            _TAVILY_SINGLE_ATTEMPT.reset(single_attempt_token)
         _report_tavily_circuit(True)
         circuit_probe_claimed = False
         results = response.get("results", []) if isinstance(response, dict) else []

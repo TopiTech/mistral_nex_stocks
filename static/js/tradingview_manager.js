@@ -556,6 +556,42 @@
     },
 
     /**
+     * Synchronize manual or automatic US exchange overrides across the client map,
+     * global stock state, and any mounted card wrappers so reopening fullscreen
+     * preserves the selected exchange.
+     * @param {string} baseTicker
+     * @param {string} newSymbol
+     * @param {string} exchangePrefix
+     */
+    _syncStockExchangeState(baseTicker, newSymbol, exchangePrefix) {
+      KNOWN_US_STOCK_TV_MAP[baseTicker] = newSymbol;
+      if (window.state && window.state.stocks) {
+        const markets = ["us", "jp", "idx"];
+        for (const m of markets) {
+          const list = window.state.stocks[m];
+          if (!Array.isArray(list)) continue;
+          const st = list.find(
+            (s) => s && (s.symbol === baseTicker || s.ticker === baseTicker),
+          );
+          if (st) {
+            st.tv_symbol = newSymbol;
+            st.exchange = exchangePrefix;
+            break;
+          }
+        }
+      }
+      if (typeof document !== "undefined" && document.querySelectorAll) {
+        document.querySelectorAll(".stock-wrapper").forEach((wrapper) => {
+          const sd = wrapper && wrapper.__stockData;
+          if (sd && (sd.symbol === baseTicker || sd.ticker === baseTicker)) {
+            sd.tv_symbol = newSymbol;
+            sd.exchange = exchangePrefix;
+          }
+        });
+      }
+    },
+
+    /**
      * Check if a symbol or current chart is in fallback state.
      * @param {string} [symbol]
      * @returns {boolean}
@@ -857,7 +893,7 @@
         btn.style.color = isActive ? "#ffffff" : isDark ? "#d1d4dc" : "#131722";
         btn.onclick = () => {
           const newTvSym = `${exName}:${baseTicker}`;
-          KNOWN_US_STOCK_TV_MAP[baseTicker] = newTvSym;
+          this._syncStockExchangeState(baseTicker, newTvSym, exName);
           this.resetFallbackFlag(baseTicker);
           this.renderAdvancedChart(containerId, baseTicker, exName, {
             forceTvSymbol: newTvSym,
@@ -920,26 +956,8 @@
           `TradingView symbol fallback triggered for ${baseTicker} (${reason}). Switching to ${newSymbol}`,
         );
 
-        // Register in client-side map
-        KNOWN_US_STOCK_TV_MAP[baseTicker] = newSymbol;
-
-        // Update global state if the stock is tracked there (window.state.stocks
-        // is keyed by market). (R20: replaces the dead ``window.appState`` lookup.)
-        if (window.state && window.state.stocks) {
-          const markets = ["us", "jp", "idx"];
-          for (const m of markets) {
-            const list = window.state.stocks[m];
-            if (!Array.isArray(list)) continue;
-            const st = list.find(
-              (s) => s && (s.symbol === baseTicker || s.ticker === baseTicker),
-            );
-            if (st) {
-              st.tv_symbol = newSymbol;
-              st.exchange = targetPrefix;
-              break;
-            }
-          }
-        }
+        // Register in client-side map and sync tracked stock state / card wrappers
+        this._syncStockExchangeState(baseTicker, newSymbol, targetPrefix);
 
         // Re-render with the fallback exchange forced
         this.renderAdvancedChart(containerId, baseTicker, targetPrefix, {

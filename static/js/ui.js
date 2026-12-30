@@ -182,6 +182,17 @@ if (
       clearTimeout(aiDrawerOverlayForCleanup._aiFocusTimer);
       aiDrawerOverlayForCleanup._aiFocusTimer = null;
     }
+    try {
+      if (
+        typeof bulkAnalyzeStatusHideTimer !== "undefined" &&
+        bulkAnalyzeStatusHideTimer !== null
+      ) {
+        clearTimeout(bulkAnalyzeStatusHideTimer);
+        bulkAnalyzeStatusHideTimer = null;
+      }
+    } catch (_e) {
+      // ignore TDZ ReferenceError if evaluated before declaration
+    }
   }
   window.addEventListener("beforeunload", cleanupIntersectionObserver);
   window.addEventListener("pagehide", cleanupIntersectionObserver);
@@ -1721,6 +1732,8 @@ function _teardownStockWrapper(
   wrapper.__detailsReqController = null;
   wrapper.__aiTechnicalLinesController?.abort();
   wrapper.__aiTechnicalLinesController = null;
+  wrapper.__chatAbortController?.abort();
+  wrapper.__chatAbortController = null;
   wrapper.__pendingSparklineData = null;
   const priceEl = wrapper.querySelector?.(".compact-price");
   if (priceEl) {

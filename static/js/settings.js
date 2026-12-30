@@ -14,6 +14,8 @@ let stocksLoadAbortController = null;
 let stocksLoadGeneration = 0;
 let credentialsAbortController = null;
 let credentialsStateGeneration = 0;
+let verifyMistralAbortController = null;
+let verifyOpenAIAbortController = null;
 let _currentCredentialsData = null;
 // 移動操作の多重実行ガード: 連打で同一スワップが2回適用されるのを防ぐ。
 const stocksMoveInFlight = new Set();
@@ -239,8 +241,17 @@ async function moveStock(market, symbol, direction) {
   const moveKey = `${market}:${symbol}`;
   if (stocksMoveInFlight.has(moveKey)) return;
   stocksMoveInFlight.add(moveKey);
+  if (moveStock._abortController) {
+    moveStock._abortController.abort();
+  }
+  const moveController =
+    typeof AbortController === "function" ? new AbortController() : null;
+  moveStock._abortController = moveController;
   try {
-    const stocksObj = await fetchStocksForMarket(market);
+    const stocksObj = await fetchStocksForMarket(
+      market,
+      moveController ? { signal: moveController.signal } : {},
+    );
     // Read the order AFTER the await: two moves for different symbols can be
     // in flight concurrently, and a pre-await snapshot would make the second
     // save overwrite the first move with the same old order.
@@ -280,18 +291,26 @@ async function moveStock(market, symbol, direction) {
       false,
     );
   } catch (err) {
+    if (err?.name === "AbortError") {
+      return;
+    }
     logger.error("Move stock failed:", err);
     showSettingsMessage(
       err?.message || "銘柄の並び替えに必要なデータの取得に失敗しました",
       true,
     );
   } finally {
+    if (moveStock._abortController === moveController) {
+      moveStock._abortController = null;
+    }
     stocksMoveInFlight.delete(moveKey);
   }
 }
 
-async function fetchStocksForMarket(market) {
-  const { data } = await apiFetch("/api/stocks", {}, { showToast: false });
+async function fetchStocksForMarket(market, fetchOptions = {}) {
+  const { data } = await apiFetch("/api/stocks", fetchOptions, {
+    showToast: false,
+  });
   if (data?.fetching === true) {
     throw new Error("銘柄データを同期中です。完了後に再試行してください");
   }
@@ -1011,11 +1030,18 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       }
 
+      if (verifyMistralAbortController) {
+        verifyMistralAbortController.abort();
+      }
+      const verifyController =
+        typeof AbortController === "function" ? new AbortController() : null;
+      verifyMistralAbortController = verifyController;
       try {
         const res = await csrfFetch("/api/credentials/verify", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
+          ...(verifyController ? { signal: verifyController.signal } : {}),
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data?.ok) {
@@ -1056,10 +1082,16 @@ document.addEventListener("DOMContentLoaded", () => {
           }
         }
       } catch (err) {
+        if (err?.name === "AbortError") {
+          return;
+        }
         mistralVerifyStatus.className = "verify-status-msg error";
         mistralVerifyStatus.textContent = `✗ ${err.message}`;
         showToast(`APIキー検証失敗: ${err.message}`, "#ff7d7d");
       } finally {
+        if (verifyMistralAbortController === verifyController) {
+          verifyMistralAbortController = null;
+        }
         verifyMistralBtn.disabled = false;
         verifyMistralBtn.textContent = "接続テスト & モデル確認";
       }
@@ -1194,6 +1226,14 @@ document.addEventListener("DOMContentLoaded", () => {
 
   providerRadios.forEach((radio) => {
     radio.addEventListener("change", (e) => {
+      if (verifyMistralAbortController) {
+        verifyMistralAbortController.abort();
+        verifyMistralAbortController = null;
+      }
+      if (verifyOpenAIAbortController) {
+        verifyOpenAIAbortController.abort();
+        verifyOpenAIAbortController = null;
+      }
       syncProviderUI(e.target.value);
     });
   });
@@ -1293,11 +1333,18 @@ document.addEventListener("DOMContentLoaded", () => {
         openai_api_key: typedKey,
       };
 
+      if (verifyOpenAIAbortController) {
+        verifyOpenAIAbortController.abort();
+      }
+      const verifyController =
+        typeof AbortController === "function" ? new AbortController() : null;
+      verifyOpenAIAbortController = verifyController;
       try {
         const res = await csrfFetch("/api/credentials/verify", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
+          ...(verifyController ? { signal: verifyController.signal } : {}),
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data?.ok) {
@@ -1347,6 +1394,9 @@ document.addEventListener("DOMContentLoaded", () => {
           openaiDiscoveredModels.style.display = "none";
         }
       } catch (err) {
+        if (err?.name === "AbortError") {
+          return;
+        }
         if (openaiDiscoveredModels) {
           openaiDiscoveredModels.textContent = "";
           openaiDiscoveredModels.style.display = "none";
@@ -1355,6 +1405,9 @@ document.addEventListener("DOMContentLoaded", () => {
         openaiVerifyStatus.textContent = `✗ ${err.message}`;
         showToast(`接続テスト失敗: ${err.message}`, "#ff7d7d");
       } finally {
+        if (verifyOpenAIAbortController === verifyController) {
+          verifyOpenAIAbortController = null;
+        }
         verifyOpenAIBtn.disabled = false;
         verifyOpenAIBtn.textContent = "接続テスト & モデル取得";
       }
@@ -1870,6 +1923,18 @@ if (
     if (credentialsAbortController) {
       credentialsAbortController.abort();
       credentialsAbortController = null;
+    }
+    if (verifyMistralAbortController) {
+      verifyMistralAbortController.abort();
+      verifyMistralAbortController = null;
+    }
+    if (verifyOpenAIAbortController) {
+      verifyOpenAIAbortController.abort();
+      verifyOpenAIAbortController = null;
+    }
+    if (typeof moveStock === "function" && moveStock._abortController) {
+      moveStock._abortController.abort();
+      moveStock._abortController = null;
     }
     for (const timerId of _settingsStatusClearTimers.values()) {
       clearTimeout(timerId);

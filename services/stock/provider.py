@@ -1382,6 +1382,7 @@ class YFinanceProvider(BaseStockProvider):
                     logger.debug("Failed to cache fast_info for %s: %s", symbol, cache_exc)
                 return cleaned
         except (
+            YFException,
             ValueError,
             TypeError,
             KeyError,
@@ -1486,6 +1487,7 @@ class YFinanceProvider(BaseStockProvider):
 
             return sanitize_fundamental_dict(result)
         except (
+            YFException,
             ValueError,
             TypeError,
             KeyError,

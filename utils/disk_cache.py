@@ -991,6 +991,7 @@ class StockDiskCache:
                             exc,
                             int(_DEGRADED_RETRY_AFTER_SEC),
                         )
+                        break
                     except OSError as exc:
                         logger.debug("Disk cache field migration skipped for %s: %s", entry, exc)
                     finally:
@@ -1006,8 +1007,10 @@ class StockDiskCache:
                     exc,
                     int(_DEGRADED_RETRY_AFTER_SEC),
                 )
+                break
             except OSError as exc:
                 logger.warning("Disk cache field migration skipped (cache unavailable): %s", exc)
+                break
             if (idx + 1) % CHUNK == 0:
                 time.sleep(0.01)
         return migrated

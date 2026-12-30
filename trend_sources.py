@@ -1110,6 +1110,8 @@ def _dataframe_first_column_values(df, limit: int = 10) -> list[str]:
 
 
 def _trend_queries_for_keyword(keyword: str, market: str, limit: int = 5) -> list[str]:
+    if not _safe_text(keyword):
+        return []
     if TrendReq is None:
         return []
 
@@ -1259,7 +1261,7 @@ def collect_google_trends_keyword_items(
     keyword: str, market: str = "us", limit: int = 5
 ) -> list[dict]:
     """指定キーワードのGoogle Trends関連語を収集"""
-    if int(limit) <= 0:
+    if int(limit) <= 0 or not _safe_text(keyword):
         return []
     items: list[dict] = []
     for title in _trend_queries_for_keyword(keyword, market, limit=limit):
@@ -1756,9 +1758,10 @@ def collect_symbol_research_items(symbol: str, name: str, market: str = "us") ->
     tasks: list[Future[Any]] = []
     try:
         deadline = time.monotonic() + TREND_SOURCE_RESULT_TIMEOUT_SEC
-        _submit_trend_task(
-            tasks, collect_google_trends_keyword_items, name, market_key, 5, deadline=deadline
-        )
+        if _safe_text(name):
+            _submit_trend_task(
+                tasks, collect_google_trends_keyword_items, name, market_key, 5, deadline=deadline
+            )
         if symbol and symbol != name:
             _submit_trend_task(
                 tasks,

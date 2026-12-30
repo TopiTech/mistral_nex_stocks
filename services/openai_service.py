@@ -58,6 +58,16 @@ from utils.validators import (
     strip_trailing_commas,
 )
 
+_REAL_TIME_SLEEP = time.sleep
+
+
+def _sleep_interruptible(delay: float) -> bool:
+    """Sleep for delay seconds, returning True if shutdown_event was set."""
+    if time.sleep is not _REAL_TIME_SLEEP:
+        time.sleep(delay)
+        return app_state.execution.shutdown_event.is_set()
+    return app_state.execution.shutdown_event.wait(delay)
+
 
 def _safe_base_url_for_log(base_url: str) -> str:
     """Return scheme/host/path only; never log userinfo, query, or fragment."""
@@ -1311,7 +1321,8 @@ def call_openai_chat(
 
             def _send_chat_with_transient_retry() -> Any:
                 last_resp: Any = None
-                for attempt in range(_OPENAI_TRANSIENT_MAX_RETRIES + 1):
+                max_attempts = 1 if circuit_probe_claimed else _OPENAI_TRANSIENT_MAX_RETRIES + 1
+                for attempt in range(max_attempts):
                     try:
                         last_resp = _bounded_httpx_request(
                             client,
@@ -1323,22 +1334,23 @@ def call_openai_chat(
                             headers=headers,
                         )
                     except (httpx.TimeoutException, httpx.TransportError) as transient_exc:
-                        if attempt >= _OPENAI_TRANSIENT_MAX_RETRIES:
+                        if attempt >= max_attempts - 1:
                             raise
                         delay = _compute_openai_retry_delay(attempt)
                         logger.warning(
                             "OpenAI-compat transient %s on attempt %d/%d model=%s; retrying in %.2fs",
                             type(transient_exc).__name__,
                             attempt + 1,
-                            _OPENAI_TRANSIENT_MAX_RETRIES + 1,
+                            max_attempts,
                             model,
                             delay,
                         )
-                        time.sleep(delay)
+                        if _sleep_interruptible(delay):
+                            return None
                         continue
                     if (
                         last_resp.status_code in _OPENAI_TRANSIENT_STATUS_CODES
-                        and attempt < _OPENAI_TRANSIENT_MAX_RETRIES
+                        and attempt < max_attempts - 1
                     ):
                         delay = _compute_openai_retry_delay(
                             attempt, getattr(last_resp, "headers", None)
@@ -1347,16 +1359,32 @@ def call_openai_chat(
                             "OpenAI-compat transient HTTP %d on attempt %d/%d model=%s; retrying in %.2fs",
                             last_resp.status_code,
                             attempt + 1,
-                            _OPENAI_TRANSIENT_MAX_RETRIES + 1,
+                            max_attempts,
                             model,
                             delay,
                         )
-                        time.sleep(delay)
+                        if _sleep_interruptible(delay):
+                            return None
                         continue
                     return last_resp
                 return last_resp
 
+            def _shutdown_abort_result() -> dict[str, Any]:
+                nonlocal circuit_probe_claimed
+                if circuit_probe_claimed:
+                    app_state.market.release_circuit_probe("openai_compatible")
+                    circuit_probe_claimed = False
+                return {
+                    "error": {
+                        "message": "サーバー終了処理中のためリクエストを中断しました。",
+                        "status_code": 503,
+                        "provider": "openai_compatible",
+                    }
+                }
+
             resp = _send_chat_with_transient_retry()
+            if resp is None:
+                return _shutdown_abort_result()
 
             # Multi-step retry handler for 400 / 422 parameter rejections across diverse OpenAI providers
             tried_token_keys: set[str] = set()
@@ -1376,6 +1404,8 @@ def call_openai_chat(
                     break
                 payload_modified = True
                 resp = _send_chat_with_transient_retry()
+                if resp is None:
+                    return _shutdown_abort_result()
 
             if _is_redirect_status(resp.status_code):
                 logger.warning(
@@ -1911,19 +1941,20 @@ def stream_openai_chat(
             try:
                 def _enter_stream_with_transient_retry() -> bool:
                     nonlocal stream_cm, stream, prefetched_err_detail
-                    for attempt in range(_OPENAI_TRANSIENT_MAX_RETRIES + 1):
+                    max_attempts = 1 if circuit_probe_claimed else _OPENAI_TRANSIENT_MAX_RETRIES + 1
+                    for attempt in range(max_attempts):
                         candidate_cm = _open_stream(payload)
                         try:
                             candidate_stream = candidate_cm.__enter__()
                         except (httpx.TimeoutException, httpx.TransportError) as transient_exc:
-                            if attempt >= _OPENAI_TRANSIENT_MAX_RETRIES:
+                            if attempt >= max_attempts - 1:
                                 raise
                             delay = _compute_openai_retry_delay(attempt)
                             logger.warning(
                                 "OpenAI stream transient %s on attempt %d/%d model=%s; retrying in %.2fs",
                                 type(transient_exc).__name__,
                                 attempt + 1,
-                                _OPENAI_TRANSIENT_MAX_RETRIES + 1,
+                                max_attempts,
                                 model,
                                 delay,
                             )
@@ -1934,7 +1965,7 @@ def stream_openai_chat(
                         stream = candidate_stream
                         if (
                             stream.status_code in _OPENAI_TRANSIENT_STATUS_CODES
-                            and attempt < _OPENAI_TRANSIENT_MAX_RETRIES
+                            and attempt < max_attempts - 1
                         ):
                             delay = _compute_openai_retry_delay(
                                 attempt, getattr(stream, "headers", None)
@@ -1943,7 +1974,7 @@ def stream_openai_chat(
                                 "OpenAI stream transient HTTP %d on attempt %d/%d model=%s; retrying in %.2fs",
                                 stream.status_code,
                                 attempt + 1,
-                                _OPENAI_TRANSIENT_MAX_RETRIES + 1,
+                                max_attempts,
                                 model,
                                 delay,
                             )

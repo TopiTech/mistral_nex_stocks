@@ -682,7 +682,7 @@ class YFinanceSessionManager:
             self._all_sessions.append((session, self._session_epoch, wall_now))
             self._session_mono_ts[id(session)] = (wall_now, mono_now)
         if not getattr(self._local, "defer_pool_cap", False):
-            self._enforce_pool_cap()
+            self._enforce_pool_cap(exclude_session=session)
         return session
 
     # -----------------------------------------------------------------------
@@ -709,7 +709,9 @@ class YFinanceSessionManager:
                 for entry in entries:
                     self._closing_sessions.discard(id(entry[0]))
 
-    def _collect_pool_cap_evictions_locked(self) -> list[tuple[Any, int, float]]:
+    def _collect_pool_cap_evictions_locked(
+        self, exclude_session: Any = None
+    ) -> list[tuple[Any, int, float]]:
         """Collect oldest idle sessions over YFINANCE_SESSION_POOL_MAX (caller holds self._lock)."""
         max_sessions = YFINANCE_SESSION_POOL_MAX
         if len(self._all_sessions) <= max_sessions:
@@ -729,6 +731,9 @@ class YFinanceSessionManager:
                 if len(self._all_sessions) - removed <= max_sessions:
                     kept.append(entry)
                     continue
+                if exclude_session is not None and entry[0] is exclude_session:
+                    kept.append(entry)
+                    continue
                 sid = id(entry[0])
                 if sid in active:
                     kept.append(entry)
@@ -740,7 +745,7 @@ class YFinanceSessionManager:
         self._all_sessions = kept
         return to_close
 
-    def _enforce_pool_cap(self) -> None:
+    def _enforce_pool_cap(self, exclude_session: Any = None) -> None:
         """Close + drop the oldest idle sessions until under YFINANCE_SESSION_POOL_MAX.
 
         Only sessions that are NOT currently inside a request are reclaimed,
@@ -748,7 +753,7 @@ class YFinanceSessionManager:
         outside locks.
         """
         with self._lock:
-            to_close = self._collect_pool_cap_evictions_locked()
+            to_close = self._collect_pool_cap_evictions_locked(exclude_session=exclude_session)
         self._close_reclaimed_entries(to_close)
 
     def _reclaim_epoch_sessions(self, new_epoch: int) -> None:
@@ -1033,7 +1038,9 @@ class YFinanceSessionManager:
                 finally:
                     self._local.defer_pool_cap = prev_defer
                 self._local.sessions[idx] = (sess_to_return, current_epoch)
-                stale_to_close.extend(self._collect_pool_cap_evictions_locked())
+                stale_to_close.extend(
+                    self._collect_pool_cap_evictions_locked(exclude_session=sess_to_return)
+                )
 
         self._close_reclaimed_entries(stale_to_close)
         return sess_to_return

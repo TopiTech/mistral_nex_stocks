@@ -1407,6 +1407,8 @@ function updateStocksFromSseData(data) {
       wrapper.__detailsReqController = null;
       wrapper.__aiTechnicalLinesController?.abort();
       wrapper.__aiTechnicalLinesController = null;
+      wrapper.__chatAbortController?.abort();
+      wrapper.__chatAbortController = null;
       wrapper.__pendingSparklineData = null;
       const priceEl = wrapper.querySelector?.(".compact-price");
       if (priceEl) {
@@ -1653,6 +1655,13 @@ const cleanupApiLifecycleResources = () => {
   if (bulkAnalyzeAbortController) {
     bulkAnalyzeAbortController.abort();
     bulkAnalyzeAbortController = null;
+  }
+  if (
+    typeof bulkAnalyzeFavorites === "function" &&
+    bulkAnalyzeFavorites._progressHideTimer
+  ) {
+    clearTimeout(bulkAnalyzeFavorites._progressHideTimer);
+    bulkAnalyzeFavorites._progressHideTimer = null;
   }
   for (const controller of activeSendChatControllers) {
     controller.abort();
@@ -2948,6 +2957,15 @@ async function sendChat(wrapper, inputEl = null) {
     ) {
       activeSendChatControllers.add(chatController);
     }
+    if (chatController && targetWrapper) {
+      if (
+        targetWrapper.__chatAbortController &&
+        targetWrapper.__chatAbortController !== chatController
+      ) {
+        targetWrapper.__chatAbortController.abort();
+      }
+      targetWrapper.__chatAbortController = chatController;
+    }
     const signalOptions = chatController
       ? { signal: chatController.signal }
       : {};
@@ -2993,6 +3011,13 @@ async function sendChat(wrapper, inputEl = null) {
       activeSendChatControllers
     ) {
       activeSendChatControllers.delete(chatController);
+    }
+    if (
+      chatController &&
+      targetWrapper &&
+      targetWrapper.__chatAbortController === chatController
+    ) {
+      targetWrapper.__chatAbortController = null;
     }
     if (input) {
       input.disabled = false;
@@ -3501,7 +3526,10 @@ async function analyzeStock(btnEl, wrapper) {
 let bulkAnalyzeCancelled = false;
 
 async function bulkAnalyzeFavorites() {
-  if (bulkAnalyzeFavorites._progressHideTimer) {
+  if (
+    typeof bulkAnalyzeFavorites === "function" &&
+    bulkAnalyzeFavorites._progressHideTimer
+  ) {
     clearTimeout(bulkAnalyzeFavorites._progressHideTimer);
     bulkAnalyzeFavorites._progressHideTimer = null;
   }

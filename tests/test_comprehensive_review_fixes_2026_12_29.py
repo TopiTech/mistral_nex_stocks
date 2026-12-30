@@ -93,9 +93,16 @@ def test_core4_mark_yf_429_and_scraper_blocked_call_session_manager_outside_lock
     state = ms_mod.MarketDataState()
     lock_states: list[tuple[str, bool]] = []
 
+    def _lock_held(lock: threading.RLock) -> bool:
+        # threading.RLock has no locked() (unlike Lock). ``_is_owned()`` is
+        # True only when the calling thread holds the lock, which is exactly
+        # what distinguishes "called inside `with lock:`" from "called after
+        # the lock was released" on this (single) thread.
+        return bool(lock._is_owned())
+
     def fake_mark(key: str, duration: int) -> None:
-        lock_states.append(("yf", state.yfinance_lock.locked()))
-        lock_states.append(("scraper", state.scraper_block_lock.locked()))
+        lock_states.append(("yf", _lock_held(state.yfinance_lock)))
+        lock_states.append(("scraper", _lock_held(state.scraper_block_lock)))
 
     monkeypatch.setattr(ms_mod.yf_session_manager, "mark_rate_limited", fake_mark)
     state.mark_yf_429(retry_after=30.0)

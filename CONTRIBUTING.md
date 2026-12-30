@@ -54,7 +54,14 @@ uv run --locked --group typecheck pyrefly check --python-platform win32
 
 # Run security scanning with the config file to exclude test assert warnings
 uv run --locked --group security bandit --configfile pyproject.toml -r . --severity-level medium
-uv run --locked --group security pip-audit --strict
+# The ignores mirror the `security-scan` job in .github/workflows/ci.yml:
+# orjson 3.13.0 is the newest release and has no fixed version yet
+# (PYSEC-2026-4403..4406).
+uv run --locked --group security pip-audit --strict \
+  --ignore-vuln PYSEC-2026-4403 \
+  --ignore-vuln PYSEC-2026-4404 \
+  --ignore-vuln PYSEC-2026-4405 \
+  --ignore-vuln PYSEC-2026-4406
 
 # Run front-end validations (mirrors .github/workflows/ci.yml frontend job)
 npm ci

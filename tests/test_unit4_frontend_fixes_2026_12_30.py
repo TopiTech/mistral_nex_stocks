@@ -18,6 +18,9 @@ def _run_node(script: str) -> dict:
         cwd=str(ROOT),
         capture_output=True,
         text=True,
+        # node writes UTF-8; without an explicit encoding Windows decodes with
+        # the active ANSI code page (e.g. cp932) and mangles Japanese labels.
+        encoding="utf-8",
         timeout=30,
         check=False,
     )

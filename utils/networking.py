@@ -579,6 +579,20 @@ def _is_valid_port(port_text: str) -> bool:
     return 1 <= port_num <= 65535
 
 
+def _is_loopback_address(addr: "ipaddress.IPv4Address | ipaddress.IPv6Address") -> bool:
+    """Return True for loopback addresses, including IPv4-mapped IPv6 ones.
+
+    ``IPv6Address.is_loopback`` only reports True for ``::1`` on Python < 3.13,
+    so an IPv4-mapped address such as ``::ffff:127.0.0.1`` must be unwrapped
+    explicitly to keep the behaviour identical across supported versions.
+    """
+    if isinstance(addr, ipaddress.IPv6Address):
+        mapped = addr.ipv4_mapped
+        if mapped is not None:
+            return bool(mapped.is_loopback)
+    return bool(addr.is_loopback)
+
+
 def _is_loopback_ip(ip_str: str) -> bool:
     if not ip_str or not isinstance(ip_str, str):
         return False
@@ -593,14 +607,15 @@ def _is_loopback_ip(ip_str: str) -> bool:
             return False
         try:
             addr = ipaddress.ip_address(inner)
-            return addr.is_loopback
+            return _is_loopback_address(addr)
         except ValueError:
             return False
 
     # R3: strip a trailing ":port" suffix using a single split, validating port
     # syntax identically to the bracketed IPv6 path. IPv4-mapped IPv6 (e.g.
-    # ``::ffff:127.0.0.1``) is left intact and resolved by
-    # ``ipaddress.ip_address`` below, which recognises it as loopback.
+    # ``::ffff:127.0.0.1``) is left intact and unwrapped by
+    # ``_is_loopback_address`` below, which keeps it loopback on every
+    # supported Python version.
     if ip_str.count(":") == 1:
         host_part, port_part = ip_str.split(":", 1)
         if not _is_valid_port(port_part):
@@ -616,7 +631,7 @@ def _is_loopback_ip(ip_str: str) -> bool:
 
     try:
         addr = ipaddress.ip_address(ip_str)
-        return addr.is_loopback
+        return _is_loopback_address(addr)
     except ValueError:
         return False
 

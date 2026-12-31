@@ -6,7 +6,6 @@ import ctypes
 import os
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -16,15 +15,23 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def test_ext_01_win32_signature_queries_signer_info_not_enum() -> None:
+def test_ext_01_win32_signature_queries_signer_info_not_enum(tmp_path: Path) -> None:
     """EXT-01: _get_windows_win32_signature must resolve only the CMSG_SIGNER_INFO certificate."""
     import native_host.native_host as nh
 
     if os.name == "nt":
-        real_sig = nh._get_windows_win32_signature(sys.executable)
+        system_root = os.environ.get("SystemRoot") or r"C:\Windows"
+        signed_system_binary = Path(system_root) / "System32" / "kernel32.dll"
+        assert signed_system_binary.is_file()
+
+        real_sig = nh._get_windows_win32_signature(str(signed_system_binary))
         assert real_sig is not None
         assert real_sig[0] == "Valid"
-        assert "Python Software Foundation" in real_sig[1]
+        assert "Microsoft Windows" in real_sig[1]
+
+        unsigned_binary = tmp_path / "unsigned.exe"
+        unsigned_binary.write_bytes(b"MZ" + b"\x00" * 256)
+        assert nh._get_windows_win32_signature(str(unsigned_binary)) == ("Invalid", "")
 
     # Mock path: verify CertEnumCertificatesInStore is NOT used and missing h_msg fails closed
     def _fake_query_no_msg(

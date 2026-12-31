@@ -181,12 +181,26 @@ def test_disk_cache_respects_disable_cleanup_and_ignore_ttl(tmp_path: Path) -> N
 def test_stock_payload_async_inflight_and_index_deepcopy() -> None:
     key = sanitize_cache_key("info_AAPL")
     ev = threading.Event()
+    # Registering the fetch event makes this caller a stampede *waiter* (the
+    # code path under test). Signalling it keeps that path but avoids the
+    # 10s ``ev.wait(timeout=10)`` block of an in-flight fetch that never
+    # completes in this scenario.
+    ev.set()
     with global_cache.fetch_events_lock:
         global_cache.fetch_events[(key, 86400)] = ev
 
     try:
-        with patch.object(
-            app_state.stock_provider, "get_fast_info", side_effect=RuntimeError("boom")
+        with (
+            patch.object(
+                app_state.stock_provider, "get_fast_info", side_effect=RuntimeError("boom")
+            ),
+            # The subject is the in-flight/placeholder handling, not the live
+            # yfinance lookup: without these the call performs real network
+            # I/O (quoteSummary + fallback scraper) and blocks for ~10s.
+            patch.object(
+                app_state.stock_provider, "get_info", side_effect=RuntimeError("boom")
+            ),
+            patch.object(app_state.fallback_provider, "get_latest_quote", return_value=None),
         ):
             fetch_stock_info_async("AAPL")
         assert peek_cached(key, duration=86400) is not CACHE_FETCHING
@@ -357,6 +371,11 @@ def test_sync_all_stocks_now_sets_pending_and_reschedules() -> None:
     app_state.market.sync_pending = False
     app_state.market.sync_forced = False
     app_state.market.sync_scheduled = False
+    # A stale-takeover marker leaked from an earlier test would send this call
+    # into the takeover branch, which blocks for SYNC_STALE_LOCK_WAIT_SEC
+    # (~15s) before returning. Clear it so the "already in progress, skip"
+    # branch is exercised deterministically in ~0s.
+    sync_control._set_stale_takeover_pending(False)
 
     held_lock = threading.Lock()
     held_lock.acquire()

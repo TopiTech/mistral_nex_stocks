@@ -258,6 +258,14 @@ def test_util3_normalize_chart_image_url_blocks_ssrf_and_normalizes_scheme(
     monkeypatch: pytest.MonkeyPatch,
 ):
     """UTIL-3: Blocks metadata/non-standard IPs via is_blocked_outbound_host and lowercases HTTP(S)."""
+    # Non-IP literals fall through to DNS resolution inside
+    # is_blocked_outbound_host; without this the three URLs each block on a
+    # real resolver timeout. A resolver error must still fail closed (blocked).
+    monkeypatch.setattr(
+        networking.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: (_ for _ in ()).throw(OSError("dns disabled")),
+    )
     # Non-standard decimal IMDS IP and metadata hostnames must be rejected
     for bad_url in (
         "http://169.254.169.254/latest/meta-data/",

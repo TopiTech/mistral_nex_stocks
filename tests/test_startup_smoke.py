@@ -98,18 +98,20 @@ def test_app_factory_modules_import_cleanly_without_circular_dependency():
         "from app_factory.warmup import schedule_news_warmup",
         "from app_factory.early import _early_excepthook",
     ]
-    for import_stmt in modules_to_test:
-        proc = subprocess.run(
-            [sys.executable, "-c", import_stmt],
-            cwd=str(root),
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        assert proc.returncode == 0, (
-            f"Import failed: {import_stmt}\nstderr: {proc.stderr}\nstdout: {proc.stdout}"
-        )
+    # One fresh interpreter for all four imports: each subprocess start costs a
+    # full pytest-free interpreter boot, and the point of the test is only that
+    # the modules import without a circular dependency in a clean process.
+    proc = subprocess.run(
+        [sys.executable, "-c", "; ".join(modules_to_test)],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Import failed: {modules_to_test}\nstderr: {proc.stderr}\nstdout: {proc.stdout}"
+    )
 
 
 def test_app_entrypoint_submodule_circular_import_prevention():

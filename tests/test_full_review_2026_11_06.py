@@ -456,6 +456,10 @@ def test_locked_user_stocks_read_falls_back_when_lock_held(tmp_path, monkeypatch
     user_file.write_text(json.dumps({"us": {"AAPL": "Apple"}}), encoding="utf-8")
     lock_file = tmp_path / "user_stocks.lock"
     monkeypatch.setattr(storage_mod, "USER_STOCKS_FILE", str(user_file))
+    # The bounded retry loop sleeps ~9.5s in total before giving up; the retry
+    # budget itself is what the assertions cover, so drop only the wall-clock
+    # delay (monkeypatch-scoped, restored afterwards).
+    monkeypatch.setattr(storage_mod.time, "sleep", lambda *_args, **_kwargs: None)
 
     if storage_mod.os.name == "nt":
         import msvcrt

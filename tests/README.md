@@ -66,19 +66,34 @@ from tests.test_support import (
 
 ## 3. テストフォルダの棚卸し（カテゴリ別分類）
 
-テストフォルダ内の全 349 個の `test_*.py` ファイルを機能と目的に基づいて 9 つのカテゴリに分類・整理しています（別途スタンドアロン実行用の `startup_smoke_runner.py` を含む）。
+`test_*.py` を 9 カテゴリに分類した台帳です。**手作業では更新せず、`scripts/test_inventory.py`
+で機械生成します**（pytest を起動せず AST だけで数えるため 1 秒未満で完了します）。
 
-| カテゴリ                                     | ファイル数 | 対象コンポーネント                                                         | 代表的なテストファイル                                                                                              |
-| :------------------------------------------- | :--------: | :------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------ |
-| **1. AI & LLM サービス・検索**               |     37     | Mistral API、OpenAI 互換、DDGS、Tavily、LangSearch、Embeddings、Reasoning  | `test_ai_service.py`, `test_mistral_api_improvements.py`, `test_search_service.py`, `test_openai_compat_service.py` |
-| **2. マーケットデータ & 銘柄エンジン**       |     29     | yfinance、PTS、スクレイパー、RealtimeMarketEngine、日経225、TradingView    | `test_realtime_engine.py`, `test_stock_provider.py`, `test_tradingview_mapper.py`, `test_screener.py`               |
-| **3. ルーティング & API & ネットワーク**     |     28     | Flask ブループリント、SSE ストリーミング、ネイティブホスト、フロント契約   | `test_api_system.py`, `test_api_integration.py`, `test_sse_replay.py`, `test_native_host.py`                        |
-| **4. セキュリティ & 認可**                   |     8      | CSRF、CORS、CSP、ネイティブホスト検証、ヘッダー保護                        | `test_security_hardening.py`, `test_cors_security.py`, `test_csrf_protection.py`, `test_csp_header.py`              |
-| **5. ストレージ & キャッシュ & セッション**  |     16     | ディスクキャッシュ、SQLite チャット履歴、セッション管理、指数キャッシュ    | `test_storage_coverage.py`, `test_disk_cache.py`, `test_session_manager.py`, `test_chat_history.py`                 |
-| **6. コアロジック & ユーティリティ**         |     22     | スキーマ、バリデーション、フォーマット、設定ユーティリティ、エラーハンドラ | `test_validators.py`, `test_schemas.py`, `test_config_utils.py`, `test_route_helpers.py`                            |
-| **7. テスト基盤 & ユーティリティ**           |     6      | テストサポート機能、フィクスチャ・環境隔離検証、スモーク実行               | `test_test_utils.py`, `test_test_suite_isolation.py`, `test_startup_smoke.py`                                       |
-| **8. 過去のレビュー/監査リグレッション防止** |    182     | 過去の監査・レビュー（R1〜R33、Goal fixes 等）で検出された不具合の再発防止 | `test_review_goal_fixes.py`, `test_audit_review_goal_final_2026.py`, `test_code_review_audit_2026.py`               |
-| **9. カバレッジ補完 & 運用ライフサイクル**   |     21     | バックグラウンド同期、リーダー選出、シャットダウン、ドキュメント整合性     | `test_coverage_core.py`, `test_leader_election.py`, `test_doc_consistency.py`, `test_app_state_lifecycle.py`        |
+```bash
+python scripts/test_inventory.py            # 集計表を表示
+python scripts/test_inventory.py --update   # この台帳ブロックを再生成（下記マーカー間）
+python scripts/test_inventory.py --check    # 台帳が最新かを検証（古ければ exit 1）
+```
+
+カテゴリ判定はファイル名に対する決定論的なルール（`scripts/test_inventory.py` の
+`CATEGORIES`）です。新しい命名規則を追加したら同スクリプトのルールも更新してください。
+別途スタンドアロン実行用の `startup_smoke_runner.py` は `test_*.py` ではないため対象外です。
+
+<!-- TEST-INVENTORY:START -->
+対象: `tests/test_*.py` **504 ファイル** / テスト関数 **5483 件**（機械集計）
+
+| カテゴリ | ファイル数 | テスト関数数 | 代表的なテストファイル |
+| :--- | ---: | ---: | :--- |
+| **7. テスト基盤 & ユーティリティ** | 4 | 21 | `test_test_utils.py`, `test_test_suite_isolation.py`, `test_startup_smoke.py` |
+| **8. 過去のレビュー/監査リグレッション防止** | 315 | 2747 | `test_review_goal_fixes.py`, `test_audit_review_goal_final_2026.py`, `test_code_review_audit_2026.py` |
+| **4. セキュリティ & 認可** | 13 | 255 | `test_security_hardening.py`, `test_cors_security.py`, `test_csrf_protection.py`, `test_csp_header.py` |
+| **1. AI & LLM サービス・検索** | 47 | 800 | `test_ai_service.py`, `test_mistral_api_improvements.py`, `test_search_service.py`, `test_openai_compat_service.py` |
+| **2. マーケットデータ & 銘柄エンジン** | 32 | 407 | `test_realtime_engine.py`, `test_stock_provider.py`, `test_tradingview_mapper.py`, `test_screener.py` |
+| **5. ストレージ & キャッシュ & セッション** | 11 | 116 | `test_storage_coverage.py`, `test_disk_cache.py`, `test_session_manager.py` |
+| **3. ルーティング & API & ネットワーク** | 20 | 312 | `test_api_system.py`, `test_api_integration.py`, `test_sse_replay.py`, `test_native_host.py` |
+| **6. コアロジック & ユーティリティ** | 20 | 402 | `test_validators.py`, `test_schemas.py`, `test_config_utils.py` |
+| **9. カバレッジ補完 & 運用ライフサイクル** | 42 | 423 | `test_coverage_core.py`, `test_leader_election.py`, `test_doc_consistency.py` |
+<!-- TEST-INVENTORY:END -->
 
 ---
 

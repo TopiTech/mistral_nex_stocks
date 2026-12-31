@@ -447,6 +447,20 @@ _CREDENTIAL_KEY_NAMES = (
     "alphavantage_api_key",
 )
 
+# Environment overrides removed by clear_api_credentials().
+_CREDENTIAL_CLEAR_ENV_NAMES = (
+    "OPENAI_API_KEY",
+    "MISTRAL_API_KEY",
+    "LANGSEARCH_API_KEY",
+    "TAVILY_API_KEY",
+    "ALPHAVANTAGE_API_KEY",
+    "OPENAI_API_BASE",
+    "OPENAI_BASE_URL",
+)
+
+# Ephemeral key that clear_api_credentials() intentionally preserves.
+_EPHEMERAL_MASTER_KEY_NAME = "mns_master_key"
+
 
 
 def _restore_cleared_credentials(
@@ -506,6 +520,17 @@ def _restore_cleared_credentials(
     return rollback_failed_keys
 
 
+def _ephemeral_state_is_cleared(ephemeral_values: dict[str, str], ephemeral_key: str | None) -> bool:
+    """True when clear_ephemeral_credentials(exclude=...) would change nothing."""
+    remaining = {name for name in ephemeral_values if name != _EPHEMERAL_MASTER_KEY_NAME}
+    if remaining:
+        return False
+    if ephemeral_values:
+        # The master key survives, so the encryption key is retained as well.
+        return True
+    return ephemeral_key is None
+
+
 def clear_api_credentials() -> list[str]:
     """全API認証情報を削除。削除に失敗したキー名のリストを返す。
 
@@ -553,6 +578,20 @@ def clear_api_credentials() -> list[str]:
         cleared_cfg.pop("openai_model", None)
         cleared_cfg.pop("openai_embeddings_model", None)
 
+        # Fast path: when the config, the keyring and the ephemeral store are
+        # already cleared, the rewrite below would save an identical config.
+        # The env overrides are still dropped (in-memory only, cannot fail),
+        # then the expensive config write and keyring deletions are skipped.
+        if (
+            cleared_cfg == cfg
+            and not any(value is not None for value in previous_keyring_values.values())
+            and _ephemeral_state_is_cleared(previous_ephemeral_values, previous_ephemeral_key)
+        ):
+            for env_name in _CREDENTIAL_CLEAR_ENV_NAMES:
+                os.environ.pop(env_name, None)
+            crypto_utils.clear_ephemeral_credentials(exclude={_EPHEMERAL_MASTER_KEY_NAME})
+            return []
+
         try:
             config_store.save_config(cleared_cfg, create_backup=False)
         except Exception:
@@ -590,18 +629,10 @@ def clear_api_credentials() -> list[str]:
             )
             return failed_keys
 
-        _clear_env_names = (
-            "OPENAI_API_KEY",
-            "MISTRAL_API_KEY",
-            "LANGSEARCH_API_KEY",
-            "TAVILY_API_KEY",
-            "ALPHAVANTAGE_API_KEY",
-            "OPENAI_API_BASE",
-            "OPENAI_BASE_URL",
-        )
+        _clear_env_names = _CREDENTIAL_CLEAR_ENV_NAMES
         _snapshot_env = {env_name: os.environ.get(env_name) for env_name in _clear_env_names}
         try:
-            crypto_utils.clear_ephemeral_credentials(exclude={"mns_master_key"})
+            crypto_utils.clear_ephemeral_credentials(exclude={_EPHEMERAL_MASTER_KEY_NAME})
             for env_name in _clear_env_names:
                 os.environ.pop(env_name, None)
         except Exception:

@@ -51,10 +51,19 @@ def test_ai_portfolios_list_returns_503_on_corrupt_store(monkeypatch: pytest.Mon
         assert status == 503
 
 
-def test_collect_trending_titles_survives_infinite_count():
+def test_collect_trending_titles_survives_infinite_count(monkeypatch: pytest.MonkeyPatch):
     # int(float("inf")) raises OverflowError; must fall back to the default.
+    # The trending sources themselves are out of scope here; without this the
+    # call performs live Google-Trends / DDGS network requests (multi-second).
+    from services import search_service
+
+    monkeypatch.setattr(
+        search_service,
+        "_get_market_trending_titles",
+        lambda *args, **kwargs: ["trend"],
+    )
     result = collect_market_trending_titles(count=float("inf"))
-    assert isinstance(result, list)
+    assert result == ["trend"]
 
 
 def test_cosine_similarity_tolerates_huge_int_elements():

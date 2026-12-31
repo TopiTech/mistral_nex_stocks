@@ -684,7 +684,7 @@ def save_config(
                     k not in data or not _protected_value_usable(k, data.get(k))
                     for k in protected_keys
                 )
-                or ("api_credentials" not in cfg)
+                or not isinstance(cfg.get("api_credentials"), dict)
             )
             last_read_exc: OSError | None = None
             for attempt in range(3):
@@ -778,12 +778,14 @@ def save_config(
                         # so a caller that saves only preferences (without loading
                         # first) would otherwise overwrite every stored API key with
                         # {}. Preserve the existing credentials only when the
-                        # caller OMITS the key; an explicit {} still clears them
+                        # caller OMITS the key (or supplies a non-mapping value,
+                        # which the coercion above would silently turn into {}); an
+                        # explicit dict — including {} — is authoritative
                         # (clear_api_credentials relies on that contract).
                         existing_credentials = existing_data.get("api_credentials")
                         if (
                             preserve_protected
-                            and "api_credentials" not in cfg
+                            and not isinstance(cfg.get("api_credentials"), dict)
                             and isinstance(existing_credentials, dict)
                             and existing_credentials
                         ):

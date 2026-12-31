@@ -99,6 +99,45 @@ def test_save_config_preserves_api_credentials_when_key_is_omitted(tmp_path):
             config_store._CONFIG_CORRUPTED = False
 
 
+
+def test_save_config_preserves_api_credentials_when_value_is_not_a_mapping(tmp_path):
+    """A non-mapping api_credentials value must not silently wipe stored keys.
+
+    save_config coerces an invalid api_credentials value to {}; without this
+    guard that coerced {} was then treated as an authoritative clear request,
+    so a caller passing None/list/string erased every stored API key.
+    """
+    config_file = tmp_path / "config.json"
+    credentials = {"mistral_api_key": {"scheme": "test", "value": "keep-me"}}
+    with patch.object(config_store, "CONFIG_FILE", config_file):
+        config_store._CONFIG_CACHE["data"] = None
+        config_store._CONFIG_CACHE["key"] = None
+        config_store._CONFIG_CORRUPTED = False
+        try:
+            config_store.save_config(
+                {"mistral_model": "model-a", "api_credentials": credentials},
+                create_backup=False,
+            )
+            for bad_value in (None, ["not", "a", "mapping"], "junk"):
+                config_store.save_config(
+                    {"mistral_model": "model-b", "api_credentials": bad_value},
+                    create_backup=False,
+                )
+                saved = json.loads(config_file.read_text(encoding="utf-8"))
+                assert saved["api_credentials"] == credentials
+            # An explicit mapping is still authoritative ({} clears).
+            config_store.save_config(
+                {"mistral_model": "model-c", "api_credentials": {}},
+                create_backup=False,
+            )
+            cleared = json.loads(config_file.read_text(encoding="utf-8"))
+            assert cleared["api_credentials"] == {}
+        finally:
+            config_store._CONFIG_CACHE["data"] = None
+            config_store._CONFIG_CACHE["key"] = None
+            config_store._CONFIG_CORRUPTED = False
+
+
 def test_request_elapsed_uses_monotonic_clock(caplog):
     """A wall-clock jump must not change the measured request duration."""
     fake_time = SimpleNamespace(monotonic=lambda: 1000.0, time=lambda: 0.0)

@@ -603,3 +603,177 @@ def test_pop_and_delitem_propagate_storage_errors_instead_of_reporting_missing_k
     assert store.pop("missing", "fallback") == "fallback"
     with pytest.raises(KeyError):
         del store["missing"]
+
+# ---------------------------------------------------------------------------
+# 2026-12-31 data-layer review (w3): schema repair, surrogate-safe encryption,
+# session-id boundary
+# ---------------------------------------------------------------------------
+
+
+def test_v2_tagged_schema_missing_v2_columns_is_repaired_on_init(tmp_path, monkeypatch):
+    """A DB whose user_version says v2 but still has the v1 columns must self-heal.
+
+    An older build advanced user_version after swallowing a failed ALTER TABLE,
+    so the marker cannot be trusted as proof of the schema: without the repair
+    every write failed forever with "no such column: created_at".
+    """
+    db_file = tmp_path / "chat_v2_tagged_v1_schema.db"
+    _create_v1_db(db_file)
+    conn = sqlite3.connect(str(db_file))
+    try:
+        conn.execute("PRAGMA user_version = 2")
+        conn.execute("INSERT INTO chat_sessions (session_id, last_accessed) VALUES ('old', 1.0)")
+        conn.execute(
+            "INSERT INTO chat_messages (session_id, role, content, timestamp) "
+            "VALUES ('old', 'user', 'hi', 111.5)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(chat_history_module, "DB_PATH", db_file)
+    chat_history_module._reset_db_state()
+    try:
+        chat_history_module.init_db()
+        assert chat_history_module._last_init_error is None
+        columns, version = _read_schema(db_file)
+        assert {"created_at", "message_count"} <= columns
+        assert version == 2
+
+        conn = sqlite3.connect(str(db_file))
+        try:
+            created_at, message_count = conn.execute(
+                "SELECT created_at, message_count FROM chat_sessions WHERE session_id = 'old'"
+            ).fetchone()
+        finally:
+            conn.close()
+        assert created_at == pytest.approx(111.5)
+        assert message_count == 1
+
+        store = SQLiteChatHistoryStore(max_sessions=5, max_msgs_per_session=10)
+        try:
+            assert store["old"] == [{"role": "user", "content": "hi"}]
+            store["new"] = [{"role": "user", "content": "after repair"}]
+            assert [m["content"] for m in store["new"]] == ["after repair"]
+        finally:
+            SQLiteChatHistoryStore._reset_for_testing()
+    finally:
+        chat_history_module._reset_db_state()
+
+
+def test_v2_tagged_database_missing_tables_is_recreated(tmp_path, monkeypatch):
+    """A v2-tagged DB file with no chat tables is recreated instead of failing every write."""
+    db_file = tmp_path / "chat_v2_empty.db"
+    conn = sqlite3.connect(str(db_file))
+    try:
+        conn.execute("PRAGMA user_version = 2")
+        conn.commit()
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(chat_history_module, "DB_PATH", db_file)
+    chat_history_module._reset_db_state()
+    try:
+        chat_history_module.init_db()
+        assert chat_history_module._last_init_error is None
+        columns, version = _read_schema(db_file)
+        assert {"created_at", "message_count"} <= columns
+        assert version == 2
+
+        store = SQLiteChatHistoryStore(max_sessions=5, max_msgs_per_session=10)
+        try:
+            store["fresh"] = [{"role": "user", "content": "ok"}]
+            assert [m["content"] for m in store["fresh"]] == ["ok"]
+        finally:
+            SQLiteChatHistoryStore._reset_for_testing()
+    finally:
+        chat_history_module._reset_db_state()
+
+
+def test_lone_surrogate_message_content_roundtrips_encrypted(temp_db):
+    """JSON \\ud800 escapes are valid request text; they must persist encrypted, not crash."""
+    content = "bad\ud800text"
+    with SQLiteChatHistoryStore(max_sessions=5, max_msgs_per_session=10) as store:
+        store.add_message("surrogate", {"role": "user", "content": content})
+        assert store["surrogate"] == [{"role": "user", "content": content}]
+
+        # Stored ciphertext (never the raw surrogate text).
+        conn = sqlite3.connect(str(temp_db))
+        try:
+            stored = conn.execute(
+                "SELECT content FROM chat_messages WHERE session_id = 'surrogate'"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        assert stored.startswith("fernet:")
+        assert "bad" not in stored
+
+        # Dedup / rollback comparisons work on the round-tripped surrogate text.
+        assert (
+            store.append_message_if_not_duplicate(
+                "surrogate", {"role": "user", "content": content}
+            )
+            is False
+        )
+        assert store.pop_last_user_message_if_matches("surrogate", content) is True
+        assert store["surrogate"] == []
+
+        # Ordinary non-ASCII text keeps round-tripping unchanged.
+        store["plain"] = [{"role": "user", "content": "日本語テキスト"}]
+        assert store["plain"][0]["content"] == "日本語テキスト"
+
+
+def test_lone_surrogate_role_is_rejected_at_boundary(temp_db):
+    """Roles are bound as plaintext SQL TEXT, so lone surrogates must fail validation cleanly."""
+    with SQLiteChatHistoryStore(max_sessions=5, max_msgs_per_session=10) as store:
+        with pytest.raises(ValueError, match="UTF-8"):
+            store.add_message("r", {"role": "us\ud800er", "content": "hi"})
+        assert "r" not in store
+
+
+def test_write_methods_reject_null_or_non_string_session_id(temp_db):
+    """SQLite allows NULL in a TEXT PRIMARY KEY but no query can match it; reject up front."""
+    with SQLiteChatHistoryStore(max_sessions=5, max_msgs_per_session=10) as store:
+        for bad_key, exc_type in ((None, TypeError), (123, TypeError), ("", ValueError), ("  ", ValueError)):
+            with pytest.raises(exc_type):
+                store[bad_key] = [{"role": "user", "content": "x"}]
+            with pytest.raises(exc_type):
+                store.add_message(bad_key, {"role": "user", "content": "x"})
+            with pytest.raises(exc_type):
+                store.move_to_end(bad_key)
+            with pytest.raises(exc_type):
+                store.record_turn(bad_key, append={"role": "user", "content": "x"})
+            with pytest.raises(exc_type):
+                store.append_message_if_not_duplicate(
+                    bad_key, {"role": "user", "content": "x"}
+                )
+            with pytest.raises(exc_type):
+                store.pop_last_user_message_if_matches(bad_key, "x")
+            with pytest.raises(exc_type):
+                store.pop(bad_key, "default")
+            with pytest.raises(exc_type):
+                del store[bad_key]
+
+        # Read-only probes keep the dict-like tolerant behavior.
+        assert None not in store
+        assert store.get(None, "missing") == "missing"
+        with pytest.raises(KeyError):
+            _ = store[None]
+
+        # No unreachable NULL-keyed rows were persisted.
+        conn = sqlite3.connect(str(temp_db))
+        try:
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM chat_sessions WHERE session_id IS NULL"
+                ).fetchone()[0]
+                == 0
+            )
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM chat_messages WHERE session_id IS NULL"
+                ).fetchone()[0]
+                == 0
+            )
+        finally:
+            conn.close()

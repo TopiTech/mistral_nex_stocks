@@ -226,7 +226,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.update:
         current = README.read_text(encoding="utf-8")
-        README.write_text(replace_block(current, block), encoding="utf-8")
+        # newline="\n" keeps the file LF on Windows too: Path.write_text defaults
+        # to os.linesep and would rewrite every line of tests/README.md as CRLF,
+        # violating .gitattributes (*.md text eol=lf) on every --update run.
+        README.write_text(replace_block(current, block), encoding="utf-8", newline="\n")
         print("tests/README.md のテスト棚卸し台帳を更新しました。")
 
     print(block)

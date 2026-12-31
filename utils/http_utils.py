@@ -208,7 +208,13 @@ def decode_http_response_text(resp: Any, *, default_encoding: str = "utf-8") -> 
             except (LookupError, UnicodeDecodeError):
                 continue
 
-        return _strip_leading_bom(raw_bytes.decode(default_encoding or "utf-8", errors="replace"))
+        final_encoding = default_encoding or "utf-8"
+        try:
+            return _strip_leading_bom(raw_bytes.decode(final_encoding, errors="replace"))
+        except LookupError:
+            # An unknown default codec name must not escape as an exception;
+            # degrade to UTF-8 with replacement characters like the other fallbacks.
+            return _strip_leading_bom(raw_bytes.decode("utf-8", errors="replace"))
 
     text = getattr(resp, "text", None)
     return text if isinstance(text, str) else ""

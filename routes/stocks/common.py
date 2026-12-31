@@ -228,15 +228,26 @@ def _json_safe(value: Any) -> Any:
 
 
 def _parse_last_event_id() -> int:
-    """Parse the client's last-seen SSE event id (query param or standard header)."""
-    raw = request.headers.get("Last-Event-ID") or request.args.get("last_event_id")
-    if not raw:
-        return 0
-    try:
-        value = int(raw.strip())
-    except (TypeError, ValueError):
-        return 0
-    return max(0, value)
+    """Parse the client's last-seen SSE event id (standard header or query param).
+
+    Both sources are parsed independently: a malformed or negative header value
+    (set by a proxy or polyfill) must not discard an otherwise valid
+    ``last_event_id`` query parameter, and an unparseable query value must not
+    mask a valid header. The first valid non-negative integer wins.
+    """
+    for raw in (
+        request.headers.get("Last-Event-ID"),
+        request.args.get("last_event_id"),
+    ):
+        if not raw:
+            continue
+        try:
+            value = int(raw.strip())
+        except (TypeError, ValueError):
+            continue
+        if value >= 0:
+            return value
+    return 0
 
 
 def _replay_frame_for_entry(seq: int, kind: str, payload: Any, sse_mode: int) -> str | None:

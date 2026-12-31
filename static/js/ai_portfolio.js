@@ -1191,12 +1191,16 @@
           portfolio.commentary || "AIによる最適化戦略を適用中。";
       }
     }
-    if (countEl)
-      countEl.textContent = `${portfolio.items ? portfolio.items.length : 0} 銘柄`;
+    // Count only entries the card renderer actually accepts (plain objects)
+    // so a malformed null/primitive entry cannot inflate the displayed count.
+    const portfolioItems = Array.isArray(portfolio.items)
+      ? portfolio.items.filter((it) => it && typeof it === "object")
+      : [];
+    if (countEl) countEl.textContent = `${portfolioItems.length} 銘柄`;
 
     renderAiKpiGrid(portfolio);
     drawAiPortfolioCharts(portfolio);
-    renderAiStockCards(portfolio.items || []);
+    renderAiStockCards(portfolioItems);
   }
 
   // ---------------------------------------------------------------------------
@@ -1263,6 +1267,7 @@
 
     let weightedReturn = 0;
     items.forEach((it, index) => {
+      if (!it || typeof it !== "object") return;
       const stock = findStockInState(it.symbol, it.market);
       const currentPrice = toNumber(stock?.price);
       const targetPrice = toNumber(it.target_price);
@@ -1344,8 +1349,9 @@
 
     // Today's P&L comes from real per-stock moves weighted by allocation.
     let simulatedTodayPlJpy = 0;
-    const items = portfolio.items || [];
+    const items = Array.isArray(portfolio?.items) ? portfolio.items : [];
     items.forEach((item) => {
+      if (!item || typeof item !== "object") return;
       const stock = findStockInState(item.symbol, item.market);
       // weight_pct は 0% が正当値(schema ge=0.0)。|| での既定値置換だと
       // 0% 銘柄が 20% 扱いになるため、パーサ経由の nullish 既定を使う。
@@ -1386,7 +1392,9 @@
     // text (rationale, risk_level, symbol) is never parsed as HTML.
     container.textContent = "";
 
-    items.forEach((item) => {
+    const safeItems = Array.isArray(items) ? items : [];
+    safeItems.forEach((item) => {
+      if (!item || typeof item !== "object") return;
       // 現在値がstateに無い場合は捏造した擬似値(+0.50%等)ではなく
       // null センチネルを使い、既存の null 分岐が "--"/ "--%" を表示する。
       const normMarket = String(item.market || "")
@@ -1660,9 +1668,22 @@
     const sectorCanvas = document.getElementById("ai-pf-sector-canvas");
     const sectorCtx = sectorCanvas ? sectorCanvas.getContext("2d") : null;
     if (sectorCanvas && sectorCtx) {
-      const items = portfolio.items || [];
-      const labels = items.map((it) => it.symbol);
-      const dataValues = items.map((it) => it.weight_pct || 0);
+      const items = Array.isArray(portfolio?.items) ? portfolio.items : [];
+      const labels = items.map((it) => (it && it.symbol) || "");
+      const dataValues = items.map((it) => {
+        const rawWeight = it && typeof it === "object" ? it.weight_pct : null;
+        if (
+          rawWeight === null ||
+          rawWeight === undefined ||
+          rawWeight === "" ||
+          typeof rawWeight === "boolean" ||
+          typeof rawWeight === "object"
+        ) {
+          return 0;
+        }
+        const weight = Number(rawWeight);
+        return Number.isFinite(weight) && weight > 0 ? weight : 0;
+      });
       const centerPlugin = {
         id: "aiSectorCenterText",
         afterDraw(chart) {

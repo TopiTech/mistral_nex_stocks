@@ -167,7 +167,14 @@ async function verifyMistralSetup() {
       }
     }
   } catch (err) {
-    if (err?.name === "AbortError") return;
+    if (err?.name === "AbortError") {
+      // Aborted (pagehide/bfcache suspension): do not leave the "接続確認中..."
+      // pending text frozen after restore.
+      if (statusEl && statusEl.className === "verify-status") {
+        statusEl.textContent = "接続確認を中断しました";
+      }
+      return;
+    }
     if (statusEl) {
       statusEl.textContent = `エラー: ${err.message || "通信エラー"}`;
       statusEl.className = "verify-status error";
@@ -236,7 +243,12 @@ async function verifyOpenaiSetup() {
       }
     }
   } catch (err) {
-    if (err?.name === "AbortError") return;
+    if (err?.name === "AbortError") {
+      if (statusEl && statusEl.className === "verify-status") {
+        statusEl.textContent = "接続確認を中断しました";
+      }
+      return;
+    }
     if (statusEl) {
       statusEl.textContent = `エラー: ${err.message || "通信エラー"}`;
       statusEl.className = "verify-status error";

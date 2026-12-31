@@ -125,7 +125,11 @@ def _encrypt_content(content: str, fernet: Any = None) -> str:
         return content
     try:
         instance = fernet if fernet is not None else _get_fernet()
-        token = instance.encrypt(content.encode("utf-8"))
+        # surrogatepass keeps the encode total for text that Python's JSON
+        # decoder can legitimately produce (\ud800 escapes): strict UTF-8
+        # raised UnicodeEncodeError and turned a valid chat message into an
+        # encryption failure. Normal text encodes identically to before.
+        token = instance.encrypt(content.encode("utf-8", errors="surrogatepass"))
         return _FERNET_PREFIX + token.decode("ascii")
     except Exception as exc:
         logger.error("Chat history encryption failed (fail-closed): %s", exc)
@@ -147,7 +151,9 @@ def _decrypt_content(content: str, fernet: Any = None) -> str:
     try:
         raw = content[len(_FERNET_PREFIX) :].encode("ascii")
         instance = fernet if fernet is not None else _get_fernet()
-        return instance.decrypt(raw).decode("utf-8")
+        # Mirror _encrypt_content: a lone surrogate round-trips through
+        # surrogatepass instead of failing the whole transcript read.
+        return instance.decrypt(raw).decode("utf-8", errors="surrogatepass")
     except Exception as exc:
         logger.warning("Chat history decryption failed (key rotated?): %s", exc)
         return ""
@@ -210,11 +216,27 @@ def _get_user_version(conn: sqlite3.Connection) -> int:
 
 
 def _run_migration(conn: sqlite3.Connection) -> None:
-    """Run schema migrations incrementally based on PRAGMA user_version."""
+    """Run schema migrations incrementally and verify the v2 schema exists.
+
+    ``PRAGMA user_version`` is only a marker, not proof that the tables match
+    it: a database whose version was advanced by an older build after a failed
+    ``ALTER TABLE`` (or a hand-edited/restored file) can report v2 while
+    ``chat_sessions`` still has the v1 columns, which makes every write fail
+    with "no such column: created_at". The migration therefore checks the real
+    schema on every run and repairs missing v2 columns/tables in the same
+    transaction, so the version marker can never outrun the schema again.
+    """
     current_version = _get_user_version(conn)
-    if current_version >= _SCHEMA_VERSION:
-        return
-    if current_version < 1:
+    version_needs_write = False
+    existing_tables = {
+        str(row[0])
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+    }
+    if (
+        current_version < 1
+        or "chat_sessions" not in existing_tables
+        or "chat_messages" not in existing_tables
+    ):
         # v1: initial schema
         conn.execute(
             """
@@ -239,22 +261,28 @@ def _run_migration(conn: sqlite3.Connection) -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_session ON chat_messages(session_id, id)"
         )
-        current_version = 1
-    if current_version < 2:
-        # v2: add metadata columns for better observability. Check PRAGMA
-        # table_info instead of swallowing every OperationalError: a transient
-        # "database is locked"/"disk full" must not advance user_version and
-        # leave the schema permanently half-migrated.
-        existing_columns = {
-            str(row[1]) for row in conn.execute("PRAGMA table_info(chat_sessions)").fetchall()
-        }
-        if "created_at" not in existing_columns:
-            conn.execute("ALTER TABLE chat_sessions ADD COLUMN created_at REAL DEFAULT 0")
-        if "message_count" not in existing_columns:
-            conn.execute("ALTER TABLE chat_sessions ADD COLUMN message_count INTEGER DEFAULT 0")
+        if current_version < 1:
+            version_needs_write = True
+        current_version = max(current_version, 1)
+    # v2: add metadata columns for better observability. Check PRAGMA
+    # table_info instead of swallowing every OperationalError: a transient
+    # "database is locked"/"disk full" must not advance user_version and
+    # leave the schema permanently half-migrated.
+    existing_columns = {
+        str(row[1]) for row in conn.execute("PRAGMA table_info(chat_sessions)").fetchall()
+    }
+    added_v2_column = False
+    if "created_at" not in existing_columns:
+        conn.execute("ALTER TABLE chat_sessions ADD COLUMN created_at REAL DEFAULT 0")
+        added_v2_column = True
+    if "message_count" not in existing_columns:
+        conn.execute("ALTER TABLE chat_sessions ADD COLUMN message_count INTEGER DEFAULT 0")
+        added_v2_column = True
+    if current_version < 2 or added_v2_column:
         # Backfill the metadata for v1 rows: the ALTER defaults would otherwise
         # leave every pre-existing session reporting 0 messages / created_at 0
-        # forever, since nothing else rewrites those rows.
+        # forever, since nothing else rewrites those rows. Also runs when a
+        # v2-tagged database had to be repaired because its columns were missing.
         conn.execute(
             """
             UPDATE chat_sessions
@@ -278,8 +306,11 @@ def _run_migration(conn: sqlite3.Connection) -> None:
             WHERE created_at IS NULL OR created_at <= 0
             """
         )
-        current_version = 2
-    conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+        if current_version < 2:
+            version_needs_write = True
+        current_version = max(current_version, 2)
+    if version_needs_write:
+        conn.execute("PRAGMA user_version = " + str(int(_SCHEMA_VERSION)))
     conn.commit()
 
 
@@ -933,6 +964,7 @@ class SQLiteChatHistoryStore:
             session_id: The chat session identifier (e.g. "us:AAPL").
             message: A dict with ``role`` and ``content`` keys.
         """
+        self._validate_session_id(session_id)
         self._validate_message(message)
 
         def _add(conn, cursor):
@@ -972,6 +1004,13 @@ class SQLiteChatHistoryStore:
             )
         if not message["role"].strip():
             raise ValueError("chat message role must be a non-empty string")
+        try:
+            message["role"].encode("utf-8")
+        except UnicodeEncodeError as exc:
+            # The role is stored as bound SQL TEXT (only content is encrypted),
+            # so a lone surrogate would raise UnicodeEncodeError from sqlite3
+            # mid-transaction. Reject it at the boundary with a clear contract.
+            raise ValueError("chat message role must be valid UTF-8 text") from exc
         if "content" not in message:
             raise KeyError("content")
         if not isinstance(message["content"], str):
@@ -979,6 +1018,20 @@ class SQLiteChatHistoryStore:
                 "chat message content must be a str (encryption requires text), "
                 f"got {type(message['content']).__name__}"
             )
+
+    @staticmethod
+    def _validate_session_id(session_id: object) -> None:
+        """Validate a chat session id at the storage write boundary.
+
+        SQLite's legacy PRIMARY KEY quirk accepts NULL in a TEXT PRIMARY KEY
+        column, but every query filters with ``session_id = ?`` which never
+        matches NULL: a NULL key would persist rows that can never be read or
+        deleted through the store. Reject non-string / blank ids up front.
+        """
+        if not isinstance(session_id, str):
+            raise TypeError(f"chat session id must be a str, got {type(session_id).__name__}")
+        if not session_id.strip():
+            raise ValueError("chat session id must be a non-empty string")
 
     def _read_messages_checked(
         self, cursor: sqlite3.Cursor, key: str
@@ -1199,6 +1252,8 @@ class SQLiteChatHistoryStore:
         trim applied, before the store-level per-session cap).
         """
 
+        self._validate_session_id(session_id)
+
         def _op(conn, cursor):
             self._upsert_session_row(cursor, session_id, _get_timestamp())
             msgs, has_undecryptable = self._read_messages_checked(cursor, session_id)
@@ -1259,6 +1314,7 @@ class SQLiteChatHistoryStore:
         assumed already normalized. No-op when the session does not exist.
         Returns True when a message was appended.
         """
+        self._validate_session_id(session_id)
         self._validate_message(message)
         norm = normalize if normalize is not None else (lambda c: c)
 
@@ -1294,6 +1350,7 @@ class SQLiteChatHistoryStore:
         without deleting a newer turn created by a concurrent request (C-2).
         Returns True when a message was removed.
         """
+        self._validate_session_id(session_id)
 
         def _op(conn, cursor):
             cursor.execute(
@@ -1353,6 +1410,8 @@ class SQLiteChatHistoryStore:
             return default
 
     def __setitem__(self, key: str, value: list[dict[str, Any]]) -> None:
+        self._validate_session_id(key)
+
         def _set(conn, cursor):
             self._write_messages(cursor, key, value)
 
@@ -1388,12 +1447,15 @@ class SQLiteChatHistoryStore:
 
     def move_to_end(self, key: str) -> None:
         """Touch the session to update last_accessed timestamp."""
+        self._validate_session_id(key)
 
         def _touch(conn, cursor):
             self._upsert_session_row(cursor, key, _get_timestamp())
             # R7: move_to_end can insert a new empty session (e.g. via
             # upstream callers touching a non-existent key). Enforce the
             # session cap so a spray of distinct keys cannot bypass the limit.
+            # Kept inline (not delegated) because the R4 regression test pins
+            # exactly one COUNT query inside move_to_end's source.
             count = cursor.execute("SELECT COUNT(*) FROM chat_sessions").fetchone()[0]
             if count > self.max_sessions:
                 limit_to_delete = count - self.max_sessions
@@ -1436,6 +1498,7 @@ class SQLiteChatHistoryStore:
 
     def __delitem__(self, key: str) -> None:
         """Delete a session and its associated messages, raising KeyError if missing."""
+        self._validate_session_id(key)
         deleted = False
 
         def _del(conn, cursor):
@@ -1465,6 +1528,7 @@ class SQLiteChatHistoryStore:
         """
         if len(args) > 1:
             raise TypeError(f"pop expected at most 2 arguments, got {1 + len(args)}")
+        self._validate_session_id(key)
 
         def _pop(conn, cursor):
             val = self._read_messages(cursor, key)

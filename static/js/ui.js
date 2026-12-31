@@ -2706,7 +2706,9 @@ const formatMarketCap = (value) => {
     value === null ||
     value === undefined ||
     value === "" ||
-    typeof value === "boolean"
+    typeof value === "boolean" ||
+    typeof value === "object" ||
+    (typeof value === "string" && value.trim() === "")
   ) {
     return "--";
   }
@@ -3197,8 +3199,15 @@ const drawSparkline = (wrapper, data) => {
     fillColorBottom = `rgba(${rgb}, 0.0)`;
   }
 
-  const min = Math.min(...prices);
-  const max = Math.max(...prices);
+  // Loop instead of Math.min(...prices): spreading a very large history
+  // (tens of thousands of points) overflows the argument stack and aborts
+  // the sparkline render.
+  let min = prices[0];
+  let max = prices[0];
+  for (let i = 1; i < prices.length; i += 1) {
+    if (prices[i] < min) min = prices[i];
+    if (prices[i] > max) max = prices[i];
+  }
   const range = max - min || 1;
   const padTop = 3;
   const padBottom = 3;
@@ -4588,8 +4597,13 @@ function renderAiTechnicalLinesSummary(wrapper, data) {
         summaryBox,
         chartContainer.nextSibling,
       );
+    } else {
+      // No anchor to attach the summary to (detached/minimal card): bail out
+      // instead of dereferencing a detached box on the next line.
+      summaryBox = null;
     }
   }
+  if (!summaryBox) return;
 
   if (!data || !data.summary) {
     summaryBox.classList.add("hidden");

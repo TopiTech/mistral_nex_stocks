@@ -50,11 +50,23 @@ def wrap_cdata(text: str | None) -> str:
 
 
 def sanitize_log_text(value: object) -> str:
-    """Strip C0 control characters (0x00-0x1F, 0x7F) to prevent CRLF log injection."""
+    """Strip C0/C1 control characters and Unicode line separators from log text.
+
+    Removes 0x00-0x1F, 0x7F, the C1 range 0x80-0x9F (which contains NEL,
+    U+0085) and U+2028/U+2029 so crafted values cannot forge additional log
+    lines in text, JSON or JavaScript log viewers.
+    """
     # Only None is "no value": falsy-but-meaningful values (0, False) must not
     # collapse to an empty string in log output.
     text = "" if value is None else str(value)
-    return "".join(ch for ch in text if ord(ch) >= 32 and ord(ch) != 127)
+    return "".join(
+        ch
+        for ch in text
+        if ord(ch) >= 32
+        and ord(ch) != 127
+        and not 0x80 <= ord(ch) <= 0x9F
+        and ord(ch) not in (0x2028, 0x2029)
+    )
 
 
 def safe_log_message(record: logging.LogRecord) -> str:
@@ -99,12 +111,19 @@ def _token_mask(token):
     return f"{t[:2]}...{t[-2:]}"
 
 
-def _is_valid_api_key(value, min_length=8):
-    """Validate API key format for minimum length and no whitespace."""
+# Upper bound for a provider API key. Real provider tokens are well below
+# this; the cap stops a 1 MiB request body from being accepted as a "key" and
+# persisted to keyring/config or echoed into a multi-megabyte Authorization
+# header on every upstream request.
+API_KEY_MAX_LENGTH = 4096
+
+
+def _is_valid_api_key(value, min_length=8, max_length=API_KEY_MAX_LENGTH):
+    """Validate API key format: bounded length and no whitespace/control chars."""
     if not value or not isinstance(value, str):
         return False
     token = value.strip()
-    if len(token) < min_length:
+    if len(token) < min_length or len(token) > max_length:
         return False
     # Reject control characters as well as whitespace: a NUL cannot be placed
     # in os.environ and would otherwise fail after the config was committed.

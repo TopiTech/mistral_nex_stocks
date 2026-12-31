@@ -52,7 +52,9 @@ class AIChatRequest(BaseModel):
         ..., pattern=r"^[A-Za-z0-9_-]{16,128}$", description="Client operation idempotency token"
     )
     conversation_scope: str | None = Field(
-        default=None, description="Client conversation scope token"
+        default=None,
+        max_length=128,
+        description="Client conversation scope token (max 128 chars)",
     )
     sector: str | None = Field(
         default=None, max_length=120, description="Optional stock sector override"
@@ -179,7 +181,9 @@ class AIAnalyzeV2Request(BaseModel):
         ..., pattern=r"^[A-Za-z0-9_-]{16,128}$", description="Client operation idempotency token"
     )
     conversation_scope: str | None = Field(
-        default=None, description="Client conversation scope token"
+        default=None,
+        max_length=128,
+        description="Client conversation scope token (max 128 chars)",
     )
     sector: str | None = Field(
         default=None, max_length=120, description="Optional stock sector override"

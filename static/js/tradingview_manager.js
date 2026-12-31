@@ -20,6 +20,27 @@
   let _tickerTapeGeneration = 0;
   let _chartGeneration = 0;
   const _containerClearGenerations = new Map();
+  // External CDN scripts can hang without firing load/error (blocked proxy,
+  // stalled TCP). Without a bound the chart/ticker stay blank forever with
+  // no retry surface, so treat a hung load like a load failure.
+  const TV_SCRIPT_LOAD_TIMEOUT_MS = 15000;
+  const _armScriptLoadTimeout = (scriptEl, onTimeout) => {
+    if (typeof setTimeout !== "function") return;
+    const timerId = setTimeout(() => {
+      scriptEl._loadTimeoutId = null;
+      onTimeout();
+    }, TV_SCRIPT_LOAD_TIMEOUT_MS);
+    if (timerId && typeof timerId.unref === "function") timerId.unref();
+    scriptEl._loadTimeoutId = timerId;
+  };
+  const _clearScriptLoadTimeout = (scriptEl) => {
+    if (scriptEl && scriptEl._loadTimeoutId) {
+      if (typeof clearTimeout === "function") {
+        clearTimeout(scriptEl._loadTimeoutId);
+      }
+      scriptEl._loadTimeoutId = null;
+    }
+  };
 
   const DEFAULT_TAPE_SYMBOLS = [
     { proName: "INDEX:NKY", title: "日経225", description: "日経225" },
@@ -797,11 +818,20 @@
         script.nonce = nonce;
       }
 
+      script.onload = () => {
+        _clearScriptLoadTimeout(script);
+      };
       script.onerror = () => {
+        _clearScriptLoadTimeout(script);
         if (currentGen !== _tickerTapeGeneration) return;
         this.clearContainer(container);
         container.classList.remove("active");
       };
+      _armScriptLoadTimeout(script, () => {
+        if (currentGen !== _tickerTapeGeneration) return;
+        if (script.isConnected === false) return;
+        script.onerror();
+      });
 
       widgetContainer.appendChild(script);
       if (currentGen === _tickerTapeGeneration && container.isConnected) {
@@ -1098,6 +1128,7 @@
           // Failed or already finished loading without exposing
           // TradingView.widget — remove the stale tag so we recreate a fresh
           // <script> instead of attaching a load listener that will never fire.
+          _clearScriptLoadTimeout(tvScript);
           tvScript.remove();
           tvScript = null;
         }
@@ -1132,7 +1163,10 @@
           tvScript.async = true;
           const nonce = document.querySelector("script[nonce]")?.nonce || "";
           if (nonce) tvScript.nonce = nonce;
-          tvScript.onload = () => handleLoaded(tvScript);
+          tvScript.onload = () => {
+            _clearScriptLoadTimeout(tvScript);
+            handleLoaded(tvScript);
+          };
           registerErrorTarget(tvScript);
           // (L15, 2026-11-07 review) a failed CDN load left a dead script
           // element in the DOM forever: every retry re-attached a `load`
@@ -1140,6 +1174,7 @@
           // chart silently stayed blank. Surface the failure and remove the
           // element so the next renderAdvancedChart creates a fresh one.
           tvScript.onerror = () => {
+            _clearScriptLoadTimeout(tvScript);
             console.error("TradingView: Failed to load the tv.js script");
             if (tvScript.dataset) {
               tvScript.dataset.loadFailed = "true";
@@ -1195,6 +1230,11 @@
               }
             }
           };
+          _armScriptLoadTimeout(tvScript, () => {
+            if (tvScript.dataset?.loaded === "true") return;
+            if (window.TradingView && window.TradingView.widget) return;
+            if (typeof tvScript.onerror === "function") tvScript.onerror();
+          });
           document.head.appendChild(tvScript);
         } else if (tvScript.dataset?.loadFailed !== "true") {
           // 読み込み中スクリプトへの古い待ち閉包を除去してから積む

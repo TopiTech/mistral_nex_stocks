@@ -920,7 +920,9 @@ function formatPrice(value, stock) {
     value === null ||
     value === undefined ||
     value === "" ||
-    typeof value === "boolean"
+    typeof value === "boolean" ||
+    typeof value === "object" ||
+    (typeof value === "string" && value.trim() === "")
   ) {
     return `${prefix}--`;
   }

@@ -76,9 +76,21 @@ def normalize_search_limit(
 
 
 def normalize_market(market, default="us"):
-    """Validates and normalizes market identifier."""
-    raw = market.strip() if isinstance(market, str) else market
-    value = str(raw or default).strip().lower()
+    """Validates and normalizes market identifier.
+
+    Only ``None`` and blank strings fall back to *default*. Every other
+    non-string value — including falsy ``0`` / ``False`` / ``[]`` — is rejected
+    as invalid instead of being coerced into the default market, so a client
+    payload such as ``{"market": false}`` fails validation rather than being
+    silently treated as the US market.
+    """
+    if market is None:
+        raw_text = ""
+    elif isinstance(market, str):
+        raw_text = market.strip()
+    else:
+        return None
+    value = (raw_text or str(default or "")).strip().lower()
     return value if value in VALID_MARKETS else None
 
 

@@ -283,9 +283,28 @@ def api_update_portfolio() -> Any:
             avg_fx_rate=persisted_fx_rate,
         )
 
-        _invalidate_sse_payload_cache()
-        announce_current_market_state()
-        announce_real_market_state()
+        # The holding is already persisted at this point; SSE notification is
+        # best-effort follow-up, so a broadcast failure must not turn a
+        # durable update into HTTP 500 (same contract as
+        # routes.stocks.common._announce_watchlist_state).
+        try:
+            _invalidate_sse_payload_cache()
+        except Exception as exc:
+            current_app.logger.warning(
+                "Failed to invalidate SSE payload cache after portfolio update: %s", exc
+            )
+        for _mode_label, _announce in (
+            ("current", announce_current_market_state),
+            ("real", announce_real_market_state),
+        ):
+            try:
+                _announce()
+            except Exception as exc:
+                current_app.logger.warning(
+                    "Failed to announce %s market state after portfolio update: %s",
+                    _mode_label,
+                    exc,
+                )
     schedule_sync_all_stocks_now()
     response_payload: dict[str, Any] = {}
     if warnings:

@@ -15,6 +15,7 @@
       this._modalReturnFocusTarget = null;
       this._modalReturnFocusTargets = new WeakMap();
       this._unsubState = null;
+      this._srTableCache = null;
 
       this.bindEvents();
       this.bindState();
@@ -108,6 +109,7 @@
         this._unsubState();
         this._unsubState = null;
       }
+      this._srTableCache = null;
       window.removeEventListener("keydown", this._keydownHandler);
       if (this.els.motionBtn && this._onMotionClick) {
         this.els.motionBtn.removeEventListener("click", this._onMotionClick);
@@ -514,6 +516,31 @@
     updateScreenReaderTable(data) {
       const tableContainer = this.els.srTableContainer;
       if (!tableContainer) return;
+      const stocks = data.stockList || [];
+      const selectedSymbol = data.selectedSymbol || "";
+      const cached = this._srTableCache;
+      const cacheValid =
+        cached &&
+        cached.stockList === stocks &&
+        cached.table.isConnected !== false &&
+        (typeof tableContainer.contains !== "function" ||
+          tableContainer.contains(cached.table));
+
+      if (cacheValid) {
+        // FE-04: arrow-key selection changes only move the highlight; rebuilding
+        // the whole table per keypress churned thousands of nodes on the same
+        // thread as the 60 fps orbit render loop. Patch caption/rows in place
+        // and rebuild only when the stock list itself was replaced.
+        cached.caption.textContent = `現在選択中の基準銘柄: ${selectedSymbol || "未選択"}`;
+        for (const row of cached.rows) {
+          const isSelected = row.symbol === selectedSymbol;
+          row.tr.className = isSelected ? "sr-selected-row" : "";
+          row.positionCell.textContent = isSelected
+            ? "中央（基準銘柄）"
+            : row.tierLabel;
+        }
+        return;
+      }
 
       tableContainer.textContent = "";
 
@@ -522,7 +549,7 @@
       table.setAttribute("aria-label", "市場観測所 軌道銘柄一覧");
 
       const caption = document.createElement("caption");
-      caption.textContent = `現在選択中の基準銘柄: ${data.selectedSymbol || "未選択"}`;
+      caption.textContent = `現在選択中の基準銘柄: ${selectedSymbol || "未選択"}`;
       table.appendChild(caption);
 
       const thead = document.createElement("thead");
@@ -539,11 +566,11 @@
       table.appendChild(thead);
 
       const tbody = document.createElement("tbody");
-      const stocks = data.stockList || [];
+      const rows = [];
 
       for (const st of stocks) {
         const tr = document.createElement("tr");
-        if (st.symbol === data.selectedSymbol) {
+        if (st.symbol === selectedSymbol) {
           tr.className = "sr-selected-row";
         }
 
@@ -571,10 +598,9 @@
             : "--";
 
         const tdPos = document.createElement("td");
+        const tierLabel = st.tier || "軌道上";
         tdPos.textContent =
-          st.symbol === data.selectedSymbol
-            ? "中央（基準銘柄）"
-            : st.tier || "軌道上";
+          st.symbol === selectedSymbol ? "中央（基準銘柄）" : tierLabel;
 
         tr.appendChild(tdSym);
         tr.appendChild(tdName);
@@ -583,10 +609,17 @@
         tr.appendChild(tdCap);
         tr.appendChild(tdPos);
         tbody.appendChild(tr);
+        rows.push({
+          tr,
+          symbol: st.symbol,
+          positionCell: tdPos,
+          tierLabel,
+        });
       }
 
       table.appendChild(tbody);
       tableContainer.appendChild(table);
+      this._srTableCache = { stockList: stocks, table, caption, rows };
     }
 
     openHelpModal() {

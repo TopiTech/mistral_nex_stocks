@@ -37,6 +37,36 @@ from utils.normalization import normalize_search_limit
 from utils.threading import DaemonThreadPoolExecutor
 
 logger = logging.getLogger(__name__)
+
+_REAL_TIME_SLEEP = time.sleep
+
+
+def _wait_retry_delay(delay: float, cancel_event: threading.Event | None) -> bool:
+    """Sleep between DDGS attempts; return True when canceled or shutting down.
+
+    W6-L3: the retry backoff used a bare time.sleep when no caller cancel_event
+    was supplied, so process shutdown could not interrupt it. Prefer the
+    caller's event, then the app shutdown event, while still honoring tests
+    that monkeypatch time.sleep.
+    """
+    if cancel_event is not None:
+        return cancel_event.wait(delay)
+    shutdown_event = None
+    try:
+        from app_state import app_state
+
+        shutdown_event = app_state.execution.shutdown_event
+    except Exception:
+        shutdown_event = None
+    if isinstance(shutdown_event, threading.Event):
+        if time.sleep is _REAL_TIME_SLEEP:
+            return shutdown_event.wait(delay)
+        time.sleep(delay)
+        return shutdown_event.is_set()
+    time.sleep(delay)
+    return False
+
+
 _DDGS_EXEC_CONTROL: ContextVar[tuple[float, threading.Event] | None] = ContextVar(
     "ddgs_exec_control", default=None
 )
@@ -314,12 +344,8 @@ def ddgs_news_search(
                     delay = random.uniform(0.1, 0.25)
                     if eff_deadline is not None:
                         delay = min(delay, max(0.0, eff_deadline - time.monotonic()))
-                    if delay > 0:
-                        if eff_cancel is not None:
-                            if eff_cancel.wait(delay):
-                                return []
-                        else:
-                            time.sleep(delay)
+                    if delay > 0 and _wait_retry_delay(delay, eff_cancel):
+                        return []
 
         if last_exc:
             _availability_tracker.record_failure("news search", last_exc)
@@ -450,12 +476,8 @@ def ddgs_text_search(
                     delay = random.uniform(0.1, 0.25)
                     if eff_deadline is not None:
                         delay = min(delay, max(0.0, eff_deadline - time.monotonic()))
-                    if delay > 0:
-                        if eff_cancel is not None:
-                            if eff_cancel.wait(delay):
-                                return []
-                        else:
-                            time.sleep(delay)
+                    if delay > 0 and _wait_retry_delay(delay, eff_cancel):
+                        return []
 
         if last_exc:
             _availability_tracker.record_failure("text search", last_exc)

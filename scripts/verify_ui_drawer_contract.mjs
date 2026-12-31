@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import path from "node:path";
 import vm from "node:vm";
 import { extractFunction } from "./_brace_matcher.mjs";
 
@@ -10,6 +11,7 @@ import { extractFunction } from "./_brace_matcher.mjs";
 // 不可視になる(またはドロワー内に取り残されて消せなくなる)。実ソースから
 // 該当関数を取り出し、最小のフェイク DOM 上で両方向の挙動を検証する。
 
+const ROOT = path.resolve(import.meta.dirname, "..");
 const UI_PATH = "static/js/ui.js";
 const CHART_PATH = "static/js/chart.js";
 
@@ -159,8 +161,8 @@ function findByClass(root, className) {
   return found;
 }
 
-const uiSource = readFileSync(UI_PATH, "utf8");
-const chartSource = readFileSync(CHART_PATH, "utf8");
+const uiSource = readFileSync(path.join(ROOT, UI_PATH), "utf8");
+const chartSource = readFileSync(path.join(ROOT, CHART_PATH), "utf8");
 
 function loadWidget() {
   const { byId, document } = createFakeDocument();

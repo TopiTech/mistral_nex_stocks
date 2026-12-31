@@ -61,7 +61,10 @@ jobs:
         run: npm run lint
 
       - name: Check Prettier formatting
-        run: npx prettier --check "static/js/**/*.js" "static/js/api_client.ts" "chrome_extension/**/*.js" "scripts/**/*.mjs" "eslint.config.mjs"
+        # Single source of truth for the checked globs is the package.json
+        # `format:check` script (shared with `npm run build`), so CI cannot
+        # drift from the local build gate.
+        run: npm run format:check
 
       - name: Audit npm dependencies
         run: npm audit --audit-level=high

@@ -64,6 +64,11 @@ def strip_trailing_commas(text: str) -> str:
 
 
 _CHAT_CONTENT_PROVIDER_ERROR = "(AIサービスから有効な応答を取得できませんでした)"
+# Deeply nested dict content raises RecursionError from json.dumps/str (the
+# helpers must always return a str, never propagate that to the stream/repair
+# pipeline), so it gets the same failure-sentinel treatment as other
+# unextractable responses.
+_CHAT_CONTENT_TOO_DEEP = "(応答構造が深すぎるため抽出できませんでした)"
 _CHAT_CONTENT_FAILURE_PREFIXES = (
     _CHAT_CONTENT_PROVIDER_ERROR,
     "(空の応答が返されました)",
@@ -75,6 +80,7 @@ _CHAT_CONTENT_FAILURE_PREFIXES = (
     # pipeline treated the sentinel string as usable content and burned a
     # provider call "repairing" it instead of failing fast to the fallback.
     "(思考プロセスのみの応答でした)",
+    _CHAT_CONTENT_TOO_DEEP,
 )
 
 
@@ -589,8 +595,19 @@ def extract_chat_content(response, preserve_for_history: bool = False):
             # Try json serialization as fallback
             try:
                 return json.dumps(content, ensure_ascii=False, allow_nan=False)
+            except RecursionError:
+                logger.warning(
+                    "extract_chat_content: dict content is too deeply nested to serialize"
+                )
+                return _CHAT_CONTENT_TOO_DEEP
             except (TypeError, ValueError):
-                return str(content)
+                try:
+                    return str(content)
+                except RecursionError:
+                    logger.warning(
+                        "extract_chat_content: dict content is too deeply nested to stringify"
+                    )
+                    return _CHAT_CONTENT_TOO_DEEP
 
         # Case 4: content is None or missing
         if content is None:
@@ -607,7 +624,7 @@ def extract_chat_content(response, preserve_for_history: bool = False):
         )
         return f"(不予期の応答形式: {type(content).__name__})"
 
-    except (ValueError, TypeError, KeyError) as exc:
+    except (ValueError, TypeError, KeyError, RecursionError) as exc:
         logger.warning(
             "extract_chat_content: response parsing failed error_type=%s",
             type(exc).__name__,
@@ -689,7 +706,7 @@ def normalize_chat_parse_payload(response: Any) -> dict[str, Any] | None:
     if hasattr(payload, "model_dump"):
         try:
             return payload.model_dump()
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             return None
     if isinstance(payload, str):
         try:
@@ -700,7 +717,10 @@ def normalize_chat_parse_payload(response: Any) -> dict[str, Any] | None:
             )
             if isinstance(parsed_payload, dict):
                 return parsed_payload
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
+            # RecursionError (RuntimeError subclass) escapes json.loads for
+            # pathologically nested JSON; treat it like any other
+            # unparseable content so callers fall back instead of crashing.
             pass
         # Fallback to local extract_json_payload for strings with thinking tags or markdown fences
         try:
@@ -1429,6 +1449,64 @@ def _normalize_analysis_aliases(result: dict[str, Any]) -> dict[str, Any]:
     return res
 
 
+def _sanitize_non_finite_numbers(value: Any) -> dict[str, Any]:
+    """Return a copy of *value* with NaN/Inf floats replaced by ``None``.
+
+    LLM JSON can carry ``NaN``/``Infinity`` literals (from a repaired parse) or
+    numbers that overflow to infinity (e.g. ``10**400``) in fields the
+    normalizer passes through untouched. The normalized analysis result is
+    streamed through strict JSON (``allow_nan=False``), which raises on them and
+    aborts the whole response, so every float leaf — including unknown extra
+    keys and nested containers — is normalized here. Iterative so deeply
+    nested extras cannot exhaust the interpreter stack; a repeated container
+    reference (cycle) is kept as-is instead of looping forever.
+    """
+    holder: list[Any] = [None]
+    # Maps a source container id to its cleaned copy. Repeated references
+    # (shared or cyclic) reuse the same copy instead of the raw container, so
+    # no unsanitized alias can slip back in.
+    cleaned_copies: dict[int, Any] = {}
+    stack: list[tuple[Any, Any, Any]] = [(holder, 0, value)]
+    while stack:
+        parent, key, node = stack.pop()
+        if isinstance(node, float):
+            parent[key] = node if math.isfinite(node) else None
+        elif isinstance(node, dict):
+            existing = cleaned_copies.get(id(node))
+            if existing is not None:
+                parent[key] = existing
+                continue
+            cleaned_dict: dict[Any, Any] = {}
+            cleaned_copies[id(node)] = cleaned_dict
+            parent[key] = cleaned_dict
+            for k, item in node.items():
+                if isinstance(item, (dict, list, tuple)):
+                    stack.append((cleaned_dict, k, item))
+                elif isinstance(item, float):
+                    cleaned_dict[k] = item if math.isfinite(item) else None
+                else:
+                    cleaned_dict[k] = item
+        elif isinstance(node, (list, tuple)):
+            existing = cleaned_copies.get(id(node))
+            if existing is not None:
+                parent[key] = existing
+                continue
+            cleaned_list: list[Any] = [None] * len(node)
+            cleaned_copies[id(node)] = cleaned_list
+            parent[key] = cleaned_list
+            for idx, item in enumerate(node):
+                if isinstance(item, (dict, list, tuple)):
+                    stack.append((cleaned_list, idx, item))
+                elif isinstance(item, float):
+                    cleaned_list[idx] = item if math.isfinite(item) else None
+                else:
+                    cleaned_list[idx] = item
+        else:
+            parent[key] = node
+    sanitized = holder[0]
+    return sanitized if isinstance(sanitized, dict) else {}
+
+
 def normalize_analysis_result(result: Any) -> dict[str, Any]:
     """Ensures all expected keys are present in the AI analysis result dictionary."""
     normalized = _normalize_analysis_aliases(dict(result) if isinstance(result, Mapping) else {})
@@ -1477,7 +1555,9 @@ def normalize_analysis_result(result: Any) -> dict[str, Any]:
     # sets fallback_used=True in build_fallback_analysis_result).
     normalized["fallback_used"] = bool(normalized.get("fallback_used", False))
 
-    return normalized
+    # Pass-through extras (and alias-sourced values) may still hold NaN/Inf
+    # floats that would fail strict JSON serialization / JSON.parse.
+    return _sanitize_non_finite_numbers(normalized)
 
 
 def validate_analysis_result(result):

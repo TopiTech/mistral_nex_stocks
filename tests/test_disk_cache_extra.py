@@ -139,3 +139,22 @@ def test_stats_skips_disappearing_entry_instead_of_reporting_zero(tmp_path, monk
     stats = cache.stats()
     assert stats["disk_cache_entries"] == 1
     assert stats["disk_cache_total_size_bytes"] == real_entry.stat().st_size
+
+
+def test_set_deeply_nested_payload_skips_instead_of_raising(tmp_path):
+    """RecursionError from json.dump on a pathologically deep payload is a
+    degraded cache write (like TypeError), not an unhandled crash for callers."""
+    from utils.disk_cache import StockDiskCache
+
+    cache = StockDiskCache(cache_dir=tmp_path / "c", enable_cleanup=False)
+    deep: list = []
+    node = deep
+    for _ in range(3000):
+        child: list = []
+        node.append(child)
+        node = child
+
+    cache.set("deep", deep)
+
+    assert cache.get("deep") is None
+    assert list((tmp_path / "c").glob("*.tmp")) == []

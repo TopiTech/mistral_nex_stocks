@@ -106,7 +106,11 @@ def _load_allowed_extension_origins():
                     origins.add(origin)
     except FileNotFoundError:
         logger.debug("Extension manifest not found, skipping")
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError, RecursionError) as exc:
+        # RecursionError is a RuntimeError subclass, not a ValueError: a
+        # pathologically nested manifest raised it from json.load straight
+        # through the trusted-origin gate (500 on every request) instead of
+        # degrading like any other malformed manifest.
         # R5: narrowed from bare ``Exception``. A malformed/unreadable manifest
         # must be recorded as a degraded status rather than silently swallowed,
         # because it directly determines the CORS origin allow-list. Unexpected
@@ -568,7 +572,7 @@ _is_allowed_shutdown_origin = is_allowed_trusted_origin
 
 
 def _is_loopback_ip(ip_str: str) -> bool:
-    if not ip_str:
+    if not ip_str or not isinstance(ip_str, str):
         return False
     ip_str = ip_str.strip().lower()
 
@@ -578,9 +582,21 @@ def _is_loopback_ip(ip_str: str) -> bool:
         inner = ip_str[1:bracket_end]
         rest = ip_str[bracket_end + 1 :]
         if rest:
-            if not rest.startswith(":") or not rest[1:].isdigit():
+            if not rest.startswith(":"):
                 return False
-            port_num = int(rest[1:])
+            port_text = rest[1:]
+            # str.isdigit() accepts non-ASCII digit characters (e.g. the
+            # superscript two) that int() rejects, and int() itself refuses
+            # digit strings beyond its conversion limit, so an unchecked
+            # conversion raised ValueError out of this boolean helper on
+            # attacker-shaped address strings. Require ASCII digits and treat
+            # conversion failures as "not loopback".
+            if not port_text.isascii() or not port_text.isdigit():
+                return False
+            try:
+                port_num = int(port_text)
+            except ValueError:
+                return False
             if port_num < 1 or port_num > 65535:
                 return False
         try:

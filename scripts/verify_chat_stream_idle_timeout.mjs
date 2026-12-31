@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import path from "node:path";
 import vm from "node:vm";
 import { extractFunction as extractBalancedFunction } from "./_brace_matcher.mjs";
 
@@ -11,6 +12,7 @@ import { extractFunction as extractBalancedFunction } from "./_brace_matcher.mjs
 // 実ソースから該当関数を取り出し、沈黙時に isStreamFallback で失敗して
 // 既存のポーリング経路へ落ちることを検証する。
 
+const ROOT = path.resolve(import.meta.dirname, "..");
 const API_PATH = "static/js/api.js";
 
 function fail(message) {
@@ -51,7 +53,7 @@ function extractFunction(source, name, sourcePath) {
 }
 
 function readApiSource() {
-  return readFileSync(API_PATH, "utf8");
+  return readFileSync(path.join(ROOT, API_PATH), "utf8");
 }
 
 function readIdleTimeoutConstant(source) {

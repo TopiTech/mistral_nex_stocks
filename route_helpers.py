@@ -1568,6 +1568,25 @@ def _chat_error_from_validation(exc: ValidationError) -> tuple[Any, int]:
             details={"reason": "request_token must be a 16-128 character URL-safe token"},
             status_code=400,
         )
+    # Optional fields are validated by the schema too; surface them as typed
+    # INVALID_INPUT errors (matching analyze-v2) instead of a generic
+    # "malformed JSON" envelope.
+    for opt_field in ("sector", "industry", "market_cap", "pe_ratio"):
+        if any((candidate.get("loc") or (None,))[0] == opt_field for candidate in errors):
+            return error_response(
+                ErrorCode.INVALID_INPUT,
+                details={"reason": f"{opt_field} が不正です", "fields": [opt_field]},
+                status_code=400,
+            )
+    if any((candidate.get("loc") or (None,))[0] == "conversation_scope" for candidate in errors):
+        return error_response(
+            ErrorCode.INVALID_INPUT,
+            details={
+                "reason": "conversation_scope must be a string",
+                "fields": ["conversation_scope"],
+            },
+            status_code=400,
+        )
     return error_response(ErrorCode.MALFORMED_INPUT)
 
 

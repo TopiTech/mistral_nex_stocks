@@ -11,9 +11,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from utils.validators import (
+    _is_chat_content_failure,
     extract_chat_content,
     extract_json_payload,
     normalize_analysis_result,
+    normalize_chat_parse_payload,
     safe_parse_analysis_result,
     validate_analysis_result,
 )
@@ -314,6 +316,99 @@ class TemplateConfigSchemaTestCase(unittest.TestCase):
         self.assertEqual(dumped["openai_model"], "gpt-4o")
         self.assertEqual(dumped["openai_embeddings_model"], "text-embedding-3-large")
         self.assertTrue(dumped["is_beta_provider"])
+
+
+class DeeplyNestedProviderContentTestCase(unittest.TestCase):
+    """RecursionError (a RuntimeError subclass) must not escape the parsers.
+
+    json.loads / json.dumps raise RecursionError on pathologically nested
+    input, and the helpers only caught ValueError/TypeError/KeyError. That let
+    a deeply nested provider payload crash the extraction path instead of
+    yielding the documented failure sentinel / None fallback.
+    """
+
+    @staticmethod
+    def _deep_dict(depth: int = 5000) -> dict:
+        root: dict = {}
+        node = root
+        for _ in range(depth):
+            child: dict = {}
+            node["a"] = child
+            node = child
+        return root
+
+    def test_extract_chat_content_deep_dict_returns_failure_sentinel(self):
+        response = {"choices": [{"message": {"content": self._deep_dict()}}]}
+        content = extract_chat_content(response)
+        self.assertIsInstance(content, str)
+        self.assertTrue(_is_chat_content_failure(content))
+
+    def test_normalize_chat_parse_payload_deep_json_string_returns_none(self):
+        response = {"choices": [{"message": {"content": "[" * 5000 + "]" * 5000}}]}
+        self.assertIsNone(normalize_chat_parse_payload(response))
+
+    def test_safe_parse_analysis_result_deep_content_falls_back(self):
+        response = {"choices": [{"message": {"content": "[" * 5000 + "]" * 5000}}]}
+        result = safe_parse_analysis_result(
+            response, "test-key", repair_func=lambda _key, _content: ({}, "")
+        )
+        self.assertFalse(result["parsed"])
+        self.assertTrue(result["fallback_used"])
+
+
+class NonFiniteAnalysisResultTestCase(unittest.TestCase):
+    """normalize_analysis_result must leave only strict-JSON-safe leaves."""
+
+    def test_unknown_extra_fields_with_non_finite_floats_are_sanitized(self):
+        result = normalize_analysis_result(
+            {
+                "recommendation": "買い",
+                "sentiment": "強気",
+                "rating": float("nan"),
+                "extra": {"score": float("inf"), "history": [1.0, float("-inf")]},
+            }
+        )
+        # Strict JSON serialization (the SSE / stream contract) must succeed.
+        decoded = json.loads(json.dumps(result, ensure_ascii=False, allow_nan=False))
+        self.assertIsNone(decoded["rating"])
+        self.assertEqual(decoded["extra"]["score"], None)
+        self.assertEqual(decoded["extra"]["history"], [1.0, None])
+        self.assertEqual(decoded["recommendation"], "買い")
+
+    def test_safe_parse_sanitizes_parsed_payload_extras(self):
+        response = {
+            "choices": [
+                {
+                    "message": {
+                        "parsed": {
+                            "recommendation": "買い",
+                            "sentiment": "強気",
+                            "upside": float("inf"),
+                            "notes": [float("nan")],
+                        }
+                    }
+                }
+            ]
+        }
+        result = safe_parse_analysis_result(
+            response, "test-key", repair_func=lambda _key, _content: ({}, "")
+        )
+        json.dumps(result, ensure_ascii=False, allow_nan=False)
+        self.assertTrue(result["parsed"])
+        self.assertIsNone(result["upside"])
+        self.assertEqual(result["notes"], [None])
+
+    def test_shared_and_cyclic_references_are_sanitized(self):
+        shared = {"score": float("nan")}
+        cyclic: dict = {"v": float("inf")}
+        cyclic["self"] = cyclic
+        result = normalize_analysis_result(
+            {"sentiment": "強気", "p": shared, "q": shared, "loop": cyclic}
+        )
+        self.assertIsNone(result["p"]["score"])
+        self.assertIsNone(result["q"]["score"])  # shared copy, not the raw alias
+        self.assertIsNone(result["loop"]["v"])
+        self.assertIs(result["loop"]["self"], result["loop"])
 
 
 if __name__ == "__main__":

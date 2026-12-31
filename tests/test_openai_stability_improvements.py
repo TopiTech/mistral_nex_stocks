@@ -377,3 +377,20 @@ def test_verify_openai_connection_accepts_models_key_and_root_list() -> None:
     assert res["ok"] is True
     assert res["models"] == ["llama3.2", "qwen2.5:14b"]
     assert res["configured_model_available"] is True
+
+
+def test_parse_stream_error_status_accepts_numeric_strings_and_never_raises() -> None:
+    """In-band stream error statuses: valid strings parse, hostile ones fall back.
+
+    str.isdigit() is True for non-ASCII digits such as the superscript two,
+    which int() rejects, and int() itself raises on digit strings beyond the
+    conversion limit; this helper is called directly in the stream loop, so a
+    ValueError would abort the whole SSE response.
+    """
+    assert os_mod._parse_stream_error_status({"status": " 503 "}) == 503
+    assert os_mod._parse_stream_error_status({"status_code": "400"}) == 400
+    assert os_mod._parse_stream_error_status({"status": 429}) == 429
+    assert os_mod._parse_stream_error_status({"status": "\u00b2"}) == 502
+    assert os_mod._parse_stream_error_status({"status": "9" * 5000}) == 502
+    assert os_mod._parse_stream_error_status({"status": "200"}) == 502
+    assert os_mod._parse_stream_error_status({"status": True}) == 502

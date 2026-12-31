@@ -475,10 +475,19 @@ def _parse_stream_error_status(err_obj: Any) -> int:
             raw = err_obj.get(key)
             if isinstance(raw, int) and not isinstance(raw, bool) and 400 <= raw <= 599:
                 return raw
-            if isinstance(raw, str) and raw.strip().isdigit():
-                parsed = int(raw.strip())
-                if 400 <= parsed <= 599:
-                    return parsed
+            if isinstance(raw, str):
+                stripped = raw.strip()
+                # isdigit() accepts non-ASCII digits (e.g. superscript two)
+                # that int() rejects, and int() refuses digit strings over
+                # the interpreter's conversion limit, so guard the
+                # conversion instead of letting ValueError escape.
+                if stripped.isascii() and stripped.isdigit():
+                    try:
+                        parsed = int(stripped)
+                    except ValueError:
+                        continue
+                    if 400 <= parsed <= 599:
+                        return parsed
     return 502
 
 

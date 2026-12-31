@@ -1260,6 +1260,7 @@ function connectSSE(overrideMode) {
         typeof FAST_FETCH_TIMEOUT_MS === "number"
           ? FAST_FETCH_TIMEOUT_MS
           : 10000,
+        ticketAbortController.signal,
       );
       if (!ticketData?.ok) {
         $logger.warn(

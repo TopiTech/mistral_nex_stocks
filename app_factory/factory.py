@@ -7,10 +7,12 @@ bootstrap完了フラグと `bootstrap()` 本体は `app` シムが所有・解�
 from __future__ import annotations
 
 import logging
+import math
 import os
 from typing import Any, cast
 
 from flask import Flask, current_app
+from flask.json.provider import DefaultJSONProvider
 
 from app_factory.hooks import (
     _enforce_sec_fetch_site_check,
@@ -32,6 +34,37 @@ from routes.pages import pages_bp
 from security_config import init_security
 
 # #region Application Factory
+
+
+def _finite_json_value(value: Any) -> Any:
+    """Replace non-finite floats with ``None`` so responses stay valid JSON.
+
+    Flask's default JSON provider allows ``NaN``/``Infinity`` literals, which
+    the browser's strict ``JSON.parse`` rejects for the whole response. Legacy
+    cache entries or merged snapshot rows can still carry such values even when
+    the data builders are finite-safe, so the API boundary guarantees strict
+    JSON for every success and error payload.
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {key: _finite_json_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite_json_value(item) for item in value]
+    return value
+
+
+class StrictJSONProvider(DefaultJSONProvider):
+    """JSON provider that never emits non-standard ``NaN``/``Infinity``."""
+
+    def dumps(self, obj: Any, **kwargs: Any) -> str:
+        kwargs.setdefault("allow_nan", False)
+        try:
+            return super().dumps(obj, **kwargs)
+        except ValueError as exc:
+            if "Out of range float values" not in str(exc):
+                raise
+            return super().dumps(_finite_json_value(obj), **kwargs)
 
 
 def _close_current_thread_chat_db(exception=None):
@@ -128,6 +161,7 @@ def create_app(config_override: dict | None = None, skip_bootstrap: bool = False
     # (テンプレート/static の root_path 解決が変わらないようにするため)。
     # このモジュールに移動したことによる __name__ 変化の影響を受けないこと。
     app = Flask("app")
+    app.json = StrictJSONProvider(app)
     app.config["MNS_SKIP_BOOTSTRAP"] = skip_bootstrap
 
     # -- Apply config overrides before subsystem wiring/security init --

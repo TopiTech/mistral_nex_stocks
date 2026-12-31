@@ -56,6 +56,33 @@ def test_non_object_manifest_root_degrades_without_raising():
     app_state._extension_origins_cache_ts = 0.0
 
 
+def test_deeply_nested_manifest_degrades_without_raising():
+    """A pathologically nested manifest JSON raises RecursionError from
+    json.load (a RuntimeError, not a ValueError): it must degrade the
+    extension-origin status instead of escaping the handler and 500-ing
+    every request through the trusted-origin gate."""
+    app_state._extension_origins_cache_ts = 0.0
+    app_state._extension_origins_cache.clear()
+    deep_manifest = "[" * 5000 + "]" * 5000
+    with (
+        patch.dict(
+            os.environ,
+            {"MNS_ALLOWED_EXTENSION_ORIGINS": "", "MNS_EXTENSION_ORIGIN": ""},
+            clear=False,
+        ),
+        patch("pathlib.Path.exists", return_value=True),
+        patch("builtins.open", mock_open(read_data=deep_manifest)),
+    ):
+        origins = _load_allowed_extension_origins()
+
+    assert origins == set()
+    assert app_state._extension_manifest_status["ok"] is False
+    assert "manifest_load_error" in app_state._extension_manifest_status["error"]
+    # Force the next caller to reload the real manifest instead of inheriting
+    # this test's degraded cache entry.
+    app_state._extension_origins_cache_ts = 0.0
+
+
 def test_chart_image_authenticates_before_parsing_body(client):
     """An unauthenticated oversized body must fail at the auth gate, not 400."""
     with patch("routes.api_analysis.extract_api_key", return_value=""):

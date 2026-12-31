@@ -9,6 +9,7 @@ import shutil
 import time
 import uuid
 from pathlib import Path
+from typing import Any
 
 from config.paths import _ensure_runtime_dir
 from utils.threading import restrictive_umask_lock, safe_fdopen
@@ -204,7 +205,11 @@ def _migrate_legacy_runtime_file(source: Path, target: Path) -> bool:
 
 
 def _write_and_replace_with_lock(
-    data: dict, tmp_file: Path, target_file: Path, lock_file: Path
+    data: dict,
+    tmp_file: Path,
+    target_file: Path,
+    lock_file: Path,
+    sleep_fn: Any = None,
 ) -> tuple[int, int] | None:
     """Write JSON data to tmp_file and replace target_file with platform-appropriate locking.
 
@@ -217,8 +222,12 @@ def _write_and_replace_with_lock(
     later stat call.
     """
     if os.name == "nt":  # Windows
-        return _write_and_replace_with_msvcrt_lock(data, tmp_file, target_file, lock_file)
-    return _write_and_replace_with_fcntl_lock(data, tmp_file, target_file, lock_file)
+        return _write_and_replace_with_msvcrt_lock(
+            data, tmp_file, target_file, lock_file, sleep_fn
+        )
+    return _write_and_replace_with_fcntl_lock(
+        data, tmp_file, target_file, lock_file, sleep_fn
+    )
 
 
 def _target_stat_key(target_file: Path) -> tuple[int, int] | None:
@@ -281,9 +290,18 @@ def _safe_write_json(tmp_file: Path, data: dict) -> None:
 
 
 def _write_and_replace_with_fcntl_lock(
-    data: dict, tmp_file: Path, target_file: Path, lock_file: Path
+    data: dict,
+    tmp_file: Path,
+    target_file: Path,
+    lock_file: Path,
+    sleep_fn: Any = None,
 ) -> tuple[int, int] | None:
-    """Write and replace with POSIX fcntl.flock locking."""
+    """Write and replace with POSIX fcntl.flock locking.
+
+    ``sleep_fn`` lets save_config release the process-wide config lock while
+    waiting for a peer process' write lock (W6-M2); defaults to time.sleep.
+    """
+    sleep = sleep_fn if sleep_fn is not None else time.sleep
     try:
         import fcntl  # type: ignore[import-untyped]
 
@@ -311,7 +329,7 @@ def _write_and_replace_with_fcntl_lock(
                         raise
                     if attempt == _FCNTL_LOCK_MAX_RETRIES - 1:
                         raise RuntimeError("config write lock busy") from fl_err
-                    time.sleep(_FCNTL_LOCK_RETRY_DELAY_SEC)
+                    sleep(_FCNTL_LOCK_RETRY_DELAY_SEC)
             _safe_write_json(tmp_file, data)
             os.replace(tmp_file, target_file)
             _fsync_directory(target_file.parent)
@@ -338,9 +356,18 @@ def _write_and_replace_with_fcntl_lock(
 
 
 def _write_and_replace_with_msvcrt_lock(
-    data: dict, tmp_file: Path, target_file: Path, lock_file: Path
+    data: dict,
+    tmp_file: Path,
+    target_file: Path,
+    lock_file: Path,
+    sleep_fn: Any = None,
 ) -> tuple[int, int] | None:
-    """Write and replace with Windows msvcrt.locking."""
+    """Write and replace with Windows msvcrt.locking.
+
+    ``sleep_fn`` lets save_config release the process-wide config lock while
+    waiting for a peer process' write lock (W6-M2); defaults to time.sleep.
+    """
+    sleep = sleep_fn if sleep_fn is not None else time.sleep
     try:
         import msvcrt  # type: ignore[import-untyped]
         import random
@@ -367,7 +394,7 @@ def _write_and_replace_with_msvcrt_lock(
                     if attempt < max_lock_retries - 1:
                         base_delay = 0.05 + (0.01 * attempt)
                         jitter = random.SystemRandom().uniform(0.01, 0.05)
-                        time.sleep(min(base_delay + jitter, 0.5))
+                        sleep(min(base_delay + jitter, 0.5))
                         continue
                     raise RuntimeError(
                         f"msvcrt lock busy, failed to acquire lock on: {lock_file}"

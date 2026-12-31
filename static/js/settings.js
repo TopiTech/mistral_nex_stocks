@@ -19,6 +19,10 @@ let verifyOpenAIAbortController = null;
 let _currentCredentialsData = null;
 // 移動操作の多重実行ガード: 連打で同一スワップが2回適用されるのを防ぐ。
 const stocksMoveInFlight = new Set();
+// 並行移動中の各リクエストの中断トークン。別銘柄の移動を後続クリックが
+// abortすると先の移動が AbortError で黙って失われるため、開始時の abort は
+// 行わず pagehide 時にまとめて中断する。
+const stocksMoveAbortControllers = new Set();
 // 全銘柄初期化の多重実行ガード: 確認クリック中に再度クリックすると
 // 2 本目の POST が走っていた (FE-03)。
 let resetAllStocksInFlight = false;
@@ -241,11 +245,9 @@ async function moveStock(market, symbol, direction) {
   const moveKey = `${market}:${symbol}`;
   if (stocksMoveInFlight.has(moveKey)) return;
   stocksMoveInFlight.add(moveKey);
-  if (moveStock._abortController) {
-    moveStock._abortController.abort();
-  }
   const moveController =
     typeof AbortController === "function" ? new AbortController() : null;
+  if (moveController) stocksMoveAbortControllers.add(moveController);
   moveStock._abortController = moveController;
   try {
     const stocksObj = await fetchStocksForMarket(
@@ -300,6 +302,7 @@ async function moveStock(market, symbol, direction) {
       true,
     );
   } finally {
+    if (moveController) stocksMoveAbortControllers.delete(moveController);
     if (moveStock._abortController === moveController) {
       moveStock._abortController = null;
     }
@@ -1936,6 +1939,10 @@ if (
       moveStock._abortController.abort();
       moveStock._abortController = null;
     }
+    for (const moveController of stocksMoveAbortControllers) {
+      moveController.abort();
+    }
+    stocksMoveAbortControllers.clear();
     for (const timerId of _settingsStatusClearTimers.values()) {
       clearTimeout(timerId);
     }

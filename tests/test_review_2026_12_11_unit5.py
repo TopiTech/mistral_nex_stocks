@@ -112,7 +112,7 @@ def test_s6_14_df_to_records_and_calendar_overflow_and_decimal() -> None:
     df = pd.DataFrame(
         {
             "DecimalCol": [Decimal("12.34")],
-            "DateCol": [datetime(2026, 1, 2).date()],
+            "DateCol": [datetime(2026, 1, 2, tzinfo=ZoneInfo("Asia/Tokyo")).date()],
             "HugeFloat": [1e400],
         },
         index=pd.to_datetime(["2026-01-02"]),

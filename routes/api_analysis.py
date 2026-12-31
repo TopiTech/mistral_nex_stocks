@@ -979,7 +979,15 @@ def api_chat():
                     with chat_fetch_lock:
                         chat_fetch_inflight.pop(inflight_key, None)
                     if not already_fetching:
-                        _rollback_user_message()
+                        try:
+                            _rollback_user_message()
+                        finally:
+                            try:
+                                app_state.ai.chat_history.close()
+                            except Exception as close_exc:
+                                current_app.logger.debug(
+                                    "Failed to close chat_history on job cancel: %s", close_exc
+                                )
                     if result_holder is not None:
                         result_holder["error"] = RuntimeError("Chat job cancelled")
                         result_holder["done"].set()

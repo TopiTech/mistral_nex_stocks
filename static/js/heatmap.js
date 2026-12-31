@@ -1613,7 +1613,12 @@ document.addEventListener("DOMContentLoaded", () => {
       state.three.gridHelper = null;
     }
     if (state.three.renderer) {
-      state.three.renderer.dispose();
+      if (typeof state.three.renderer.dispose === "function") {
+        state.three.renderer.dispose();
+      }
+      if (typeof state.three.renderer.forceContextLoss === "function") {
+        state.three.renderer.forceContextLoss();
+      }
       state.three.renderer = null;
     }
     els.canvas3d?.replaceChildren?.();

@@ -36,6 +36,27 @@ class ExecutionState:
         self.background_threads: list[threading.Thread] = []
         self._threads_lock = threading.RLock()
 
+    def reset_after_fork(self) -> None:
+        """Reinitialize executors, locks, and shutdown flags in a forked child.
+
+        Inherited ``ThreadPoolExecutor._threads`` entries refer to parent OS
+        threads that do not exist after ``fork()``, so submitting into them
+        silently deadlocks queues. Replace pools without calling ``shutdown()``
+        on the inherited instances.
+        """
+        self.executor = DaemonThreadPoolExecutor(max_workers=5, max_queue_size=50)
+        self.data_executor = DaemonThreadPoolExecutor(max_workers=4, max_queue_size=30)
+        self.news_executor = DaemonThreadPoolExecutor(max_workers=4, max_queue_size=10)
+        self.sync_refresh_executor = DaemonThreadPoolExecutor(max_workers=1, max_queue_size=5)
+        self._sync_executor_lock = threading.Lock()
+        self.shutdown_event = threading.Event()
+        self._shutdown_lock = threading.Lock()
+        self._shutdown_done = False
+        self._shutdown_complete = threading.Event()
+        self._shutdown_owner_tid = None
+        self.background_threads = []
+        self._threads_lock = threading.RLock()
+
     def rotate_sync_refresh_executor(self) -> DaemonThreadPoolExecutor:
         """Replace a wedged single-worker sync executor so future syncs can run."""
         with self._sync_executor_lock:

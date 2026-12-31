@@ -37,8 +37,8 @@ NIKKEI225JP_INDEX_MAP: dict[str, int] = {
 }
 
 _ADR_LINE_RE = re.compile(r'A0\[\w+\]="([^"]+)"')
-_AJAX_INDEX_LINE_RE = re.compile(r'A\[(\d+)\]="([^"]+)"')
-_NDY_MIN_RE = re.compile(r"var NDY(\d+)V=(\d+(?:\.\d+)?),NDY\1Z=([+-]?\d+(?:\.\d+)?);")
+_AJAX_INDEX_LINE_RE = re.compile(r'A\[(\d{1,9})\]="([^"]+)"')
+_NDY_MIN_RE = re.compile(r"var NDY(\d{1,9})V=(\d+(?:\.\d+)?),NDY\1Z=([+-]?\d+(?:\.\d+)?);")
 _DIRECT_A0_RE = re.compile(r'var\s+A0\s*=\s*"([^"]+)"')
 
 
@@ -61,7 +61,10 @@ def parse_ajax_index_js(text: str, cache: dict[int, list[str]]) -> None:
     for line in text.splitlines():
         match = _AJAX_INDEX_LINE_RE.search(line)
         if match:
-            code = int(match.group(1))
+            try:
+                code = int(match.group(1))
+            except ValueError:
+                continue
             parts = match.group(2).split("_")
             if len(parts) >= 3:
                 cache[code] = parts
@@ -70,7 +73,10 @@ def parse_ajax_index_js(text: str, cache: dict[int, list[str]]) -> None:
 def parse_ndy_min_js(text: str, cache: dict[int, list[str]]) -> None:
     """Populate missing index entries in *cache* from ``ajax_NDY_min.js``."""
     for match in _NDY_MIN_RE.finditer(text):
-        code = int(match.group(1))
+        try:
+            code = int(match.group(1))
+        except ValueError:
+            continue
         if code not in cache:
             price_str = match.group(2)
             change_str = match.group(3)

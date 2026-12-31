@@ -673,6 +673,7 @@ def _get_trend_session() -> requests.Session:
     return s
 
 
+_ORIG_GET_TREND_SESSION = _get_trend_session
 _ORIG_HTTPX_CLIENT = httpx.Client
 _ORIG_CREATE_PINNED_TRANSPORT = create_pinned_outbound_httpx_transport
 _TREND_HTTPX_CLIENTS: set[httpx.Client] = set()
@@ -909,8 +910,12 @@ def _trend_get_with_safe_redirects(
     headers: dict[str, str],
     params: dict | None = None,
 ) -> Any:
-    session = _get_trend_session()
-    is_real_session = isinstance(session, requests.Session)
+    if _get_trend_session is _ORIG_GET_TREND_SESSION:
+        session: Any = None
+        is_real_session = True
+    else:
+        session = _get_trend_session()
+        is_real_session = isinstance(session, requests.Session)
     current_url = _validate_public_http_url(url, check_dns=is_real_session)
     current_params = params
     timeout_pair = (float(TREND_REQUEST_TIMEOUT[0]), float(TREND_REQUEST_TIMEOUT[1]))
@@ -964,7 +969,7 @@ def _request_json(
         body_bytes = _read_bounded_trend_bytes(response)
         if body_bytes is not None:
             try:
-                decoded = body_bytes.decode("utf-8")
+                decoded = body_bytes.decode("utf-8-sig")
             except UnicodeDecodeError:
                 encoding = getattr(response, "encoding", None)
                 enc = encoding if isinstance(encoding, str) and encoding else "utf-8"

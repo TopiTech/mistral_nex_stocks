@@ -50,6 +50,10 @@ def bootstrap(app: Flask) -> None:
         # threads do not survive fork, so this process re-runs bootstrap.
         # Clear readiness immediately so health probes never report ready while
         # re-bootstrap is running or if validation/startup fails.
+        is_fork_rebootstrap = (
+            app_module._app_bootstrap_pid is not None
+            and app_module._app_bootstrap_pid != os.getpid()
+        )
         app_state.bootstrap_ready.clear()
         app_module._app_bootstrap_done = False
 
@@ -78,6 +82,8 @@ def bootstrap(app: Flask) -> None:
         # Keep the entire critical path under the lock so concurrent callers cannot
         # double-start background threads or mark a half-initialized runtime ready.
         try:
+            if is_fork_rebootstrap:
+                app_state.execution.reset_after_fork()
             app_state.get_or_create_shutdown_token()
             app_state.initialize_yfinance_cache()
             # Older releases persisted portfolio fields in the reusable payload

@@ -1448,13 +1448,22 @@ class YahooJPRealtimeScraper:
         never remove the symbol from polling: that silently disabled every
         fallback source as well.
         """
+        # Bound total fallback chain time (matching _fetch_pts_with_fallback) so
+        # slow upstream providers cannot exhaust scraper or _bg_executor pools.
+        deadline = time.monotonic() + 12.0
         try:
             payload = self.fetch_jp_symbol(symbol) if use_primary else None
         except Exception as exc:
             logger.warning("[Yahoo JP Scraper] fetch_jp_symbol raised for %s: %s", symbol, exc)
             payload = None
         if not payload:
-            for fb in self._all_fallback_providers():
+            for idx, fb in enumerate(self._all_fallback_providers()):
+                if (use_primary or idx > 0) and (deadline - time.monotonic()) <= 1.0:
+                    logger.debug(
+                        "[Yahoo JP Scraper] Fallback budget exhausted for %s; stopping chain",
+                        symbol,
+                    )
+                    break
                 try:
                     payload = fb.fetch_quote(symbol)
                     if payload:

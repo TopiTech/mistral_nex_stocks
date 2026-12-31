@@ -494,6 +494,8 @@ class YFinanceSessionManager:
             sid = id(session)
             session_closing = False
             with self._active_sessions_lock:
+                if self._is_shutting_down():
+                    raise RuntimeError("Application is shutting down; session request aborted")
                 if sid in self._closing_sessions:
                     session_closing = True
                 else:
@@ -504,6 +506,8 @@ class YFinanceSessionManager:
                 if fresh_sess is not session:
                     return fresh_sess.request(*args, **kwargs)
                 with self._active_sessions_lock:
+                    if self._is_shutting_down():
+                        raise RuntimeError("Application is shutting down; session request aborted")
                     self._active_session_counts[sid] = self._active_session_counts.get(sid, 0) + 1
                     self._active_sessions.add(sid)
             try:
@@ -1178,6 +1182,7 @@ class YFinanceSessionManager:
     def close_all(self):
         """Clean up all sessions without blocking under _lock or tearing down active handles."""
         sessions_to_close: list[Any] = []
+        closing_ids: list[int] = []
         with self._lock:
             self._closed = True
             entries = list(self._all_sessions)
@@ -1198,6 +1203,8 @@ class YFinanceSessionManager:
                         self._closing_sessions.add(sid)
                         self._deferred_close_sessions[sid] = sess
                     else:
+                        self._closing_sessions.add(sid)
+                        closing_ids.append(sid)
                         sessions_to_close.append(sess)
             from utils.env_helpers import _is_testing
 
@@ -1207,11 +1214,17 @@ class YFinanceSessionManager:
             self._consecutive_401_count = 0
             self._last_401_ts = 0.0
             self._session_epoch += 1
-        for sess in sessions_to_close:
-            try:
-                sess.close()
-            except Exception as exc:
-                logger.debug("Failed to close yfinance session: %s", exc)
+        try:
+            for sess in sessions_to_close:
+                try:
+                    sess.close()
+                except Exception as exc:
+                    logger.debug("Failed to close yfinance session: %s", exc)
+        finally:
+            if closing_ids:
+                with self._active_sessions_lock:
+                    for sid in closing_ids:
+                        self._closing_sessions.discard(sid)
 
 
 yf_session_manager = YFinanceSessionManager()

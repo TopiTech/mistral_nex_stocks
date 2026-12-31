@@ -68,11 +68,29 @@ _SHORT_VALUE_FLAGS = frozenset(
 )
 
 
+_WINDOWS_PATH_PREFIX_RE = re.compile(r"^(?:[A-Za-z]:\\|\\\\|\.{1,2}\\).*\\$")
+
+
+def _is_windows_trailing_backslash_quote(text: str, quote_start: int, backslash_idx: int) -> bool:
+    """Return True when ``\\"`` closes a double-quoted Windows path ending with ``\\``."""
+    if backslash_idx + 1 >= len(text) or text[backslash_idx + 1] != '"':
+        return False
+    after_idx = backslash_idx + 2
+    if after_idx < len(text) and not (
+        text[after_idx].isspace() or text[after_idx] in (";", "|", "&", "\n")
+    ):
+        return False
+    inner = text[quote_start + 1 : backslash_idx + 1]
+    return bool(_WINDOWS_PATH_PREFIX_RE.match(inner))
+
+
 def _tokenize_args(arg_str: str) -> list[str]:
     """Split shell arguments respecting single/double quotes and backslash escapes."""
     tokens: list[str] = []
     buf: list[str] = []
     in_quote: str | None = None
+    in_token = False
+    quote_start = -1
     i = 0
     n = len(arg_str)
     while i < n:
@@ -86,6 +104,13 @@ def _tokenize_args(arg_str: str) -> list[str]:
             continue
         if in_quote == '"':
             if ch == "\\" and i + 1 < n and arg_str[i + 1] in ('"', "\\", "$", "`"):
+                if arg_str[i + 1] == '"' and _is_windows_trailing_backslash_quote(
+                    arg_str, quote_start, i
+                ):
+                    buf.append("\\")
+                    in_quote = None
+                    i += 2
+                    continue
                 buf.append(arg_str[i + 1])
                 i += 2
                 continue
@@ -97,21 +122,26 @@ def _tokenize_args(arg_str: str) -> list[str]:
             continue
         if ch in ('"', "'"):
             in_quote = ch
+            in_token = True
+            quote_start = i
             i += 1
             continue
         if ch == "\\" and i + 1 < n:
             buf.append(arg_str[i + 1])
+            in_token = True
             i += 2
             continue
         if ch.isspace():
-            if buf:
+            if in_token:
                 tokens.append("".join(buf))
                 buf = []
+                in_token = False
             i += 1
             continue
         buf.append(ch)
+        in_token = True
         i += 1
-    if buf:
+    if in_token:
         tokens.append("".join(buf))
     return tokens
 
@@ -120,6 +150,7 @@ def _split_shell_segments(cmd_line: str) -> list[tuple[str, str]]:
     """Split command line on unquoted shell operators, returning (segment, sep)."""
     segments: list[tuple[str, str]] = []
     in_quote: str | None = None
+    quote_start = -1
     start = 0
     i = 0
     n = len(cmd_line)
@@ -132,6 +163,12 @@ def _split_shell_segments(cmd_line: str) -> list[tuple[str, str]]:
             continue
         if in_quote == '"':
             if ch == "\\" and i + 1 < n:
+                if cmd_line[i + 1] == '"' and _is_windows_trailing_backslash_quote(
+                    cmd_line, quote_start, i
+                ):
+                    in_quote = None
+                    i += 2
+                    continue
                 i += 2
                 continue
             if ch == '"':
@@ -140,6 +177,7 @@ def _split_shell_segments(cmd_line: str) -> list[tuple[str, str]]:
             continue
         if ch in ('"', "'"):
             in_quote = ch
+            quote_start = i
             i += 1
             continue
         if ch == "\\" and i + 1 < n:
@@ -170,6 +208,7 @@ def _split_shell_segments(cmd_line: str) -> list[tuple[str, str]]:
 def _split_trailing_comment(raw_args: str) -> tuple[str, str]:
     """Split an unquoted trailing ``# ...`` shell comment from *raw_args*."""
     in_quote: str | None = None
+    quote_start = -1
     i = 0
     n = len(raw_args)
     while i < n:
@@ -181,6 +220,12 @@ def _split_trailing_comment(raw_args: str) -> tuple[str, str]:
             continue
         if in_quote == '"':
             if ch == "\\" and i + 1 < n:
+                if raw_args[i + 1] == '"' and _is_windows_trailing_backslash_quote(
+                    raw_args, quote_start, i
+                ):
+                    in_quote = None
+                    i += 2
+                    continue
                 i += 2
                 continue
             if ch == '"':
@@ -189,6 +234,7 @@ def _split_trailing_comment(raw_args: str) -> tuple[str, str]:
             continue
         if ch in ('"', "'"):
             in_quote = ch
+            quote_start = i
             i += 1
             continue
         if ch == "\\" and i + 1 < n:

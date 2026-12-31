@@ -685,7 +685,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (rawList.length < 8) {
         try {
           const hmMarket = market === "all" ? "us" : market;
-          const hmUrl = `/api/heatmap?market=${hmMarket}`;
+          const hmUrl = `/api/heatmap?market=${encodeURIComponent(hmMarket)}`;
           const hmInit = { signal: controller.signal };
           const hmRes = window.apiFetch
             ? await window.apiFetch(hmUrl, hmInit, { showToast: false })

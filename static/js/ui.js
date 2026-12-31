@@ -2268,7 +2268,13 @@ function drawPortfolioSummaryChart(holdings) {
   holdings.forEach((stock) => {
     const stockKey = makeStockKey(stock.market, stock.symbol);
     const info = stockHistoryMap.get(stockKey);
-    if (!info || info.days.size === 0) return;
+    if (!info || info.days.size === 0) {
+      const fallbackPrice = toFiniteNumber(stock.price, 0);
+      if (fallbackPrice > 0) {
+        lastPrices.set(stockKey, fallbackPrice);
+      }
+      return;
+    }
     const firstDate = sortedDates.find((d) => info.days.has(d));
     if (firstDate) {
       lastPrices.set(stockKey, info.days.get(firstDate));
@@ -4273,6 +4279,15 @@ if (typeof state !== "undefined" && state?.subscribe) {
       document.querySelector?.(".tab.active")?.id === "tab-portfolio" &&
       typeof window.debouncedRenderPortfolio === "function"
     ) {
+      if (
+        portfolioFixedExchangeRate === null &&
+        state.hasLiveExchangeRate &&
+        typeof state.exchangeRate === "number" &&
+        Number.isFinite(state.exchangeRate) &&
+        state.exchangeRate > 1.0
+      ) {
+        portfolioFixedExchangeRate = state.exchangeRate;
+      }
       window.debouncedRenderPortfolio();
     }
   });

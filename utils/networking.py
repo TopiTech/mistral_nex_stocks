@@ -571,6 +571,14 @@ def is_allowed_trusted_origin(req) -> bool:
 _is_allowed_shutdown_origin = is_allowed_trusted_origin
 
 
+def _is_valid_port(port_text: str) -> bool:
+    """Validate an ASCII TCP port number in 1..65535 without risking huge-int ValueError."""
+    if not port_text or len(port_text) > 5 or not port_text.isascii() or not port_text.isdigit():
+        return False
+    port_num = int(port_text)
+    return 1 <= port_num <= 65535
+
+
 def _is_loopback_ip(ip_str: str) -> bool:
     if not ip_str or not isinstance(ip_str, str):
         return False
@@ -581,36 +589,23 @@ def _is_loopback_ip(ip_str: str) -> bool:
         bracket_end = ip_str.index("]")
         inner = ip_str[1:bracket_end]
         rest = ip_str[bracket_end + 1 :]
-        if rest:
-            if not rest.startswith(":"):
-                return False
-            port_text = rest[1:]
-            # str.isdigit() accepts non-ASCII digit characters (e.g. the
-            # superscript two) that int() rejects, and int() itself refuses
-            # digit strings beyond its conversion limit, so an unchecked
-            # conversion raised ValueError out of this boolean helper on
-            # attacker-shaped address strings. Require ASCII digits and treat
-            # conversion failures as "not loopback".
-            if not port_text.isascii() or not port_text.isdigit():
-                return False
-            try:
-                port_num = int(port_text)
-            except ValueError:
-                return False
-            if port_num < 1 or port_num > 65535:
-                return False
+        if rest and (not rest.startswith(":") or not _is_valid_port(rest[1:])):
+            return False
         try:
             addr = ipaddress.ip_address(inner)
             return addr.is_loopback
         except ValueError:
             return False
 
-    # R3: strip a trailing ":port" suffix using a single split, but accept
-    # only inputs where exactly one trailing port component is present.
-    # IPv4-mapped IPv6 (e.g. ``::ffff:127.0.0.1``) is left intact and resolved
-    # by ``ipaddress.ip_address`` below, which recognises it as loopback.
+    # R3: strip a trailing ":port" suffix using a single split, validating port
+    # syntax identically to the bracketed IPv6 path. IPv4-mapped IPv6 (e.g.
+    # ``::ffff:127.0.0.1``) is left intact and resolved by
+    # ``ipaddress.ip_address`` below, which recognises it as loopback.
     if ip_str.count(":") == 1:
-        ip_str = ip_str.split(":", 1)[0]
+        host_part, port_part = ip_str.split(":", 1)
+        if not _is_valid_port(port_part):
+            return False
+        ip_str = host_part
 
     # ``localhost`` is checked AFTER the port is stripped so any backend port
     # works (MNS_BACKEND_PORT is configurable), not just a hardcoded few.

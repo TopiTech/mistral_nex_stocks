@@ -2033,6 +2033,24 @@ def _credentials_error_from_validation(exc: ValidationError) -> tuple[Any, int]:
                 details={"reason": "mistral_modelは有効な文字列で指定してください"},
                 status_code=400,
             )
+        if first == "mistral_model_control_chars":
+            return error_response(
+                ErrorCode.UNSAFE_INPUT,
+                details={
+                    "fields": ["mistral_model"],
+                    "reason": "mistral_modelに制御文字を含めることはできません",
+                },
+                status_code=400,
+            )
+        if first == "mistral_model_too_long":
+            return error_response(
+                ErrorCode.INVALID_INPUT,
+                details={
+                    "fields": ["mistral_model"],
+                    "reason": "mistral_modelは200文字以内で指定してください",
+                },
+                status_code=400,
+            )
         if first == "provider_invalid":
             return error_response(
                 ErrorCode.INVALID_INPUT,

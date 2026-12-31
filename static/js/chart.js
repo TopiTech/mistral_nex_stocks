@@ -478,7 +478,7 @@ async function fetchStockHistoryPayload(
     symbol && typeof symbol === "string" && symbol.includes(":")
       ? symbol.split(":")[1]
       : symbol;
-  const fetchUrl = `/api/stock-history?symbol=${encodeURIComponent(cleanSymbol)}&market=${market}&period=${period}&interval=${encodeURIComponent(interval || "auto")}`;
+  const fetchUrl = `/api/stock-history?symbol=${encodeURIComponent(cleanSymbol)}&market=${encodeURIComponent(market)}&period=${encodeURIComponent(period)}&interval=${encodeURIComponent(interval || "auto")}`;
 
   const controller = new AbortController();
   const onExternalAbort = () => controller.abort();
@@ -1209,6 +1209,7 @@ function setActiveTab(tab) {
       String(rawPrice).trim() !== "";
     const numPrice = hasPriceInput ? Number(rawPrice) : NaN;
     const validStateRate =
+      state.hasLiveExchangeRate &&
       typeof state.exchangeRate === "number" &&
       Number.isFinite(state.exchangeRate) &&
       state.exchangeRate > 1.0

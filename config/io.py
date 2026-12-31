@@ -956,6 +956,12 @@ def save_config(
                 logger.warning("Failed to set config file permissions: %s", exc)
         config_store._CONFIG_CORRUPTED = False
         config_store._CONFIG_TRANSIENT_READ_FAILED = False
+        # Re-invalidate after replace completes: retry sleeps release
+        # _CONFIG_LOCK, allowing a concurrent load_config() to repopulate
+        # _CONFIG_CACHE with pre-replace content that can share the same
+        # (st_mtime_ns, st_size) key on coarse filesystem clocks.
+        config_store._CONFIG_CACHE["data"] = None
+        config_store._CONFIG_CACHE["key"] = None
         # M16: surface the stat of the exact file this process wrote (captured
         # inside the write lock) so callers that cache the saved payload key
         # it to their own write instead of a later path stat.

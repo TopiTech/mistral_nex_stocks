@@ -280,7 +280,42 @@ def _enforce_strict_json_schema(schema: dict[str, Any]) -> dict[str, Any]:
 
 def _is_structural_schema_error(exc: BaseException) -> bool:
     """Return True only when the provider returned HTTP 400/422 for schema rejection."""
-    return _extract_mistral_error_status(exc) in (400, 422)
+    if _extract_mistral_error_status(exc) not in (400, 422):
+        return False
+    parts = [str(exc)]
+    payload = _extract_error_payload(exc)
+    if payload is not None:
+        try:
+            parts.append(json.dumps(payload, ensure_ascii=False))
+        except (TypeError, ValueError):
+            parts.append(str(payload))
+    text = " ".join(parts).lower()
+    non_schema_markers = (
+        "reasoning_effort",
+        "context_length",
+        "maximum context",
+        "context window",
+        "max_tokens",
+        "temperature",
+        "top_p",
+        "invalid model",
+        "model not found",
+        "unknown model",
+    )
+    if any(marker in text for marker in non_schema_markers):
+        return False
+    schema_markers = (
+        "response_format",
+        "json_schema",
+        "schema",
+        "structured",
+        "grammar",
+        "additionalproperties",
+        "unsupported format",
+        "pydantic",
+        "json_object",
+    )
+    return any(marker in text for marker in schema_markers)
 
 
 def _sanitize_repair_content(raw_content: Any) -> str:
@@ -562,6 +597,8 @@ def _resolve_reasoning_effort(model: str, reasoning_effort: str | None | bool = 
     if not _supports_reasoning_effort(model):
         return None
     effective = reasoning_effort
+    if isinstance(effective, str):
+        effective = effective.strip().lower()
     if effective is None:
         env_default = os.environ.get("MNS_MISTRAL_REASONING_EFFORT", "").strip().lower()
         if env_default in ("high", "xhigh", "medium"):

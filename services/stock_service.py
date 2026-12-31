@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 
 import pandas as pd
+from requests.exceptions import ConnectionError as RequestsConnectionError
 
 from app_state import app_state
 from constants import (
@@ -49,6 +50,22 @@ from utils.normalization import (
 )
 
 logger = logging.getLogger(__name__)
+
+_TRANSIENT_NETWORK_ERRORS: tuple[type[BaseException], ...] = (
+    TimeoutError,
+    RequestsTimeout,
+    CurlRequestsTimeout,
+    ConnectionError,
+    RequestsConnectionError,
+)
+try:
+    from curl_cffi.requests.exceptions import (
+        ConnectionError as _CurlRequestsConnectionError,
+    )
+
+    _TRANSIENT_NETWORK_ERRORS = (*_TRANSIENT_NETWORK_ERRORS, _CurlRequestsConnectionError)
+except ImportError:
+    pass
 
 
 class _HistorySemaphoreTimeoutError(TimeoutError):
@@ -482,13 +499,50 @@ def fetch_history_sync_impl(symbol, market, period, interval="auto"):
         if hist.empty:
             return _history_unavailable_payload(symbol, market, period, fetch_interval)
 
+        # Sort ascending and drop unusable candles before computing rolling MAs
+        # or trimming by cutoff so corrupt/out-of-order bars never poison MA5/MA25.
+        hist = hist.sort_index()
+        pre_opens = hist["Open"].tolist() if "Open" in hist.columns else [None] * len(hist)
+        pre_highs = hist["High"].tolist() if "High" in hist.columns else [None] * len(hist)
+        pre_lows = hist["Low"].tolist() if "Low" in hist.columns else [None] * len(hist)
+        pre_closes = hist["Close"].tolist() if "Close" in hist.columns else [None] * len(hist)
+        pre_volumes = hist["Volume"].tolist() if "Volume" in hist.columns else [None] * len(hist)
+        valid_positions: list[int] = []
+        for idx, (dt, o, h, low_val, c, v) in enumerate(
+            zip(hist.index, pre_opens, pre_highs, pre_lows, pre_closes, pre_volumes, strict=True)
+        ):
+            ts_ms = to_utc_epoch_ms(dt)
+            if normalize_history_candle(ts_ms, o, h, low_val, c, v) is not None:
+                valid_positions.append(idx)
+            else:
+                logger.warning(
+                    "Dropping unusable history candle symbol=%s x=%s o=%r h=%r l=%r c=%r",
+                    symbol,
+                    ts_ms,
+                    o,
+                    h,
+                    low_val,
+                    c,
+                )
+        if not valid_positions:
+            logger.warning(
+                "All history candles were unusable symbol=%s period=%s interval=%s",
+                symbol,
+                fetch_period,
+                fetch_interval,
+            )
+            return _history_unavailable_payload(symbol, market, period, fetch_interval)
+        if len(valid_positions) < len(hist):
+            hist = hist.iloc[valid_positions].copy()
+
         # MA計算 (日足の場合のみ)
         # 拡張取得した全データで MA を計算するため NaN になる先頭行が減る
         if fetch_interval == "1d":
+            close_numeric = pd.to_numeric(hist["Close"], errors="coerce")
             if len(hist) >= 5:
-                hist["MA5"] = hist["Close"].rolling(window=5).mean()
+                hist["MA5"] = close_numeric.rolling(window=5).mean()
             if len(hist) >= 25:
-                hist["MA25"] = hist["Close"].rolling(window=25).mean()
+                hist["MA25"] = close_numeric.rolling(window=25).mean()
 
             # 元のピリオドに対応するカレンダー期間でデータをトリミング
             period_offset_map = {
@@ -574,10 +628,7 @@ def fetch_history_sync_impl(symbol, market, period, interval="auto"):
         is_rate_limited = is_yfinance_rate_limit_error(exc) or app_state.market.is_yf_rate_limited()
         is_transient = bool(
             is_rate_limited
-            or isinstance(
-                exc,
-                (TimeoutError, RequestsTimeout, CurlRequestsTimeout, ConnectionError),
-            )
+            or isinstance(exc, _TRANSIENT_NETWORK_ERRORS)
             or is_retriable_http_error(exc)
         )
         err_code = int(ErrorCode.API_RATE_LIMITED) if is_rate_limited else int(ErrorCode.FETCH_FAILED)

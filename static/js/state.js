@@ -93,6 +93,7 @@ class StateManager {
     this._isAnalyzing = false;
     this._isLoadingNews = false;
     this._exchangeRate = null;
+    this.hasLiveExchangeRate = false;
     this._isYfinanceRateLimited = false;
 
     // Listener registry: property -> Set of callback functions
@@ -337,6 +338,7 @@ class StateManager {
       const price = Number(rawPrice);
       if (Number.isFinite(price) && price > 1.0) {
         this.exchangeRate = price;
+        this.hasLiveExchangeRate = true;
         return;
       }
     }

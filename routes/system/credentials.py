@@ -42,6 +42,7 @@ from utils.stock_payload import error_response, ok_response
 from utils.text_utils import (
     _parse_json_request,
     _parse_optional_json_request,
+    _short_text,
     _token_fingerprint,
 )
 
@@ -312,7 +313,7 @@ def api_credentials():
             ):
                 return error_response(
                     ErrorCode.INVALID_INPUT,
-                    details={"reason": f"未対応のMistralモデルです: {model_str}"},
+                    details={"reason": f"未対応のMistralモデルです: {_short_text(model_str, limit=80)}"},
                     status_code=400,
                 )
             target_model_name = str(

@@ -533,10 +533,14 @@ class NewsService:
                 valid_func=_is_valid_news_bundle,
             )
             if raw_bundle is CACHE_FETCHING or not isinstance(raw_bundle, dict):
+                degraded_status = "timeout" if raw_bundle is CACHE_FETCHING else "error"
                 if raw_bundle is CACHE_FETCHING:
                     logger.debug(
                         "News bundle cache returned CACHE_FETCHING; degrading to empty bundle."
                     )
+                for sec, st in list(retrieve_status.items()):
+                    if st == "success":
+                        retrieve_status[sec] = degraded_status
                 news_bundle = {"us": "", "jp": "", "trends": ""}
             else:
                 news_bundle = raw_bundle

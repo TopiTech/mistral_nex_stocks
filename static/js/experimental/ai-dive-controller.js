@@ -708,15 +708,41 @@
       // 生成は Web Crypto 不在時に意図的に throw する(M-5)が、try 外だと
       // finally が走らずボタンが「実行中...」のまま固まる(FE-exp-9)。
       try {
+        const safePrice =
+          typeof stock.price === "number" &&
+          Number.isFinite(stock.price) &&
+          stock.price >= 0
+            ? stock.price
+            : null;
+        const safeMarketCap =
+          typeof stock.marketCap === "number" &&
+          Number.isFinite(stock.marketCap) &&
+          stock.marketCap >= 0
+            ? stock.marketCap
+            : null;
+        const safePeRatio =
+          typeof stock.peRatio === "number" && Number.isFinite(stock.peRatio)
+            ? stock.peRatio
+            : null;
+        const safeChartData = Array.isArray(stock.chartData)
+          ? stock.chartData
+              .filter(
+                (entry) =>
+                  entry !== null &&
+                  typeof entry === "object" &&
+                  !Array.isArray(entry),
+              )
+              .slice(-5000)
+          : [];
         const payload = {
           symbol: stock.symbol,
           name: stock.displayName || stock.name || stock.symbol,
-          price: stock.price,
-          chart_data: stock.chartData || [],
+          price: safePrice,
+          chart_data: safeChartData,
           sector: stock.sector,
           industry: stock.industry,
-          market_cap: stock.marketCap,
-          pe_ratio: stock.peRatio,
+          market_cap: safeMarketCap,
+          pe_ratio: safePeRatio,
           market: stock.market || "us",
           // M-5: delegate to the single createRequestToken system; it throws
           // rather than fabricating a predictable Math.random()-based token.

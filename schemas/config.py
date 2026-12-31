@@ -179,6 +179,11 @@ class CredentialsSaveRequest(BaseModel):
         model_text = raw_model if isinstance(raw_model, str) else None
         if raw_model is not None and (model_text is None or not model_text.strip()):
             raise ValueError("model_not_string")
+        if model_text is not None:
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in model_text):
+                raise ValueError("mistral_model_control_chars")
+            if len(model_text.strip()) > 200:
+                raise ValueError("mistral_model_too_long")
         raw_provider = data.get("ai_provider")
         if raw_provider is not None and raw_provider not in ("mistral", "openai_compatible"):
             raise ValueError("provider_invalid")

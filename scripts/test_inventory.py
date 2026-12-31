@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """テスト棚卸し（tests/README.md のカテゴリ別台帳）を機械生成するスクリプト。
 
 `tests/test_*.py` を走査して、決定論的なルールで 9 カテゴリへ分類し、

@@ -8,8 +8,12 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+import time
+
+from services.search import tavily as tavily_mod
 from services.search.tavily import (
     _collect_tavily_items,
+    _fit_tavily_attempt_timeout,
     _format_tavily_items,
     _get_tavily_client,
     tavily_search,
@@ -248,6 +252,35 @@ class FormatTavilyItemsTestCase(unittest.TestCase):
         self.assertEqual(result[0]["url"], "")
         self.assertEqual(result[0]["source"], "tavily")
         self.assertEqual(result[0]["date"], "")
+
+
+class TavilyAttemptTimeoutTestCase(unittest.TestCase):
+    def test_uses_full_budget_when_deadline_fits(self):
+        """A healthy deadline must not pre-shrink the per-request timeout to budget/4."""
+        token = tavily_mod._TAVILY_SHARED_DEADLINE.set(time.monotonic() + 18.0)
+        try:
+            self.assertEqual(_fit_tavily_attempt_timeout(10.0), 10.0)
+        finally:
+            tavily_mod._TAVILY_SHARED_DEADLINE.reset(token)
+
+    def test_shrinks_to_remaining_deadline(self):
+        token = tavily_mod._TAVILY_SHARED_DEADLINE.set(time.monotonic() + 3.0)
+        try:
+            timeout = _fit_tavily_attempt_timeout(10.0)
+            self.assertGreater(timeout, 1.0)
+            self.assertLessEqual(timeout, 3.0)
+        finally:
+            tavily_mod._TAVILY_SHARED_DEADLINE.reset(token)
+
+    def test_expired_deadline_returns_minimum_timeout(self):
+        token = tavily_mod._TAVILY_SHARED_DEADLINE.set(time.monotonic() - 1.0)
+        try:
+            self.assertEqual(_fit_tavily_attempt_timeout(10.0), 1.0)
+        finally:
+            tavily_mod._TAVILY_SHARED_DEADLINE.reset(token)
+
+    def test_no_deadline_returns_base_timeout(self):
+        self.assertEqual(_fit_tavily_attempt_timeout(10.0), 10.0)
 
 
 class CollectTavilyItemsTestCase(unittest.TestCase):

@@ -114,9 +114,10 @@ MAX_DDGS_QUERY_LEN = 500
 MAX_DDGS_QUERY_BYTES = 1000
 
 # Reliable default search backends:
-# Text: prioritize yahoo, google, duckduckgo (avoid grokipedia TLS issues and mojeek timeouts)
+# Text: prioritize yahoo, duckduckgo, brave (avoid grokipedia TLS issues and mojeek timeouts;
+#       "google" was removed from ddgs 9.x text engines, so requesting it logs a warning)
 # News: prioritize bing, yahoo, duckduckgo (bing is the most reliable news backend in ddgs)
-DEFAULT_DDGS_BACKENDS_TEXT = "yahoo,google,duckduckgo"
+DEFAULT_DDGS_BACKENDS_TEXT = "yahoo,duckduckgo,brave"
 DEFAULT_DDGS_BACKENDS_NEWS = "bing,yahoo,duckduckgo"
 
 
@@ -197,17 +198,59 @@ def _get_ddgs_timeout() -> int:
     return _env_int("DDGS_TIMEOUT", 5, 1, 60)
 
 
+def _available_ddgs_backends(category: str) -> set[str]:
+    """Return the backend names the installed ddgs package supports for a category."""
+    try:
+        from ddgs.engines import ENGINES
+
+        return set(ENGINES.get(category, {}).keys())
+    except Exception:
+        return set()
+
+
+def _filter_known_backends(category: str, backends: str) -> str:
+    """Drop backend names the installed ddgs no longer ships.
+
+    ddgs logs a WARNING for every unknown name (e.g. "google" after it was
+    removed from the text engines), so validate against the installed engine
+    registry before passing the list to DDGS.
+    """
+    names = [name.strip() for name in str(backends or "").split(",") if name.strip()]
+    if not names:
+        return ""
+    available = _available_ddgs_backends(category)
+    if not available:
+        return ",".join(names)
+    valid: list[str] = []
+    unknown: list[str] = []
+    for name in names:
+        if name in ("auto", "all") or name in available:
+            valid.append(name)
+        elif name not in unknown:
+            unknown.append(name)
+    if unknown:
+        logger.debug(
+            "Ignoring unsupported ddgs backends category=%s unsupported=%s",
+            category,
+            ",".join(unknown),
+        )
+    if not valid:
+        return "auto"
+    return ",".join(dict.fromkeys(valid))
+
+
 def _get_ddgs_backends(category: str = "text") -> str:
     """Get comma-separated backend list from env or safe defaults.
 
     Excludes known problematic engines (like grokipedia which throws TLS
-    IllegalParameter, and mojeek which times out).
+    IllegalParameter, and mojeek which times out) and any backend name the
+    installed ddgs package does not provide.
     """
     if category == "news":
         val = os.environ.get("DDGS_BACKENDS_NEWS", "").strip()
-        return val or DEFAULT_DDGS_BACKENDS_NEWS
+        return _filter_known_backends(category, val or DEFAULT_DDGS_BACKENDS_NEWS)
     val = os.environ.get("DDGS_BACKENDS_TEXT", "").strip()
-    return val or DEFAULT_DDGS_BACKENDS_TEXT
+    return _filter_known_backends(category, val or DEFAULT_DDGS_BACKENDS_TEXT)
 
 
 def _sanitize_ddgs_query(

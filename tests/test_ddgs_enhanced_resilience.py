@@ -32,10 +32,28 @@ class DdgsEnhancedResilienceTestCase(unittest.TestCase):
         self.assertEqual(text_be, DEFAULT_DDGS_BACKENDS_TEXT)
         self.assertEqual(news_be, DEFAULT_DDGS_BACKENDS_NEWS)
         self.assertIn("yahoo", text_be)
-        self.assertIn("google", text_be)
+        self.assertIn("duckduckgo", text_be)
+        # ddgs 9.x has no "google" text engine; requesting it logged a warning.
+        self.assertNotIn("google", text_be)
         self.assertNotIn("grokipedia", text_be)
         self.assertNotIn("mojeek", text_be)
         self.assertIn("bing", news_be)
+
+    def test_unknown_backends_from_env_are_filtered(self):
+        """Unsupported engine names (e.g. removed google) must not reach DDGS."""
+        with patch.dict(
+            "os.environ",
+            {
+                "DDGS_BACKENDS_TEXT": "google,yahoo,not_a_real_engine,duckduckgo",
+            },
+        ):
+            backends = _get_ddgs_backends("text")
+
+        self.assertEqual(backends, "yahoo,duckduckgo")
+
+    def test_all_unknown_backends_falls_back_to_auto(self):
+        with patch.dict("os.environ", {"DDGS_BACKENDS_TEXT": "google,not_a_real_engine"}):
+            self.assertEqual(_get_ddgs_backends("text"), "auto")
 
     def test_custom_backends_via_env(self):
         """Verify backends can be customized via environment variables."""

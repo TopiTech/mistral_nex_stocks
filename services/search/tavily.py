@@ -40,8 +40,11 @@ class _StopBeforeSharedTavilyDeadline(stop_base):
         deadline = _TAVILY_SHARED_DEADLINE.get()
         if deadline is None:
             return False
+        now = time.monotonic()
+        if now >= deadline:
+            return True
         upcoming_sleep = float(getattr(retry_state, "upcoming_sleep", 0.0) or 0.0)
-        return time.monotonic() + upcoming_sleep >= deadline
+        return now + upcoming_sleep >= deadline
 
 
 _STOP_BEFORE_SHARED_TAVILY_DEADLINE = _StopBeforeSharedTavilyDeadline()
@@ -219,6 +222,24 @@ def _tavily_request_retryable(exc: BaseException) -> bool:
     return "timeout" in msg or "timed out" in msg or "connection" in msg
 
 
+def _fit_tavily_attempt_timeout(base_timeout: float) -> float:
+    """Clamp one attempt's HTTP timeout to the remaining shared deadline budget.
+
+    Earlier code pre-divided the total budget per retry (remaining / 4), which
+    gave a healthy Tavily API an aggressively short ~4.5s client-side timeout
+    and produced spurious TimeoutError retries. Each attempt now gets the full
+    per-request budget whenever it still fits, shrinking only when the shared
+    deadline is closer than the requested timeout.
+    """
+    deadline = _TAVILY_SHARED_DEADLINE.get()
+    if deadline is None:
+        return base_timeout
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return 1.0
+    return max(1.0, min(base_timeout, remaining))
+
+
 @retry(
     retry=retry_if_exception(_tavily_request_retryable),
     stop=stop_any(
@@ -229,16 +250,17 @@ def _tavily_request_retryable(exc: BaseException) -> bool:
     reraise=True,
     before_sleep=_log_tavily_retry,
 )
-def _tavily_client_search_retrying(client: Any, kwargs: dict[str, Any]) -> Any:
+def _tavily_client_search_retrying(client: Any, kwargs: dict[str, Any], base_timeout: float) -> Any:
     """Tavily client.search with bounded retry for transient failures."""
-    return client.search(**kwargs)
+    return client.search(**{**kwargs, "timeout": _fit_tavily_attempt_timeout(base_timeout)})
 
 
 def _tavily_client_search(client: Any, kwargs: dict[str, Any]) -> Any:
     """Dispatch Tavily client.search with retry disabled during HALF_OPEN probes."""
+    base_timeout = float(kwargs.get("timeout") or _TAVILY_REQUEST_TIMEOUT_SEC)
     if _TAVILY_SINGLE_ATTEMPT.get():
-        return client.search(**kwargs)
-    return _tavily_client_search_retrying(client, kwargs)
+        return client.search(**{**kwargs, "timeout": _fit_tavily_attempt_timeout(base_timeout)})
+    return _tavily_client_search_retrying(client, kwargs, base_timeout)
 
 
 def _get_tavily_client(api_key: str):
@@ -426,12 +448,13 @@ def _collect_tavily_items(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            # The retry helper can make up to three attempts plus exponential
-            # backoff. Reserve the remaining total budget for that whole sequence
-            # instead of letting one query spend 3 x the per-request timeout.
+            # Give each attempt the full per-request budget; the retry helper
+            # shrinks individual attempts to fit the shared deadline instead of
+            # pre-shrinking every attempt to budget/4 (which timed out healthy
+            # requests and triggered spurious retry warnings).
             per_attempt_timeout = max(
                 1.0,
-                min(_TAVILY_REQUEST_TIMEOUT_SEC, remaining / 4.0),
+                min(_TAVILY_REQUEST_TIMEOUT_SEC, remaining),
             )
             try:
                 results = tavily_search(

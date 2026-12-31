@@ -432,8 +432,18 @@
         const rawChart = st.chartData || [];
         if (!rawChart || rawChart.length < 2) return;
 
-        const baseVal = extractPointPrice(rawChart[0]);
-        if (!Number.isFinite(baseVal) || baseVal <= 0) return;
+        let baseVal = NaN;
+        let validPointCount = 0;
+        for (let pIdx = 0; pIdx < rawChart.length; pIdx++) {
+          const val = extractPointPrice(rawChart[pIdx]);
+          if (Number.isFinite(val) && val > 0) {
+            if (!Number.isFinite(baseVal)) baseVal = val;
+            validPointCount += 1;
+          }
+        }
+        if (!Number.isFinite(baseVal) || baseVal <= 0 || validPointCount < 2) {
+          return;
+        }
 
         const color = chartColors[idx % chartColors.length];
         const stepX = w / Math.max(1, rawChart.length - 1);

@@ -50,6 +50,11 @@ def _tracked_usdjpy_rate() -> float:
 class AIState:
     """Manages Mistral, LangSearch, and chat history state."""
 
+    # Maximum distinct model keys tracked in per-model usage maps so arbitrary
+    # gateway/user model strings cannot grow memory without bound; overflow
+    # tokens still accumulate in provider totals and surface under "unknown".
+    _MAX_TRACKED_MODELS: ClassVar[int] = 128
+
     # Pricing per 1M tokens in USD
     _MISTRAL_PRICING: ClassVar[dict[str, dict[str, float]]] = {
         "mistral-small-2603": {"prompt": 0.10, "completion": 0.30},
@@ -157,7 +162,14 @@ class AIState:
                 self.openai_call_count += 1
                 self.openai_total_prompt_tokens += prompt_tokens
                 self.openai_total_completion_tokens += completion_tokens
-                if clean_model and clean_model != "unknown":
+                if (
+                    clean_model
+                    and clean_model != "unknown"
+                    and (
+                        clean_model in self.openai_model_usage
+                        or len(self.openai_model_usage) < self._MAX_TRACKED_MODELS
+                    )
+                ):
                     if clean_model not in self.openai_model_usage:
                         self.openai_model_usage[clean_model] = {
                             "calls": 0,
@@ -172,7 +184,14 @@ class AIState:
                 self.mistral_call_count += 1
                 self.mistral_total_prompt_tokens += prompt_tokens
                 self.mistral_total_completion_tokens += completion_tokens
-                if clean_model and clean_model != "unknown":
+                if (
+                    clean_model
+                    and clean_model != "unknown"
+                    and (
+                        clean_model in self.mistral_model_usage
+                        or len(self.mistral_model_usage) < self._MAX_TRACKED_MODELS
+                    )
+                ):
                     if clean_model not in self.mistral_model_usage:
                         self.mistral_model_usage[clean_model] = {
                             "calls": 0,

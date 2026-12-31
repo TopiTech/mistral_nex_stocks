@@ -33,6 +33,7 @@ from utils.http_utils import extract_external_error_metadata as _external_error_
 from utils.normalization import is_bool_like, normalize_search_limit
 
 logger = logging.getLogger(__name__)
+_REAL_TIME_SLEEP = time.sleep
 
 LANGSEARCH_BASE_URL = os.environ.get("LANGSEARCH_BASE_URL", "https://api.langsearch.com").rstrip(
     "/"
@@ -216,9 +217,10 @@ def _request_json_post(url, payload, headers, timeout=LANGSEARCH_TIMEOUT):
                     code_int = None
                 if code_int is not None and code_int != 200:
                     msg = str(parsed.get("msg") or "LangSearch application-level error")
+                    effective_status = code_int if 400 <= code_int <= 599 else status_code
                     raise requests.HTTPError(
                         f"LangSearch code={code_int} msg={msg}",
-                        response=_to_requests_response(response, status_code),
+                        response=_to_requests_response(response, effective_status),
                     )
         return parsed
     finally:
@@ -267,6 +269,8 @@ def _langsearch_acquire_slot(deadline: float | None = None):
     a non-retryable ``RuntimeError`` instead of sleeping for minutes inside a
     tenacity retry loop.
     """
+    if app_state.execution.shutdown_event.is_set():
+        raise _LangSearchDeadlineExceeded("Shutdown requested before LangSearch rate-limit wait")
     with app_state.ai.langsearch_rate_lock:
         now = time.time()
         wait_seconds = max(0.0, app_state.ai.langsearch_next_allowed_ts - now)
@@ -285,7 +289,15 @@ def _langsearch_acquire_slot(deadline: float | None = None):
             + app_state.ai.langsearch_min_interval_sec
         )
     if wait_seconds > 0:
-        time.sleep(wait_seconds)
+        if time.sleep is not _REAL_TIME_SLEEP:
+            time.sleep(wait_seconds)
+            interrupted = app_state.execution.shutdown_event.is_set()
+        else:
+            interrupted = app_state.execution.shutdown_event.wait(wait_seconds)
+        if interrupted:
+            raise _LangSearchDeadlineExceeded(
+                "Shutdown requested during LangSearch rate-limit wait"
+            )
 
 
 def _langsearch_mark_retry_after_429(retry_after_sec=None):

@@ -721,29 +721,46 @@ def load_user_stocks(force=False):
         fx_rate = _coerce_positive_fx_rate(data.get("last_usdjpy_rate"))
         fx_rate_ts = _coerce_fx_rate_timestamp(data.get("last_usdjpy_rate_ts"))
 
-        with app_state.market.user_stocks_lock:
-            if (
-                getattr(app_state.market, "user_stocks_save_pending", 0) > 0
-                or app_state.market.user_stocks_rev != start_rev
-            ):
+        # Coordinate with active mutation transactions: a mutation holds
+        # user_stocks_mutation_lock from before modifying user_us/jp/idx until
+        # save_user_stocks() finishes, but releases user_stocks_lock before
+        # save_user_stocks() increments user_stocks_save_pending. A non-blocking
+        # try-acquire closes that lost-update window while preserving the
+        # canonical user_stocks_mutation_lock -> user_stocks_lock order and
+        # remaining re-entrant for same-thread callers (RLock).
+        mutation_lock = getattr(app_state.market, "user_stocks_mutation_lock", None)
+        acquired_mutation_lock = False
+        if mutation_lock is not None:
+            acquired_mutation_lock = mutation_lock.acquire(blocking=False)
+            if not acquired_mutation_lock:
                 return
-            # Reset any prior load error now that we read successfully.
-            app_state.market.user_stocks_load_error = False
-            # R17-06: load must preserve the live dict identity (clear/update
-            # like save) so a handler holding an old reference does not
-            # mutate a detached dict (lost update).
-            app_state.market.user_us.clear()
-            app_state.market.user_us.update(us)
-            app_state.market.user_jp.clear()
-            app_state.market.user_jp.update(jp)
-            app_state.market.user_idx.clear()
-            app_state.market.user_idx.update(idx)
-            snapshot_us_keys = list(us.keys())
-            snapshot_jp_keys = list(jp.keys())
-            cur_fx_rate, cur_fx_ts = _snapshot_market_usdjpy_rate()
-            if cur_fx_ts <= 0.0 or fx_rate_ts >= cur_fx_ts or cur_fx_rate <= 0.0:
-                _update_market_usdjpy_rate(fx_rate, fx_rate_ts)
-            app_state.market.last_loaded_rev = app_state.market.user_stocks_rev
+        try:
+            with app_state.market.user_stocks_lock:
+                if (
+                    getattr(app_state.market, "user_stocks_save_pending", 0) > 0
+                    or app_state.market.user_stocks_rev != start_rev
+                ):
+                    return
+                # Reset any prior load error now that we read successfully.
+                app_state.market.user_stocks_load_error = False
+                # R17-06: load must preserve the live dict identity (clear/update
+                # like save) so a handler holding an old reference does not
+                # mutate a detached dict (lost update).
+                app_state.market.user_us.clear()
+                app_state.market.user_us.update(us)
+                app_state.market.user_jp.clear()
+                app_state.market.user_jp.update(jp)
+                app_state.market.user_idx.clear()
+                app_state.market.user_idx.update(idx)
+                snapshot_us_keys = list(us.keys())
+                snapshot_jp_keys = list(jp.keys())
+                cur_fx_rate, cur_fx_ts = _snapshot_market_usdjpy_rate()
+                if cur_fx_ts <= 0.0 or fx_rate_ts >= cur_fx_ts or cur_fx_rate <= 0.0:
+                    _update_market_usdjpy_rate(fx_rate, fx_rate_ts)
+                app_state.market.last_loaded_rev = app_state.market.user_stocks_rev
+        finally:
+            if acquired_mutation_lock and mutation_lock is not None:
+                mutation_lock.release()
         # register_symbols acquires yahoojp_scraper.lock which can deadlock
         # against _pts_worker_loop's yahoojp_scraper.lock -> user_stocks_lock
         # order. Snapshot above and publish outside the user_stocks_lock.

@@ -262,8 +262,13 @@ const HTML_SINK_PATTERNS = [
   /(?:^|[^\w.$])document\s*\.\s*open\s*\(/,
   /(?:^|[\s;.(])location\.(?:assign|replace)\s*\(\s*["'`]\s*javascript:/i,
 ];
+const MULTILINE_JS_SINK_PATTERNS = [
+  /(?:^|[\s;.(])location\.(?:assign|replace)\s*\(\s*["'`]\s*javascript:/gi,
+  /\.setAttribute\s*\(\s*["'`](?:href|src|action|formaction)["'`]\s*,\s*["'`]\s*javascript:/gi,
+];
 for (const file of jsFiles) {
-  const cleanLines = stripJsComments(read(file)).split(/\r?\n/);
+  const cleanSource = stripJsComments(read(file));
+  const cleanLines = cleanSource.split(/\r?\n/);
   cleanLines.forEach((line, index) => {
     const trimmed = line.trim();
     if (!trimmed) return;
@@ -297,6 +302,15 @@ for (const file of jsFiles) {
       }
     }
   });
+  for (const pattern of MULTILINE_JS_SINK_PATTERNS) {
+    checks += 1;
+    for (const match of cleanSource.matchAll(pattern)) {
+      const lineNum = cleanSource.slice(0, match.index).split("\n").length;
+      fail(
+        `${file}:${lineNum}: multi-line javascript: URL sink is forbidden -> ${match[0].trim()}`,
+      );
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -575,6 +589,8 @@ for (const file of jsFiles.filter((f) => f.startsWith("chrome_extension/"))) {
 // ---------------------------------------------------------------------------
 const STORAGE_PARSE =
   /JSON\.parse\(\s*(?:localStorage|sessionStorage|chrome\.storage|window\.localStorage)/g;
+const STORAGE_GET_VAR =
+  /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:window\.)?(?:localStorage|sessionStorage)\.getItem\s*\(/g;
 for (const file of jsFiles) {
   const cleanSource = stripJsComments(read(file));
   const trySpans = [];
@@ -585,15 +601,34 @@ for (const file of jsFiles) {
       trySpans.push({ start: braceStart, end: braceStart + block.length });
     }
   }
-  for (const match of cleanSource.matchAll(STORAGE_PARSE)) {
+  const assertInsideTry = (pos) => {
     checks += 1;
-    const pos = match.index;
     const insideTry = trySpans.some(
       (span) => span.start < pos && pos < span.end,
     );
     if (!insideTry) {
       const lineNum = cleanSource.slice(0, pos).split("\n").length;
       fail(`${file}:${lineNum}: storage JSON.parse outside try/catch`);
+    }
+  };
+  for (const match of cleanSource.matchAll(STORAGE_PARSE)) {
+    assertInsideTry(match.index);
+  }
+  for (const varMatch of cleanSource.matchAll(STORAGE_GET_VAR)) {
+    const varName = varMatch[1];
+    const escapedVar = varName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const afterDecl = cleanSource.slice(varMatch.index + varMatch[0].length);
+    const varParseRe = new RegExp(
+      `JSON\\.parse\\(\\s*${escapedVar}(?![\\w$])`,
+      "g",
+    );
+    for (const parseMatch of afterDecl.matchAll(varParseRe)) {
+      const absPos = varMatch.index + varMatch[0].length + parseMatch.index;
+      // Only flag parses within the same local vicinity (2000 chars) to avoid
+      // matching an unrelated variable of the same name in a different function.
+      if (parseMatch.index <= 2000) {
+        assertInsideTry(absPos);
+      }
     }
   }
 }

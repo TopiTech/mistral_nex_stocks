@@ -179,6 +179,7 @@ async function apiFetch(url, options = {}, behaviors = {}) {
         typeof FAST_FETCH_TIMEOUT_MS === "number"
           ? FAST_FETCH_TIMEOUT_MS
           : 10000,
+        options.signal || null,
       ).catch(() => null);
     } catch (_e) {
       errorBody = null;
@@ -209,7 +210,11 @@ async function apiFetch(url, options = {}, behaviors = {}) {
   }
   let data;
   try {
-    data = await readJsonWithTimeout(response);
+    data = await readJsonWithTimeout(
+      response,
+      undefined,
+      options.signal || null,
+    );
   } catch (error) {
     const classified = classifyAPIError(error, undefined, url);
     if (classified.type === APIErrorType.ABORTED) {
@@ -1478,6 +1483,14 @@ function updateStocksFromSseData(data) {
           .filter(Boolean),
       );
       if (stateKeys.size !== domKeys.size) {
+        marketsToReconcile.push(market);
+        return;
+      }
+      if (
+        stateKeys.size === 0 &&
+        typeof container.querySelector === "function" &&
+        !container.querySelector(".market-empty-state")
+      ) {
         marketsToReconcile.push(market);
         return;
       }

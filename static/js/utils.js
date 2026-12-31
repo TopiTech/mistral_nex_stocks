@@ -1052,53 +1052,108 @@ async function readResponseBodyWithTimeout(
   response,
   read,
   timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+  signal = null,
 ) {
-  if (!timeoutMs || timeoutMs <= 0) return read(response);
+  const hasTimeout = Boolean(timeoutMs && timeoutMs > 0);
+  if (!hasTimeout && !signal) return read(response);
+  if (signal?.aborted) {
+    try {
+      await response?.body?.cancel?.();
+    } catch {
+      // Stream already released or not cancellable.
+    }
+    throw callerAbortError();
+  }
   let timeoutId;
-  const timeoutPromise = new Promise((_, reject) => {
-    timeoutId = setTimeout(() => {
-      const timeoutError = new Error(
-        "レスポンス本文の読み取りがタイムアウトしました",
-      );
-      timeoutError.name = "TimeoutError";
-      reject(timeoutError);
-    }, timeoutMs);
-  });
+  let onAbort;
+  const racers = [read(response)];
+  if (hasTimeout) {
+    racers.push(
+      new Promise((_, reject) => {
+        timeoutId = setTimeout(() => {
+          const timeoutError = new Error(
+            "レスポンス本文の読み取りがタイムアウトしました",
+          );
+          timeoutError.name = "TimeoutError";
+          reject(timeoutError);
+        }, timeoutMs);
+      }),
+    );
+  }
+  if (signal) {
+    racers.push(
+      new Promise((_, reject) => {
+        onAbort = () => reject(callerAbortError());
+        signal.addEventListener("abort", onAbort, { once: true });
+      }),
+    );
+  }
   try {
-    return await Promise.race([read(response), timeoutPromise]);
+    return await Promise.race(racers);
   } catch (error) {
-    if (error?.name === "TimeoutError") {
+    if (error?.name === "TimeoutError" || error?.name === "AbortError") {
       try {
-        await response.body?.cancel();
+        await response?.body?.cancel?.();
       } catch {
         // The stream is already released or not cancellable; nothing to do.
       }
     }
     throw error;
   } finally {
-    clearTimeout(timeoutId);
+    if (timeoutId !== undefined) clearTimeout(timeoutId);
+    if (signal && onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
   }
 }
 
-function readJsonWithTimeout(response, timeoutMs = DEFAULT_FETCH_TIMEOUT_MS) {
-  return readResponseBodyWithTimeout(response, (res) => res.json(), timeoutMs);
+function readJsonWithTimeout(
+  response,
+  timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+  signal = null,
+) {
+  return readResponseBodyWithTimeout(
+    response,
+    (res) => res.json(),
+    timeoutMs,
+    signal,
+  );
 }
 
-function readTextWithTimeout(response, timeoutMs = DEFAULT_FETCH_TIMEOUT_MS) {
-  return readResponseBodyWithTimeout(response, (res) => res.text(), timeoutMs);
+function readTextWithTimeout(
+  response,
+  timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+  signal = null,
+) {
+  return readResponseBodyWithTimeout(
+    response,
+    (res) => res.text(),
+    timeoutMs,
+    signal,
+  );
 }
 
 /**
- * Bind json()/text() readers of a csrfFetch response to the same timeout as
- * the request, so callers that read a Response directly (settings, setup,
- * AI portfolio, screener, etc.) cannot hang forever on a stalled body.
+ * Bind json()/text() readers of a csrfFetch response to the same timeout and
+ * caller AbortSignal as the request, so callers that read a Response directly
+ * (settings, setup, AI portfolio, screener, etc.) cannot hang forever on a
+ * stalled body or ignore cancellation after headers arrive.
  * @param {Response} response
  * @param {number} timeoutMs
+ * @param {AbortSignal | null} [signal]
  * @returns {Response}
  */
-function _bindResponseBodyTimeout(response, timeoutMs) {
+const _responseAbortSignals =
+  typeof WeakMap !== "undefined" ? new WeakMap() : null;
+
+function _bindResponseBodyTimeout(response, timeoutMs, signal = null) {
   if (!response || typeof response !== "object") return response;
-  if (!timeoutMs || timeoutMs <= 0) return response;
+  const effSignal =
+    signal ||
+    (typeof _responseAbortSignals !== "undefined" && _responseAbortSignals
+      ? _responseAbortSignals.get(response) || null
+      : null);
+  if ((!timeoutMs || timeoutMs <= 0) && !effSignal) return response;
   for (const method of ["json", "text"]) {
     const original = response[method];
     if (typeof original !== "function") continue;
@@ -1107,7 +1162,12 @@ function _bindResponseBodyTimeout(response, timeoutMs) {
       Object.defineProperty(response, method, {
         configurable: true,
         value: () =>
-          readResponseBodyWithTimeout(response, () => bound(), timeoutMs),
+          readResponseBodyWithTimeout(
+            response,
+            () => bound(),
+            timeoutMs,
+            effSignal,
+          ),
       });
     } catch {
       // Non-extensible Response objects keep their native reader.
@@ -1349,6 +1409,14 @@ async function csrfFetch(url, options = {}) {
       opts.headers["X-CSRFToken"] = readCsrfToken();
       response = await fetchWithTimeout(url, opts, timeoutMs);
     }
+  }
+  if (
+    opts.signal &&
+    response &&
+    typeof response === "object" &&
+    _responseAbortSignals
+  ) {
+    _responseAbortSignals.set(response, opts.signal);
   }
   return _bindResponseBodyTimeout(response, timeoutMs);
 }

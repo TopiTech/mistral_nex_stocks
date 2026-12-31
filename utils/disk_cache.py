@@ -290,6 +290,12 @@ class StockDiskCache:
         self._lock = threading.RLock()
         self._last_cleanup_ts: float = 0.0
         self._last_cleanup_mono: float = 0.0
+        # W6-L2 follow-up: "has a cleanup ever run" must not be inferred from
+        # `_last_cleanup_mono > 0.0`. The failure path stores a back-dated
+        # timestamp (now - interval + backoff) which is negative on a machine
+        # whose monotonic clock is younger than the interval, so the retry
+        # backoff was ignored and cleanup re-ran on every single operation.
+        self._cleanup_attempted: bool = False
         self._enable_cleanup = enable_cleanup
         self._initialized = False
         self._process_lock_path = self._cache_dir / ".cache.lock"
@@ -558,7 +564,7 @@ class StockDiskCache:
             now_mono = time.monotonic()
             if (
                 not force
-                and self._last_cleanup_mono > 0.0
+                and self._cleanup_attempted
                 and (now_mono - self._last_cleanup_mono < _STALE_CLEANUP_INTERVAL)
             ):
                 return False
@@ -574,6 +580,7 @@ class StockDiskCache:
                     type(exc).__name__,
                 )
             now_wall = time.time()
+            self._cleanup_attempted = True
             if succeeded:
                 self._last_cleanup_mono = now_mono
                 self._last_cleanup_ts = now_wall
@@ -1067,6 +1074,7 @@ class StockDiskCache:
                 removed += max(0, before - after)
                 self._last_cleanup_ts = time.time()
                 self._last_cleanup_mono = time.monotonic()
+                self._cleanup_attempted = True
         except DiskCacheLockTimeout as exc:
             _note_lock_timeout()
             logger.warning(

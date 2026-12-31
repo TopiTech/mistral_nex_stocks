@@ -279,13 +279,17 @@ def test_disk_cache_cleanup_failure_degrades_and_schedules_retry(tmp_path: Any) 
 
     cache._remove_stale_entries = boom  # type: ignore[method-assign]
     assert cache.get("missing") is None
-    assert 0.0 < cache._last_cleanup_mono < now + 1.0
-    # Failure schedules a retry sooner than the full cleanup interval.
-    assert cache._maybe_run_cleanup() is False
+    # The retry timestamp is back-dated by (interval - backoff), so it may be
+    # negative when the machine's monotonic clock is younger than the interval
+    # (e.g. a freshly booted CI runner). Assert the retry schedule, not a sign.
+    assert cache._last_cleanup_mono < now + 1.0
     assert cache._last_cleanup_mono > now - 600.0 + 50.0
+    # Failure schedules a retry sooner than the full cleanup interval and does
+    # not repeat on every cache read inside the backoff window.
+    assert cache._maybe_run_cleanup() is False
 
     cache._remove_stale_entries = lambda: 0  # type: ignore[method-assign]
-    cache._last_cleanup_mono = 0.0
+    cache._last_cleanup_mono = now - 600.0 - 1.0
     assert cache._maybe_run_cleanup() is True
 
 

@@ -7,6 +7,7 @@ import math
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -339,7 +340,13 @@ class DeeplyNestedProviderContentTestCase(unittest.TestCase):
 
     def test_extract_chat_content_deep_dict_returns_failure_sentinel(self):
         response = {"choices": [{"message": {"content": self._deep_dict()}}]}
-        content = extract_chat_content(response)
+        # CPython 3.14 serializes deep dicts iteratively, so json.dumps no
+        # longer raises RecursionError there; extraction must still never raise.
+        self.assertIsInstance(extract_chat_content(response), str)
+        # Force the RecursionError guard to cover the failure-sentinel path on
+        # every interpreter version.
+        with patch.object(json, "dumps", side_effect=RecursionError("too deep")):
+            content = extract_chat_content(response)
         self.assertIsInstance(content, str)
         self.assertTrue(_is_chat_content_failure(content))
 

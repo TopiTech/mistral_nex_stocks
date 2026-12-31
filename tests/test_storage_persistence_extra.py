@@ -235,8 +235,11 @@ class BackupUnreadableTests(unittest.TestCase):
     def test_rotate_oserror_warns(self):
         for i in range(6):
             (self.tmp_path / f"user_stocks.bak.2026010{i}0000").write_text("x", encoding="utf-8")
+        # Path.glob no longer stats the parent directory on Python 3.13+, so
+        # patching Path.stat stopped producing the OSError this test needs.
+        # Fail the listing itself to hit the rotation's OSError guard directly.
         with (
-            patch.object(Path, "stat", side_effect=OSError("stat failed")),
+            patch.object(Path, "glob", side_effect=OSError("glob failed")),
             patch.object(storage.logger, "warning") as mock_warn,
         ):
             storage._rotate_user_stocks_backups(self.tmp_path)

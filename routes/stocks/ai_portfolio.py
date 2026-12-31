@@ -109,9 +109,10 @@ def _submit_ai_portfolio_job(
     """Submit a background AI portfolio job, handling queue saturation and failure cleanup."""
     def _cancel_ai_portfolio_job() -> None:
         with ai_portfolio_fetch_lock:
-            ai_portfolio_fetch_inflight.pop(inflight_key, None)
-            if req_token is not None:
-                ai_portfolio_token_records.pop(req_token, None)
+            if ai_portfolio_fetch_inflight.get(inflight_key) is result_holder:
+                ai_portfolio_fetch_inflight.pop(inflight_key, None)
+                if req_token is not None:
+                    ai_portfolio_token_records.pop(req_token, None)
         result_holder["error"] = RuntimeError(f"{job_label} job cancelled")
         result_holder["done"].set()
 
@@ -133,9 +134,10 @@ def _submit_ai_portfolio_job(
             sanitize_upstream_log_message(exc),
         )
         with ai_portfolio_fetch_lock:
-            ai_portfolio_fetch_inflight.pop(inflight_key, None)
-            if req_token is not None:
-                ai_portfolio_token_records.pop(req_token, None)
+            if ai_portfolio_fetch_inflight.get(inflight_key) is result_holder:
+                ai_portfolio_fetch_inflight.pop(inflight_key, None)
+                if req_token is not None:
+                    ai_portfolio_token_records.pop(req_token, None)
         result_holder["error"] = exc
         result_holder["done"].set()
         return error_response(
@@ -152,9 +154,10 @@ def _submit_ai_portfolio_job(
             sanitize_upstream_log_message(exc),
         )
         with ai_portfolio_fetch_lock:
-            ai_portfolio_fetch_inflight.pop(inflight_key, None)
-            if req_token is not None:
-                ai_portfolio_token_records.pop(req_token, None)
+            if ai_portfolio_fetch_inflight.get(inflight_key) is result_holder:
+                ai_portfolio_fetch_inflight.pop(inflight_key, None)
+                if req_token is not None:
+                    ai_portfolio_token_records.pop(req_token, None)
         result_holder["error"] = exc
         result_holder["done"].set()
         return error_response(ErrorCode.INTERNAL_SERVER_ERROR, status_code=500)
@@ -328,6 +331,13 @@ def invalidate_all_ai_portfolio_caches() -> None:
         ai_portfolio_result_cache.clear()
         ai_portfolio_token_results.clear()
         ai_portfolio_result_provider_sigs.clear()
+        # In-flight holders were started under the previous credentials/model;
+        # drop them so a post-change request cannot join one and receive the
+        # stale provider's portfolio. Each job only removes/caches its own
+        # holder (identity-checked in its finally block). The pre-clear key set
+        # still decides which tokens count as active for the delivered flag.
+        active_inflight_keys = set(ai_portfolio_fetch_inflight)
+        ai_portfolio_fetch_inflight.clear()
         for tok in list(ai_portfolio_token_records):
             record = ai_portfolio_token_records.get(tok)
             if record is None:
@@ -335,7 +345,7 @@ def invalidate_all_ai_portfolio_caches() -> None:
             fp, delivered = record
             if not delivered:
                 tok_inflight_key = f"{fp[0]}:{fp[1]}:{fp[2]}" if len(fp) == 3 else ""
-                if not tok_inflight_key or tok_inflight_key not in ai_portfolio_fetch_inflight:
+                if not tok_inflight_key or tok_inflight_key not in active_inflight_keys:
                     ai_portfolio_token_records[tok] = (fp, True)
 
 
@@ -568,13 +578,18 @@ def api_generate_ai_portfolio() -> Any:
                 result_holder["message"] = "AIポートフォリオ生成中にエラーが発生しました"
             finally:
                 with ai_portfolio_fetch_lock:
-                    ai_portfolio_fetch_inflight.pop(inflight_key, None)
+                    # Only the holder that still owns the inflight slot may
+                    # pop it / write its result: a credential change clears
+                    # the slot and a newer job may already own it.
+                    owns_slot = ai_portfolio_fetch_inflight.get(inflight_key) is result_holder
+                    if owns_slot:
+                        ai_portfolio_fetch_inflight.pop(inflight_key, None)
                     # P-07: credentials/model may have changed while this job
                     # ran (which clears the caches). Re-check the provider
                     # signature before writing back, otherwise the stale
                     # result is resurrected for up to the cache TTL.
                     latest_sig = _current_ai_portfolio_provider_sig(api_key)
-                    if latest_sig == current_sig:
+                    if owns_slot and latest_sig == current_sig:
                         ai_portfolio_result_cache[inflight_key] = (
                             time.time(),
                             result_holder["result"],
@@ -751,12 +766,15 @@ def api_rebalance_ai_portfolio() -> Any:
                 result_holder["message"] = "AIリバランス中にエラーが発生しました"
             finally:
                 with ai_portfolio_fetch_lock:
-                    ai_portfolio_fetch_inflight.pop(inflight_key, None)
                     # P-07: see _run_ai_portfolio_job — do not resurrect a
                     # stale-signature result after a credential/model change
-                    # cleared the caches while this job was running.
+                    # cleared the caches while this job was running, and never
+                    # clobber a newer holder that took the slot after it.
+                    owns_slot = ai_portfolio_fetch_inflight.get(inflight_key) is result_holder
+                    if owns_slot:
+                        ai_portfolio_fetch_inflight.pop(inflight_key, None)
                     latest_sig = _current_ai_portfolio_provider_sig(api_key)
-                    if latest_sig == current_sig:
+                    if owns_slot and latest_sig == current_sig:
                         entry_ts = time.time()
                         entry = (
                             entry_ts,

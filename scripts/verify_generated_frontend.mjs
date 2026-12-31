@@ -1,23 +1,23 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import vm from "node:vm";
 
-const compilerPath = join(
-  process.cwd(),
-  "node_modules",
-  "typescript",
-  "bin",
-  "tsc",
-);
+// Resolve from the repository root (this script's parent directory) instead
+// of process.cwd(): the npm scripts pass absolute paths, but direct invocations
+// such as `node scripts/verify_generated_frontend.mjs` from another directory
+// must still find node_modules and the tracked artifact.
+const ROOT = resolve(import.meta.dirname, "..");
+const compilerPath = join(ROOT, "node_modules", "typescript", "bin", "tsc");
 const prettierPath = join(
-  process.cwd(),
+  ROOT,
   "node_modules",
   "prettier",
   "bin",
   "prettier.cjs",
 );
+const tsconfigPath = join(ROOT, "tsconfig.json");
 
 if (!existsSync(compilerPath)) {
   console.error(
@@ -37,7 +37,7 @@ const trackedPath = "static/js/api_client.js";
 try {
   execFileSync(
     process.execPath,
-    [compilerPath, "-p", "tsconfig.json", "--outFile", generatedPath],
+    [compilerPath, "-p", tsconfigPath, "--outFile", generatedPath],
     {
       stdio: "inherit",
     },
@@ -51,7 +51,7 @@ try {
       stdio: ["pipe", "pipe", "inherit"],
     },
   );
-  const tracked = readFileSync(trackedPath);
+  const tracked = readFileSync(join(ROOT, trackedPath));
   if (!generated.equals(tracked)) {
     console.error(
       `${trackedPath} is out of date; run npm run compile and review the diff.`,
@@ -125,7 +125,7 @@ function verifySseReconnectGuard() {
     setInterval: schedule("interval"),
     clearInterval: cancel,
   };
-  vm.runInNewContext(readFileSync(trackedPath, "utf8"), sandbox, {
+  vm.runInNewContext(readFileSync(join(ROOT, trackedPath), "utf8"), sandbox, {
     filename: trackedPath,
   });
 

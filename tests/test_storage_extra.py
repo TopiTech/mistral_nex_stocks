@@ -137,3 +137,63 @@ def test_user_stocks_roundtrip_persists_fx_timestamp(tmp_path, monkeypatch):
 
     assert app_state.market.last_usdjpy_rate == pytest.approx(147.25)
     assert app_state.market.last_usdjpy_rate_ts == pytest.approx(1_765_000_123.5)
+
+
+def test_backup_and_rotation_tolerate_a_vanished_backup_stat(tmp_path, monkeypatch):
+    """A backup that vanishes between glob() and stat() must not abort the
+    recovery backup: the pre-fix sort key raised FileNotFoundError inside
+    sorted(), which the outer OSError handler swallowed after skipping the copy."""
+    import os
+    from pathlib import Path
+
+    target = tmp_path / "user_stocks.json"
+    target.write_text(json.dumps({"scheme": "test", "value": "cipher"}), encoding="utf-8")
+    ghost = tmp_path / "user_stocks.bak.20260101000000"
+    ghost.write_text("{}", encoding="utf-8")
+    older = tmp_path / "user_stocks.bak.20260102000000"
+    older.write_text("{}", encoding="utf-8")
+    os.utime(older, (1_700_000_000, 1_700_000_000))
+
+    real_stat = Path.stat
+
+    def flaky_stat(self, *args, **kwargs):
+        if self == ghost:
+            raise FileNotFoundError(str(self))
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", flaky_stat)
+    monkeypatch.setattr(storage, "USER_STOCKS_FILE", str(target))
+
+    storage._backup_unreadable_user_stocks()
+
+    backups = sorted(target.parent.glob("user_stocks.bak.*"))
+    # A brand-new timestamped backup was created despite the ghost's failed stat.
+    assert len(backups) >= 3
+
+
+def test_rotate_user_stocks_backups_tolerates_vanished_stat(tmp_path, monkeypatch):
+    """Rotation must still delete old backups when one entry cannot be stat'ed."""
+    import os
+    from pathlib import Path
+
+    old = tmp_path / "user_stocks.bak.20260101000000"
+    new = tmp_path / "user_stocks.bak.20260103000000"
+    old.write_text("{}", encoding="utf-8")
+    new.write_text("{}", encoding="utf-8")
+    os.utime(old, (1_600_000_000, 1_600_000_000))
+    os.utime(new, (1_700_000_000, 1_700_000_000))
+
+    real_stat = Path.stat
+
+    def flaky_stat(self, *args, **kwargs):
+        if self == old:
+            raise FileNotFoundError(str(self))
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", flaky_stat)
+
+    storage._rotate_user_stocks_backups(tmp_path, limit=1)
+
+    # os.path.exists avoids the monkeypatched Path.stat used to simulate the race.
+    assert os.path.exists(str(new))
+    assert not os.path.exists(str(old))

@@ -779,10 +779,23 @@ def load_user_stocks(force=False):
         )
 
 
+def _safe_backup_mtime(path: Path) -> float:
+    """Return *path*'s mtime, or 0.0 when it vanished between glob and stat.
+
+    A backup file being rotated (or removed by another process) must not abort
+    the whole sort — that would skip the recovery backup/rotation exactly when
+    it matters.
+    """
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 def _rotate_user_stocks_backups(directory: Path, limit: int = 5) -> None:
     """Keep only the latest N user_stocks backup files and remove the older ones."""
     try:
-        backups = sorted(directory.glob("user_stocks.bak.*"), key=lambda p: p.stat().st_mtime)
+        backups = sorted(directory.glob("user_stocks.bak.*"), key=_safe_backup_mtime)
         if len(backups) > limit:
             to_remove = backups[:-limit]
             for p in to_remove:
@@ -809,7 +822,7 @@ def _backup_unreadable_user_stocks() -> None:
         raw_bytes = target_path.read_bytes()
         existing = sorted(
             target_path.parent.glob("user_stocks.bak.*"),
-            key=lambda p: p.stat().st_mtime,
+            key=_safe_backup_mtime,
         )
         if existing:
             latest = existing[-1]

@@ -60,12 +60,28 @@ def _sleep_releasing_config_lock(seconds: float) -> None:
     section. Keeping it while waiting for a peer process' file lock stalls
     every config read in this process for the whole retry budget, so the lock
     is dropped for the duration of the sleep and re-acquired afterwards.
+
+    W6-M3: ``_CONFIG_LOCK`` is an RLock and callers such as
+    ``config_update_lock()`` already hold it when they reach a retrying read
+    (and save retries sleep under the same lock). Releasing it once leaves the
+    outer recursion depth held and blocks every other reader, so release all
+    depths via the RLock save/restore helpers and re-acquire the same depth.
     """
-    config_store._CONFIG_LOCK.release()
+    lock = config_store._CONFIG_LOCK
+    release_save = getattr(lock, "_release_save", None)
+    acquire_restore = getattr(lock, "_acquire_restore", None)
+    if callable(release_save) and callable(acquire_restore):
+        state = release_save()
+        try:
+            time.sleep(seconds)
+        finally:
+            acquire_restore(state)
+        return
+    lock.release()
     try:
         time.sleep(seconds)
     finally:
-        config_store._CONFIG_LOCK.acquire()
+        lock.acquire()
 
 
 def _sync_legacy_preferences_into_runtime(action: str) -> None:
@@ -882,7 +898,11 @@ def save_config(
                 # 置換処理（os.replace）までをファイルロック保持のスコープ内でアトミックに実施
                 try:
                     written_key = _write_and_replace_with_lock(
-                        data, tmp_file, config_store.CONFIG_FILE, lock_file
+                        data,
+                        tmp_file,
+                        config_store.CONFIG_FILE,
+                        lock_file,
+                        sleep_fn=_sleep_releasing_config_lock,
                     )
                 except RecursionError as rec_exc:
                     raise ValueError(
@@ -896,7 +916,7 @@ def save_config(
                         perm_exc,
                     )
                     if attempt < max_retries - 1:
-                        time.sleep(0.1 * (attempt + 1))
+                        _sleep_releasing_config_lock(0.1 * (attempt + 1))
                         continue
                     raise
                 break  # 成功
@@ -913,7 +933,7 @@ def save_config(
                     exc,
                 )
                 if attempt < max_retries - 1:
-                    time.sleep(0.1 * (attempt + 1))
+                    _sleep_releasing_config_lock(0.1 * (attempt + 1))
                     continue
                 logger.exception(
                     "Failed to save config to %s after %d attempts",

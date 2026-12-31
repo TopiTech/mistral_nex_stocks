@@ -128,6 +128,27 @@ def init_security(app: Flask) -> CSRFProtect:
         f"report-to csp-endpoint;",  # CSP Level 3 — modern browsers (Talisman appends report-uri)
     )
 
+    # W6-L5: flask-talisman only appends the per-request nonce to
+    # directives that already exist in the policy. An operator override
+    # without script-src would therefore emit nonce-marked <script> tags in
+    # templates while the CSP header carries no nonce at all, blocking every
+    # script. Only overrides are touched; the default policy is unchanged.
+    if "CSP_DEFAULT_POLICY" in os.environ:
+        _csp_directive_names = {
+            segment.strip().split(None, 1)[0].lower()
+            for segment in CSP_DEFAULT_POLICY.split(";")
+            if segment.strip()
+        }
+        if "script-src" not in _csp_directive_names:
+            app.logger.warning(
+                "CSP_DEFAULT_POLICY has no script-src directive; appending "
+                "script-src 'self' 'strict-dynamic' so nonces are emitted"
+            )
+            CSP_DEFAULT_POLICY = (
+                f"{CSP_DEFAULT_POLICY.rstrip().rstrip(';')}; "
+                "script-src 'self' 'strict-dynamic'"
+            )
+
     # M-2: Reporting-Endpoints header is injected in app.py's
     # add_extension_cors_headers() after_request handler to avoid
     # duplicate after_request registrations and ensure consistent ordering.

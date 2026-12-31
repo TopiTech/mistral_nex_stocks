@@ -702,17 +702,21 @@ function prefetchStockHistory(
   if (getFreshPrefetchedHistory(stockKey, period, effectiveInterval)) return;
   if (historyPrefetchInFlight.has(cacheKey)) return;
 
-  const task = fetchStockHistoryPayload(
+  // A purge (symbol removed) deletes this entry before the fetch settles; if
+  // the same symbol is re-added while the old request is still running, a new
+  // prefetch registers under the same cacheKey. Comparing the map's entry
+  // against this task's own token keeps the stale task from storing old
+  // history over (or deleting the slot owned by) the newer prefetch.
+  const taskToken = {};
+  historyPrefetchInFlight.set(cacheKey, taskToken);
+  fetchStockHistoryPayload(
     stock.symbol,
     stock.market,
     period,
     effectiveInterval,
   )
     .then(({ formattedData, ohlcData }) => {
-      // A purge (symbol removed) drops this in-flight entry before completing;
-      // storing anyway would repopulate the cache it just cleared and a
-      // re-added symbol would render the old history for the whole TTL.
-      if (!historyPrefetchInFlight.has(cacheKey)) return;
+      if (historyPrefetchInFlight.get(cacheKey) !== taskToken) return;
       _storePrefetchedHistory(cacheKey, formattedData, ohlcData);
       const latestRealtimeAt = stockRealtimeUpdateAt.get(stockKey) || 0;
       if (latestRealtimeAt > startedAt) return;
@@ -728,10 +732,10 @@ function prefetchStockHistory(
       // 先読み失敗は無視し、通常の展開時取得にフォールバック
     })
     .finally(() => {
-      historyPrefetchInFlight.delete(cacheKey);
+      if (historyPrefetchInFlight.get(cacheKey) === taskToken) {
+        historyPrefetchInFlight.delete(cacheKey);
+      }
     });
-
-  historyPrefetchInFlight.set(cacheKey, task);
 }
 
 function scheduleHistoryPrefetchWarmup() {

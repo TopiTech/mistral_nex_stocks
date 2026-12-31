@@ -229,7 +229,7 @@ document.addEventListener("DOMContentLoaded", () => {
           if (!init3DScene()) return;
         } catch (error) {
           console.error("3D heatmap initialization failed:", error);
-          state.three.isInit = false;
+          teardown3DScene();
           // (L21) same rationale: deliver the failure to a visible channel.
           show3DErrorBanner(
             "3D表示を初期化できません。2D表示を使用してください。",
@@ -1019,8 +1019,44 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   /* --- 3D Scene Initialization & Rendering --- */
+  function teardown3DScene() {
+    // Release every GPU/DOM resource owned by the previous scene before
+    // init3DScene builds a fresh renderer (re-init after a failed init or a
+    // bfcache restore). Without this the orphaned WebGL context stayed live
+    // until the browser force-lost its oldest context (blank heatmap canvas).
+    stop3DAnimation();
+    state.three.cleanupDomListeners?.();
+    state.three.cleanupDomListeners = null;
+    clear3DMeshes();
+    state.three.controls?.dispose?.();
+    state.three.controls = null;
+    if (state.three.gridHelper) {
+      if (state.three.scene) state.three.scene.remove(state.three.gridHelper);
+      disposeObject(state.three.gridHelper);
+      state.three.gridHelper = null;
+    }
+    if (state.three.renderer) {
+      if (typeof state.three.renderer.dispose === "function") {
+        state.three.renderer.dispose();
+      }
+      if (typeof state.three.renderer.forceContextLoss === "function") {
+        state.three.renderer.forceContextLoss();
+      }
+      state.three.renderer = null;
+    }
+    els.canvas3d?.replaceChildren?.();
+    state.three.scene = null;
+    state.three.camera = null;
+    state.three.raycaster = null;
+    state.three.mouse = null;
+    state.three.hoveredMesh = null;
+    state.three.keyboardIndex = -1;
+    state.three.isInit = false;
+  }
+
   function init3DScene() {
     if (!els.canvas3d || typeof THREE === "undefined") return false;
+    teardown3DScene();
 
     const width = els.canvas3d.clientWidth || 1000;
     const height = els.canvas3d.clientHeight || 600;
@@ -1033,6 +1069,11 @@ document.addEventListener("DOMContentLoaded", () => {
     camera.position.set(0, 85, 95);
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    // Publish the renderer before any setter/listener call that can throw so
+    // teardown3DScene() in the caller's catch block can dispose the context.
+    state.three.scene = scene;
+    state.three.camera = camera;
+    state.three.renderer = renderer;
     renderer.setSize(width, height);
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.shadowMap.enabled = true;
@@ -1307,7 +1348,7 @@ document.addEventListener("DOMContentLoaded", () => {
         if (!init3DScene()) return;
       } catch (error) {
         console.error("3D heatmap initialization failed:", error);
-        state.three.isInit = false;
+        teardown3DScene();
         return;
       }
     }

@@ -50,6 +50,7 @@ from mistral_compat import (
     SDKError,
     load_sdk_agent,
     mistral_agents,
+    sdk_agent_run_env,
 )
 
 _AgentsSDKError: type[BaseException]
@@ -1605,20 +1606,25 @@ def call_mistral_chat(
 
             response: Any
             if use_sdk_agents:
-                # Mistral Agents SDK (mistralai-agents) execution
-                if agent_id:
-                    agent = load_sdk_agent(agent_id, api_key=api_key)
-                else:
-                    agent = load_sdk_agent(api_key=api_key, model=model)
-                prompt_content = _format_messages_for_sdk_agent(messages)
-                run_kwargs: dict[str, Any] = {}
-                if isinstance(response_format, type) and issubclass(response_format, BaseModel):
-                    run_kwargs["output_type"] = response_format
+                # Mistral Agents SDK (mistralai-agents) execution. The SDK
+                # resolves its credential from the process env when run()
+                # starts, so the caller key must stay exposed for the whole run.
+                with sdk_agent_run_env(api_key):
+                    if agent_id:
+                        agent = load_sdk_agent(agent_id, api_key=api_key)
+                    else:
+                        agent = load_sdk_agent(api_key=api_key, model=model)
+                    prompt_content = _format_messages_for_sdk_agent(messages)
+                    run_kwargs: dict[str, Any] = {}
+                    if isinstance(response_format, type) and issubclass(
+                        response_format, BaseModel
+                    ):
+                        run_kwargs["output_type"] = response_format
 
-                result = _run_coro_sync(
-                    agent.run(prompt_content, **run_kwargs),
-                    timeout_sec=MISTRAL_API_TIMEOUT_SEC,
-                )
+                    result = _run_coro_sync(
+                        agent.run(prompt_content, **run_kwargs),
+                        timeout_sec=MISTRAL_API_TIMEOUT_SEC,
+                    )
 
                 ok_outcome, text_content, output_obj, outcome_err = _extract_sdk_agent_result(
                     result
@@ -3333,13 +3339,14 @@ def stream_mistral_chat(
                         # callback is parked in put(), so on_event itself must
                         # stay abort-aware. _put_with_abort polls the abort event
                         # and raises _AgentConsumerAborted on drop.
-                        res = new_loop.run_until_complete(
-                            agent.run(
-                                prompt_content,
-                                on_event=on_event,
-                                timeout=MISTRAL_API_TIMEOUT_SEC,
+                        with sdk_agent_run_env(api_key):
+                            res = new_loop.run_until_complete(
+                                agent.run(
+                                    prompt_content,
+                                    on_event=on_event,
+                                    timeout=MISTRAL_API_TIMEOUT_SEC,
+                                )
                             )
-                        )
                         _enqueue_unlocked({"type": "done", "result": res})
                     except _AgentConsumerAborted:
                         logger.info("Agent SDK run aborted: SSE consumer disconnected.")

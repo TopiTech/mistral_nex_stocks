@@ -483,7 +483,20 @@ def api_stocks_stream() -> Any:
                                         full_frame = (
                                             f"event: realtime_update\ndata: {full_data}\n\n"
                                         )
-                                        yield full_frame
+                                        # Record the snapshot like every other
+                                        # mode-2 frame so the client's
+                                        # Last-Event-ID advances past deltas
+                                        # already folded into the snapshot;
+                                        # otherwise a reconnect replays older
+                                        # logged deltas on top of it.
+                                        full_seq = _emit_deduped_mode2_frame(
+                                            "full_snapshot", full_frame
+                                        )
+                                        full_seq, wire_full = _emit_client_sse_frame(
+                                            2, full_seq, full_frame, client_last_seq
+                                        )
+                                        client_last_seq = full_seq
+                                        yield wire_full
                                 except Exception as e:
                                     current_app.logger.debug(
                                         "Failed emitting mode-2 periodic snapshot: %s", e

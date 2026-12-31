@@ -5,6 +5,10 @@
     "module": "none",
     "moduleResolution": "classic",
     "strict": true,
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUncheckedIndexedAccess": true,
+    "forceConsistentCasingInFileNames": true,
     "noEmitOnError": true,
     "skipLibCheck": true,
     "outFile": "static/js/api_client.js"

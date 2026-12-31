@@ -19,13 +19,15 @@ Exports:
 
 import importlib.metadata
 import logging
+import os
 import threading
+from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError
 from typing import Any, cast
 from uuid import UUID
 
 logger = logging.getLogger(__name__)
-_SDK_AGENT_ENV_LOCK = threading.Lock()
+_SDK_AGENT_ENV_LOCK = threading.RLock()
 
 # --------------------------------------------------------------------------
 # Security guard: reject the backdoored mistralai 2.4.6 release.
@@ -304,6 +306,41 @@ except ImportError:
         HAS_AGENTS_SDK = False
 
 
+@contextmanager
+def sdk_agent_run_env(api_key: str | None):
+    """Expose ``api_key`` to the Agents SDK for the whole run.
+
+    mistralai-agents 1.1.0 reads its credential from the process environment
+    when ``agent.run()`` starts a session: ``MISTRAL_CLIENT_API_KEY`` first,
+    then ``MISTRAL_API_KEY``. Construction-time bridging alone therefore left
+    local runs raising KeyError (no ambient key) or authenticating with an
+    ambient key that belonged to someone else. Hold the env bridge and the
+    module lock for the entire run, prefer the caller key over any ambient
+    ``MISTRAL_CLIENT_API_KEY``, and restore only the values this scope wrote.
+    Concurrent runs are serialized because the environment is process-wide.
+    """
+    if not api_key:
+        yield
+        return
+    with _SDK_AGENT_ENV_LOCK:
+        previous_api = os.environ.get("MISTRAL_API_KEY")
+        previous_client = os.environ.get("MISTRAL_CLIENT_API_KEY")
+        os.environ["MISTRAL_API_KEY"] = api_key
+        os.environ["MISTRAL_CLIENT_API_KEY"] = api_key
+        try:
+            yield
+        finally:
+            for name, previous in (
+                ("MISTRAL_API_KEY", previous_api),
+                ("MISTRAL_CLIENT_API_KEY", previous_client),
+            ):
+                if os.environ.get(name) == api_key:
+                    if previous is None:
+                        os.environ.pop(name, None)
+                    else:
+                        os.environ[name] = previous
+
+
 def load_sdk_agent(
     agent_id_or_name: str | None = None,
     api_key: str | None = None,
@@ -322,8 +359,6 @@ def load_sdk_agent(
 
     target = (agent_id_or_name or "").strip()
     if not target:
-        import os
-
         from constants import DEFAULT_MISTRAL_MODEL
 
         chosen_model = (model or "").strip() or DEFAULT_MISTRAL_MODEL

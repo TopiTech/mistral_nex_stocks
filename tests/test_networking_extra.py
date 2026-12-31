@@ -297,3 +297,25 @@ def test_is_loopback_ip_rejects_localhost_lookalikes():
     assert not _is_loopback_ip("evil-localhost")
     assert not _is_loopback_ip("notlocalhost")
     assert not _is_loopback_ip("localhost:8080:extra")
+
+
+def test_is_loopback_ip_port_parsing_is_total():
+    """Non-ASCII / oversized port digits must return False, never raise.
+
+    str.isdigit() accepts characters such as the superscript two that int()
+    rejects, and int() refuses digit strings beyond its conversion limit; both
+    used to raise ValueError out of this boolean helper.
+    """
+    assert _is_loopback_ip("[::1]:\u00b2") is False
+    assert _is_loopback_ip("[::1]:" + "9" * 5000) is False
+    assert _is_loopback_ip("[::1]:0") is False
+    assert _is_loopback_ip("[::1]:65536") is False
+    assert _is_loopback_ip("[::1]:65535") is True
+    assert _is_loopback_ip("[::1]:5000") is True
+
+
+def test_is_loopback_ip_non_string_values_return_false():
+    """The helper's contract is boolean: non-string input is simply not loopback."""
+    assert _is_loopback_ip(None) is False
+    assert _is_loopback_ip(123) is False
+    assert _is_loopback_ip(["127.0.0.1"]) is False

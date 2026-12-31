@@ -86,6 +86,11 @@ build/
 
 # Secrets & certificates
 *.env
+# Dotenv files in every common flavour (.env, .env.local, .env.production, ...)
+# must never be committed; the documentation template stays tracked.
+.env
+.env.*
+!.env.example
 *.key
 *.pem
 

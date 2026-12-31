@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import path from "node:path";
 import vm from "node:vm";
 import { extractFunction } from "./_brace_matcher.mjs";
 
@@ -11,16 +12,21 @@ import { extractFunction } from "./_brace_matcher.mjs";
 // utils.js の stockUpdateSignature / stockRenderHash が唯一の組成元である
 // ことを、実ソースから関数を取り出して検証する。
 
+const ROOT = path.resolve(import.meta.dirname, "..");
 const UTILS_PATH = "static/js/utils.js";
 const API_PATH = "static/js/api.js";
 const UI_PATH = "static/js/ui.js";
+
+function readRepoFile(relativePath) {
+  return readFileSync(path.join(ROOT, relativePath), "utf8");
+}
 
 function fail(message) {
   throw new Error(message);
 }
 
 function loadSignatureHelpers() {
-  const source = readFileSync(UTILS_PATH, "utf8");
+  const source = readRepoFile(UTILS_PATH);
   const bodies = [
     extractFunction(source, "stockRenderHash", UTILS_PATH),
     extractFunction(source, "stockUpdateSignature", UTILS_PATH),
@@ -117,7 +123,7 @@ function verifyRenderHashMatchesRenderedFields() {
 
 function verifyUnchangedFrameIsSuppressed() {
   const { stockRenderHash, stockUpdateSignature } = loadSignatureHelpers();
-  const uiSource = readFileSync(UI_PATH, "utf8");
+  const uiSource = readRepoFile(UI_PATH);
   const updateStockUiSource = extractFunction(
     uiSource,
     "updateStockUI",
@@ -297,8 +303,8 @@ function verifyMalformedChartDataIsSafe() {
 }
 
 function verifyCallSitesUseSharedHelpers() {
-  const apiSource = readFileSync(API_PATH, "utf8");
-  const uiSource = readFileSync(UI_PATH, "utf8");
+  const apiSource = readRepoFile(API_PATH);
+  const uiSource = readRepoFile(UI_PATH);
 
   if (!apiSource.includes("const currentTs = stockUpdateSignature(stock);")) {
     fail(`${API_PATH} delta gate no longer uses stockUpdateSignature()`);

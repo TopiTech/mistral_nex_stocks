@@ -543,7 +543,15 @@ class StockDiskCache:
         return removed
 
     def _maybe_run_cleanup(self, force: bool = False) -> bool:
-        """Run stale entry cleanup if enough time has passed since last run."""
+        """Run stale entry cleanup if enough time has passed since last run.
+
+        W6-L2: get()/has() only degrade on OSError/DiskCacheLockTimeout, so an
+        unexpected failure while scanning directory entries must not escape
+        from the cleanup hook and break the cache contract. Timestamps are
+        committed after the attempt: on success the full interval applies, on
+        a handled failure a short retry backoff applies instead of suppressing
+        cleanup for the whole interval.
+        """
         if not force and not self._enable_cleanup:
             return False
         with self._lock:
@@ -554,11 +562,26 @@ class StockDiskCache:
                 and (now_mono - self._last_cleanup_mono < _STALE_CLEANUP_INTERVAL)
             ):
                 return False
-            self._last_cleanup_mono = now_mono
-            self._last_cleanup_ts = time.time()
-            self._remove_stale_entries()
-            self._evict_if_needed()
-            return True
+            succeeded = False
+            try:
+                self._remove_stale_entries()
+                self._evict_if_needed()
+                succeeded = True
+            except (OSError, ValueError, TypeError) as exc:
+                logger.warning(
+                    "Disk cache cleanup failed for %s: %s",
+                    self._cache_dir,
+                    type(exc).__name__,
+                )
+            now_wall = time.time()
+            if succeeded:
+                self._last_cleanup_mono = now_mono
+                self._last_cleanup_ts = now_wall
+            else:
+                retry_backoff = min(60.0, _STALE_CLEANUP_INTERVAL / 2.0)
+                self._last_cleanup_mono = now_mono - _STALE_CLEANUP_INTERVAL + retry_backoff
+                self._last_cleanup_ts = now_wall - _STALE_CLEANUP_INTERVAL + retry_backoff
+            return succeeded
 
     # ------------------------------------------------------------------
     # Public API
@@ -586,7 +609,7 @@ class StockDiskCache:
         path = self._entry_path(key)
 
         try:
-            with self._lock, self._process_lock():
+            with self._process_lock(), self._lock:
                 if not ignore_ttl:
                     self._maybe_run_cleanup()
                 if not path.exists():
@@ -684,7 +707,7 @@ class StockDiskCache:
         effective_ttl = ttl if ttl is not None else self._default_ttl
         path = self._entry_path(key)
         try:
-            with self._lock, self._process_lock():
+            with self._process_lock(), self._lock:
                 try:
                     if not path.exists():
                         return False
@@ -716,7 +739,7 @@ class StockDiskCache:
         # (threading.get_ident() IDs can be recycled by the OS).
         tmp_path = path.with_suffix(f".{uuid.uuid4().hex[:12]}.tmp")
         try:
-            with self._lock, self._process_lock():
+            with self._process_lock(), self._lock:
                 try:
                     # Ensure cache directory exists before writing
                     self._cache_dir.mkdir(parents=True, exist_ok=True)
@@ -761,7 +784,12 @@ class StockDiskCache:
                         raise
                     logger.debug("Disk cache write error for %s: %s", key, exc)
                     return
-                except (OSError, TypeError) as exc:
+                except (OSError, TypeError, RecursionError) as exc:
+                    # RecursionError: json.dump on a pathologically deep
+                    # payload. Cache writes are best-effort (like TypeError):
+                    # letting it escape turned a background sync write into an
+                    # unhandled crash instead of a cache miss. The finally below
+                    # still removes the partial tmp file.
                     logger.debug("Disk cache write error for %s: %s", key, exc)
                     return
                 finally:
@@ -800,7 +828,7 @@ class StockDiskCache:
         """
         path = self._entry_path(key)
         try:
-            with self._lock, self._process_lock():
+            with self._process_lock(), self._lock:
                 try:
                     if path.exists():
                         path.unlink()
@@ -837,7 +865,7 @@ class StockDiskCache:
         safe_prefix = safe_prefix[:64]
         removed = 0
         try:
-            with self._lock, self._process_lock():
+            with self._process_lock(), self._lock:
                 try:
                     candidates = list(self._cache_dir.glob("*.json"))
                 except OSError:
@@ -892,7 +920,7 @@ class StockDiskCache:
         acquired within ``_PROCESS_LOCK_TIMEOUT_SEC``.
         """
         try:
-            with self._lock, self._process_lock():
+            with self._process_lock(), self._lock:
                 try:
                     candidates = list(self._cache_dir.glob("*.json"))
                 except OSError:
@@ -940,7 +968,7 @@ class StockDiskCache:
         for idx, entry in enumerate(entries):
             tmp_path = entry.with_suffix(f".{uuid.uuid4().hex[:12]}.tmp")
             try:
-                with self._lock, self._process_lock():
+                with self._process_lock(), self._lock:
                     try:
                         with entry.open("r", encoding="utf-8") as handle:
                             payload = json.load(handle)
@@ -1025,7 +1053,7 @@ class StockDiskCache:
         """
         removed = 0
         try:
-            with self._lock, self._process_lock():
+            with self._process_lock(), self._lock:
                 removed += self._remove_stale_entries()
                 try:
                     before = len(list(self._cache_dir.glob("*.json")))
@@ -1067,7 +1095,7 @@ class StockDiskCache:
             "disk_cache_last_cleanup_ts": self._last_cleanup_ts,
         }
         try:
-            with self._lock, self._process_lock():
+            with self._process_lock(), self._lock:
                 try:
                     entries = list(self._cache_dir.glob("*.json"))
                 except OSError:

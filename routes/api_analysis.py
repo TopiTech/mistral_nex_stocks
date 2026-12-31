@@ -309,21 +309,36 @@ def _current_news_provider_sig(is_preview: bool, is_openai: bool, model_slug: st
     return f"mistral:{m_mode}:{m_model}:{m_agent}"
 
 
+# Cache-key prefixes derived from credentials/provider/model selections.
+# A credential/model switch must invalidate every one of them, not only the
+# latest-bundle cache: trending lists, warmup search context, research context,
+# and the service-level LLM bundle cache are all keyed without the API key.
+_NEWS_DERIVED_CACHE_PREFIXES = (
+    "news_bundle_latest_",
+    "news_bundle_llm_",
+    "market_news_context_",
+    "market_trends_",
+    "trending_list_",
+    "research_context_",
+)
+
+
 def invalidate_news_caches() -> None:
-    """Clear in-memory news result caches and latest-bundle entries after config changes."""
+    """Clear in-memory news/search-derived caches after config changes."""
+    from utils.caching import clear_cache_prefix
+
     with news_fetch_lock:
         news_result_cache.clear()
         news_completed_tokens.clear()
         news_uncacheable_results.clear()
         news_result_provider_sigs.clear()
-    with app_state.cache.cache_lock:
-        for cache_bucket in app_state.cache.caches.values():
-            for k in [
-                key
-                for key in list(cache_bucket.keys())
-                if isinstance(key, str) and key.startswith("news_bundle_latest_")
-            ]:
-                cache_bucket.pop(k, None)
+        # Drop in-flight holders too: they were started under the previous
+        # credentials/model and a post-change request would otherwise join them
+        # and receive the old provider's bundle. A job that finishes later only
+        # removes its own holder (identity-checked in _finalize_news_holder).
+        news_fetch_inflight.clear()
+    for prefix in _NEWS_DERIVED_CACHE_PREFIXES:
+        clear_cache_prefix(prefix)
 
 
 def _publish_latest_news_bundle(
@@ -340,26 +355,42 @@ def _publish_latest_news_bundle(
     finishes last overwrites the fresher bundle and stamps it with a fresh
     timestamp, which suppresses revalidation for the whole cache duration.
 
-    ``started_at`` is the wall-clock start of the producing job; a stored
-    ``_ts`` newer than it proves another job started (and published) later.
+    ``started_at`` is the wall-clock start of the producing job. The guard
+    compares it against the ``_started_at`` stamp of the last published job
+    (not against the publish-time ``_ts``): a job that started earlier but
+    published while this job was still running must not block the newer job,
+    which the publish-time comparison would wrongly do. The publish-time
+    ``_ts`` stays a freshness stamp for revalidation. Legacy stores without
+    ``_started_at`` fall back to ``_ts``.
     All writers serialize on ``news_fetch_lock`` so the compare-and-set is
     atomic with respect to each other.
     """
     from utils.caching import _get_cached_value, _set_cached_value
 
-    with news_fetch_lock:
-        raw_ts = _get_cached_value(f"{latest_cache_key}_ts", duration=86400, default=0.0)
+    def _coerce_stamp(raw: Any) -> float:
         try:
-            current_ts = float(raw_ts or 0.0)
+            stamp = float(raw or 0.0)
         except (TypeError, ValueError, OverflowError):
-            current_ts = 0.0
-        if not math.isfinite(current_ts):
-            current_ts = 0.0
-        if current_ts > started_at:
+            return 0.0
+        return stamp if math.isfinite(stamp) else 0.0
+
+    candidate_start = _coerce_stamp(started_at)
+    with news_fetch_lock:
+        raw_prev_start = _get_cached_value(
+            f"{latest_cache_key}_started_at", duration=86400, default=None
+        )
+        if raw_prev_start is None:
+            raw_prev_start = _get_cached_value(
+                f"{latest_cache_key}_ts", duration=86400, default=0.0
+            )
+        if _coerce_stamp(raw_prev_start) > candidate_start:
             return False
         _set_cached_value(latest_cache_key, bundle, duration=86400)
         _set_cached_value(f"{latest_cache_key}_ts", time.time(), duration=86400)
         _set_cached_value(f"{latest_cache_key}_sig", provider_sig, duration=86400)
+        _set_cached_value(
+            f"{latest_cache_key}_started_at", candidate_start, duration=86400
+        )
         return True
 
 # Module-level tracking for in-flight chat completions (mirrors news pattern)
@@ -1748,7 +1779,8 @@ def api_news():
                         time.time(),
                         copy.deepcopy(raw_result),
                     )
-            news_fetch_inflight.pop(inflight_key, None)
+            if news_fetch_inflight.get(inflight_key) is holder:
+                news_fetch_inflight.pop(inflight_key, None)
         holder["done"].set()
 
     # SWR: If we have a cached bundle and we're not forcing refresh, return it immediately.
@@ -2029,6 +2061,18 @@ def _analyze_v2_result_error_response(
             ),
             **_safe_provider_error_details({"provider_error": prov_err}),
         }
+        # The sanitizer only allow-lists the top-level provider_error keys, so
+        # lift a finite retry_after to the envelope level where the Retry-After
+        # helper (and clients) can see it — matching _run_analyze_job's
+        # err_details shape for the direct error path.
+        raw_retry_after = prov_err.get("retry_after") if isinstance(prov_err, dict) else None
+        if (
+            isinstance(raw_retry_after, (int, float))
+            and not isinstance(raw_retry_after, bool)
+            and math.isfinite(raw_retry_after)
+            and raw_retry_after > 0
+        ):
+            details_out["retry_after"] = raw_retry_after
         resp, status_out = error_response(
             ErrorCode.API_SERVICE_ERROR,
             details=details_out,

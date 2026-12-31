@@ -45,7 +45,7 @@ uv run --locked --group test python tests/startup_smoke_runner.py
 # Run Python lint checks
 uv run --locked --group lint ruff check . --line-length=100
 uv run --locked --group lint flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
-uv run --locked --group lint pylint --errors-only --disable=import-error app.py app_factory/ bg/ app_bg.py wsgi.py gunicorn.conf.py shutdown_manager.py config/ config_store.py config_utils.py trend_sources.py native_host/native_host.py routes/ services/ utils/ scripts/
+uv run --locked --group lint pylint --errors-only --disable=import-error ai_state.py app.py app_bg.py app_state.py config_store.py config_utils.py constants.py credential_manager.py crypto_utils.py error_codes.py error_handlers.py execution_state.py gunicorn.conf.py logging_config.py market_state.py messaging.py mistral_compat.py route_helpers.py sectors.py security_config.py session_manager.py shutdown_manager.py trend_sources.py wsgi.py app_factory/ bg/ config/ native_host/ routes/ schemas/ services/ utils/
 
 # Run Python type/analysis checks if available in your environment (validate both platforms)
 uv run --locked --group typecheck mypy
@@ -67,8 +67,9 @@ uv run --locked --group security pip-audit --strict \
 npm ci
 npm run typecheck
 npm run verify-generated
+npm run compile
 npm run lint
-npx prettier --check "static/js/**/*.js" "chrome_extension/**/*.js" "scripts/**/*.mjs"
+npm run format:check
 npm audit --audit-level=high
 npm run build
 ```

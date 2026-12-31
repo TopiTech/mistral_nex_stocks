@@ -331,16 +331,33 @@ def _watchlist_capacity_error(market: str) -> Any:
 
 
 def _announce_watchlist_state() -> None:
-    """Notify both SSE modes after a watchlist membership mutation."""
+    """Notify both SSE modes after a watchlist membership mutation.
+
+    Callers run after the mutation has already been persisted; an SSE
+    serialization/broadcast failure must not turn a successful, durable
+    mutation into an HTTP 500 (the next sync/announce reconciles the live
+    stream), so each step is isolated and logged.
+    """
     from app_bg import (
         _invalidate_sse_payload_cache,
         announce_current_market_state,
         announce_real_market_state,
     )
 
-    _invalidate_sse_payload_cache()
-    announce_current_market_state()
-    announce_real_market_state()
+    try:
+        _invalidate_sse_payload_cache()
+    except Exception as exc:
+        logger.warning("Failed to invalidate SSE payload cache after watchlist mutation: %s", exc)
+    for label, announce in (
+        ("current", announce_current_market_state),
+        ("real", announce_real_market_state),
+    ):
+        try:
+            announce()
+        except Exception as exc:
+            logger.warning(
+                "Failed to announce %s market state after watchlist mutation: %s", label, exc
+            )
 
 
 def _fetch_heatmap_cached(

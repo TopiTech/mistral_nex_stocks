@@ -180,7 +180,16 @@
       // so combobox / searchbox widgets keep their native behavior.
       const activeEl = document.activeElement;
       const tag = activeEl ? activeEl.tagName.toLowerCase() : "";
-      if (["input", "textarea", "select"].includes(tag)) {
+      const inputType =
+        tag === "input" ? String(activeEl.type || "text").toLowerCase() : "";
+      const isEditableField =
+        tag === "textarea" ||
+        tag === "select" ||
+        (tag === "input" &&
+          !["range", "button", "checkbox", "radio", "submit", "reset"].includes(
+            inputType,
+          ));
+      if (isEditableField) {
         return;
       }
       if (activeEl && typeof activeEl.closest === "function") {

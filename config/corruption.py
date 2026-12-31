@@ -61,7 +61,12 @@ def is_config_corrupted() -> bool:
                     return False
                 _corruption_check_key = stat_key
                 return True
-            except Exception:
+            except OSError:
+                # Transient read error (e.g., Windows AV/backup sharing lock):
+                # stay fail-closed for this call, but do not pin stat_key as
+                # permanently corrupt so a subsequent call can re-verify and recover.
+                return True
+            except (json.JSONDecodeError, ValueError, TypeError, RecursionError):
                 _corruption_check_key = stat_key
                 return True
         return False

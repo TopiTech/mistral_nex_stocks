@@ -267,35 +267,36 @@ function calculateBollingerBands(series, period = 20, multiplier = 2) {
   const lower = [];
   const sma = calculateSMA(series, period);
 
-  // U-01 (completion): a sliding sum of x^2 gives each window variance in
-  // O(1) (var = E[x^2] - mean^2, mean from the O(n) SMA above) instead of
-  // re-scanning the window.
+  // Compute centered squared deviations around each window mean to avoid
+  // floating-point catastrophic cancellation (E[X^2] - E[X]^2) on high-priced
+  // tickers (e.g. ^N225, BRK.A, 6861.T) over long histories.
   const getVal = (item) =>
     typeof item === "number" ? item : (item?.c ?? item?.price);
-  let sumSq = 0;
-  let validCount = 0;
   for (let i = 0; i < series.length; i++) {
-    const val = getVal(series[i]);
-    if (Number.isFinite(val)) {
-      sumSq += val * val;
-      validCount += 1;
-    }
-    if (i >= period) {
-      const out = getVal(series[i - period]);
-      if (Number.isFinite(out)) {
-        sumSq -= out * out;
-        validCount -= 1;
-      }
-    }
     const avg = sma[i];
-    if (avg === null || i < period - 1 || validCount !== period) {
+    if (avg === null || i < period - 1) {
       upper.push(null);
       middle.push(null);
       lower.push(null);
       continue;
     }
-    const variance = Math.max(0, sumSq / period - avg * avg);
-    const stdDev = Math.sqrt(variance);
+    let sumSqDiff = 0;
+    let validCount = 0;
+    for (let j = i - period + 1; j <= i; j++) {
+      const val = getVal(series[j]);
+      if (Number.isFinite(val)) {
+        const diff = val - avg;
+        sumSqDiff += diff * diff;
+        validCount += 1;
+      }
+    }
+    if (validCount !== period) {
+      upper.push(null);
+      middle.push(null);
+      lower.push(null);
+      continue;
+    }
+    const stdDev = Math.sqrt(sumSqDiff / period);
     middle.push(avg);
     upper.push(avg + multiplier * stdDev);
     lower.push(avg - multiplier * stdDev);

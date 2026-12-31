@@ -4088,22 +4088,22 @@ function openStockDetailDrawer(stock, wrapper) {
   }
 
   if (wrapper && stock) {
-    const stockKey =
-      wrapper.dataset.stockKey ||
-      makeStockKey(stock.market || "us", stock.symbol);
-    const isPortfolio = wrapper.dataset.marketContext === "portfolio";
-    const period = isPortfolio
-      ? "3mo"
-      : getChartPref(stockKey, "period", "3mo");
-    const interval = isPortfolio
-      ? "auto"
-      : getChartPref(stockKey, "interval", "auto");
-
     if (stockDetailDrawerRefreshTimer !== null) {
       clearTimeout(stockDetailDrawerRefreshTimer);
     }
     stockDetailDrawerRefreshTimer = setTimeout(() => {
       stockDetailDrawerRefreshTimer = null;
+      if (currentDrawerActiveWrapper !== wrapper) return;
+      const stockKey =
+        wrapper.dataset.stockKey ||
+        makeStockKey(stock.market || "us", stock.symbol);
+      const isPortfolio = wrapper.dataset.marketContext === "portfolio";
+      const period = isPortfolio
+        ? "3mo"
+        : getChartPref(stockKey, "period", "3mo");
+      const interval = isPortfolio
+        ? "auto"
+        : getChartPref(stockKey, "interval", "auto");
       refreshStockChart(wrapper, period, interval);
       ensureStockDetails(wrapper);
     }, 50);

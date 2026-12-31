@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import time
@@ -46,6 +47,8 @@ from utils.text_utils import (
     _token_fingerprint,
 )
 
+logger = logging.getLogger(__name__)
+
 
 def _invalidate_ai_caches_on_credential_change() -> None:
     """Clear shared AI result caches when credentials, model, or provider mode change."""
@@ -53,14 +56,19 @@ def _invalidate_ai_caches_on_credential_change() -> None:
         from routes.api_analysis import invalidate_news_caches
 
         invalidate_news_caches()
-    except Exception:
-        pass
+    except Exception as exc:
+        # Best-effort cache invalidation must not block credential saving, but
+        # a silent failure would leave stale AI answers keyed to old credentials.
+        logger.warning("News cache invalidation after credential change failed: %s", type(exc).__name__)
     try:
         from routes.stocks.ai_portfolio import invalidate_all_ai_portfolio_caches
 
         invalidate_all_ai_portfolio_caches()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning(
+            "AI portfolio cache invalidation after credential change failed: %s",
+            type(exc).__name__,
+        )
 
 
 def _build_safe_credentials_response() -> dict[str, Any]:
@@ -609,15 +617,10 @@ def api_credentials_verify():
         is_preview_api_key,
     )
 
-    if is_preview_api_key(api_key):
-        return ok_response(
-            {
-                "valid": True,
-                "preview": True,
-                "message": "プレビューモードです（APIキー未使用・サンプル出力）。",
-            }
-        )
-
+    # Validate the request fields BEFORE the preview-mode short-circuit: a
+    # malformed mode/agent id must fail with 400 even when the (preview)
+    # key would otherwise return 200 valid, so callers never get a success
+    # response for an invalid request body.
     requested_mode = data.get("mistral_api_mode")
     if requested_mode is not None and requested_mode not in ("chat", "agents"):
         return error_response(
@@ -645,6 +648,15 @@ def api_credentials_verify():
             )
         if not agent_id:
             agent_id = get_agent_id()
+
+    if is_preview_api_key(api_key):
+        return ok_response(
+            {
+                "valid": True,
+                "preview": True,
+                "message": "プレビューモードです（APIキー未使用・サンプル出力）。",
+            }
+        )
 
     start_mono = time.monotonic()
 

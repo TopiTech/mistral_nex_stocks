@@ -1001,6 +1001,20 @@ document.addEventListener("DOMContentLoaded", () => {
   const mistralVerifyStatus = document.getElementById("mistral-verify-status");
   const mistralKeyInput = document.getElementById("mistral-api-key-input");
 
+  const resetMistralVerifyUi = () => {
+    if (verifyMistralBtn) {
+      verifyMistralBtn.disabled = false;
+      verifyMistralBtn.textContent = "接続テスト & モデル確認";
+    }
+    if (
+      mistralVerifyStatus &&
+      mistralVerifyStatus.classList?.contains("pending")
+    ) {
+      mistralVerifyStatus.className = "verify-status-msg";
+      mistralVerifyStatus.textContent = "検証を中断しました";
+    }
+  };
+
   if (verifyMistralBtn && mistralVerifyStatus) {
     verifyMistralBtn.addEventListener("click", async () => {
       verifyMistralBtn.disabled = true;
@@ -1086,17 +1100,30 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       } catch (err) {
         if (err?.name === "AbortError") {
+          // A superseded/aborted verification must not leave the status stuck
+          // on the pending "照会中..." text. Only the request that still owns
+          // (or has released) the controller may reset it.
+          if (
+            verifyMistralAbortController === verifyController ||
+            verifyMistralAbortController === null
+          ) {
+            mistralVerifyStatus.className = "verify-status-msg";
+            mistralVerifyStatus.textContent = "検証を中断しました";
+          }
           return;
         }
         mistralVerifyStatus.className = "verify-status-msg error";
         mistralVerifyStatus.textContent = `✗ ${err.message}`;
         showToast(`APIキー検証失敗: ${err.message}`, "#ff7d7d");
       } finally {
+        // Only the newest verification owns the button state; an older
+        // aborted request finishing late must not re-enable/re-label the
+        // button while the newer request is still in flight.
         if (verifyMistralAbortController === verifyController) {
           verifyMistralAbortController = null;
+          verifyMistralBtn.disabled = false;
+          verifyMistralBtn.textContent = "接続テスト & モデル確認";
         }
-        verifyMistralBtn.disabled = false;
-        verifyMistralBtn.textContent = "接続テスト & モデル確認";
       }
     });
   }
@@ -1232,10 +1259,12 @@ document.addEventListener("DOMContentLoaded", () => {
       if (verifyMistralAbortController) {
         verifyMistralAbortController.abort();
         verifyMistralAbortController = null;
+        resetMistralVerifyUi();
       }
       if (verifyOpenAIAbortController) {
         verifyOpenAIAbortController.abort();
         verifyOpenAIAbortController = null;
+        resetOpenAIVerifyUi();
       }
       syncProviderUI(e.target.value);
     });
@@ -1318,6 +1347,20 @@ document.addEventListener("DOMContentLoaded", () => {
     "openai-discovered-models",
   );
 
+  const resetOpenAIVerifyUi = () => {
+    if (verifyOpenAIBtn) {
+      verifyOpenAIBtn.disabled = false;
+      verifyOpenAIBtn.textContent = "接続テスト & モデル取得";
+    }
+    if (
+      openaiVerifyStatus &&
+      openaiVerifyStatus.classList?.contains("pending")
+    ) {
+      openaiVerifyStatus.className = "verify-status-msg";
+      openaiVerifyStatus.textContent = "検証を中断しました";
+    }
+  };
+
   if (verifyOpenAIBtn && openaiVerifyStatus) {
     verifyOpenAIBtn.addEventListener("click", async () => {
       verifyOpenAIBtn.disabled = true;
@@ -1398,6 +1441,13 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       } catch (err) {
         if (err?.name === "AbortError") {
+          if (
+            verifyOpenAIAbortController === verifyController ||
+            verifyOpenAIAbortController === null
+          ) {
+            openaiVerifyStatus.className = "verify-status-msg";
+            openaiVerifyStatus.textContent = "検証を中断しました";
+          }
           return;
         }
         if (openaiDiscoveredModels) {
@@ -1408,11 +1458,13 @@ document.addEventListener("DOMContentLoaded", () => {
         openaiVerifyStatus.textContent = `✗ ${err.message}`;
         showToast(`接続テスト失敗: ${err.message}`, "#ff7d7d");
       } finally {
+        // Ownership guard: a superseded verification that resolves late must
+        // not overwrite the in-flight button state of the newer request.
         if (verifyOpenAIAbortController === verifyController) {
           verifyOpenAIAbortController = null;
+          verifyOpenAIBtn.disabled = false;
+          verifyOpenAIBtn.textContent = "接続テスト & モデル取得";
         }
-        verifyOpenAIBtn.disabled = false;
-        verifyOpenAIBtn.textContent = "接続テスト & モデル取得";
       }
     });
   }

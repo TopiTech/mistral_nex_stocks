@@ -583,11 +583,9 @@ function updateSingleIndexChip(chip, idx) {
   const hasChange = Number.isFinite(changeNum);
   const hasPct = Number.isFinite(pctNum);
   const basisNum = hasChange ? changeNum : pctNum;
-  const cls = Number.isFinite(basisNum)
-    ? basisNum >= 0
-      ? "pos"
-      : "neg"
-    : "pos";
+  // Unknown change must stay neutral: colouring "--" green ("pos") made
+  // missing index data look like a gain.
+  const cls = Number.isFinite(basisNum) ? (basisNum >= 0 ? "pos" : "neg") : "";
   const priceEl = chip.querySelector(".index-price");
   const changeEl = chip.querySelector(".index-change");
   const openEl = chip.querySelector(".index-open");
@@ -633,11 +631,16 @@ function updateSingleIndexChip(chip, idx) {
     );
   }
   if (changeEl) {
+    // Format the parsed finite numbers rather than the raw payload: numeric
+    // noise such as 0.30000000000000004 or padded strings must render as the
+    // same rounded value the sign/colour decision used.
+    const roundMetric = (num) =>
+      String(Math.round((num + Number.EPSILON) * 10000) / 10000);
     const chgSign = hasChange && changeNum >= 0 ? "+" : "";
     const pctSign = hasPct && pctNum >= 0 ? "+" : "";
-    const changeText = hasChange ? `${chgSign}${idx.change}` : "--";
-    const pctText = hasPct ? `${pctSign}${idx.percent}` : "--";
-    changeEl.className = `index-change ${cls}`;
+    const changeText = hasChange ? `${chgSign}${roundMetric(changeNum)}` : "--";
+    const pctText = hasPct ? `${pctSign}${roundMetric(pctNum)}` : "--";
+    changeEl.className = cls ? `index-change ${cls}` : "index-change";
     changeEl.textContent = `${changeText} (${pctText}%)`;
   }
   if (openEl) openEl.textContent = formatIndexNumber(idx.open);
@@ -686,16 +689,18 @@ function updateIndicesBar(indices) {
   });
 
   if (srBar) {
+    const roundMetric = (num) =>
+      String(Math.round((num + Number.EPSILON) * 10000) / 10000);
     const parts = INDEX_BAR_CONFIG.map(({ label, key }) => {
       const idx = indices[key];
       if (!idx) return null;
       const chg = _parseFiniteIndexMetric(idx.change);
       const pct = _parseFiniteIndexMetric(idx.percent);
       const chgText = Number.isFinite(chg)
-        ? `${chg >= 0 ? "+" : ""}${idx.change}`
+        ? `${chg >= 0 ? "+" : ""}${roundMetric(chg)}`
         : "--";
       const pctText = Number.isFinite(pct)
-        ? `${pct >= 0 ? "+" : ""}${idx.percent}`
+        ? `${pct >= 0 ? "+" : ""}${roundMetric(pct)}`
         : "--";
       return `${label} ${formatIndexNumber(idx.price)} ${chgText} (${pctText}%)`;
     }).filter(Boolean);

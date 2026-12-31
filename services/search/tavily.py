@@ -311,8 +311,10 @@ def tavily_search(
                     else:
                         logger.info("Tavily circuit is open; skipping search request")
                     return []
-        except Exception:
-            pass
+        except Exception as exc:
+            # Fail-open: a broken circuit helper must not disable search, but
+            # leave a trace so a silent regression in the helper is visible.
+            logger.debug("Tavily circuit helper unavailable: %s", type(exc).__name__)
     else:
         if _is_tavily_circuit_open():
             logger.info("Tavily circuit is open; skipping search request")

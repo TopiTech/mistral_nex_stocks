@@ -76,6 +76,27 @@ _mode2_frame_log_seqs: dict[str, tuple[str, int]] = {}
 _sse_frame_dedup_lock = threading.Lock()
 
 
+_SSE_CAPACITY_ERROR_MARKERS = (
+    "too many sse",
+    "sse listener limit",
+    "too many listeners",
+)
+
+
+def _is_sse_capacity_runtime_error(exc: BaseException) -> bool:
+    """Return True only when *exc* reports the SSE listener admission cap.
+
+    ``MessageAnnouncer.listen`` raises ``RuntimeError("too many SSE listeners")``
+    when its local guard trips. Classifying by the generic word "limit"
+    mislabelled unrelated runtime failures during snapshot assembly (for
+    example an upstream "rate limit exceeded") as capacity errors and told the
+    client "too many SSE connections" with TOO_MANY_REQUESTS instead of
+    INTERNAL_SERVER_ERROR.
+    """
+    message = str(exc).lower()
+    return any(marker in message for marker in _SSE_CAPACITY_ERROR_MARKERS)
+
+
 def _emit_deduped_initial_snapshot(sse_mode: int, frame: str) -> int:
     """Emit *frame* to ``sse_event_log`` only if the snapshot changed or expired."""
     with _sse_frame_dedup_lock:
@@ -263,7 +284,9 @@ def api_stocks_stream() -> Any:
 
     request_id = getattr(g, "request_id", "-")
 
-    raw_mode = request.args.get("mode", "2").strip().lower()
+    # An explicit but blank ``?mode=`` behaves like an omitted parameter and
+    # must keep the same default (mode 2) instead of falling through to mode 1.
+    raw_mode = (request.args.get("mode") or "").strip().lower() or "2"
     if raw_mode in ("0", "disabled", "off"):
         restore_sse_ticket(request)
         return ok_response(
@@ -537,7 +560,7 @@ def api_stocks_stream() -> Any:
             current_app.logger.debug("SSE client disconnected id=%s", request_id)
             return
         except RuntimeError as exc:
-            if "too many" in str(exc).lower() or "limit" in str(exc).lower():
+            if _is_sse_capacity_runtime_error(exc):
                 current_app.logger.warning(
                     "SSE listener limit exceeded concurrently id=%s: %s", request_id, exc
                 )

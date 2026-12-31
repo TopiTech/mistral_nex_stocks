@@ -108,8 +108,7 @@ def init_security(app: Flask) -> CSRFProtect:
     if not _is_prod_env:
         _connect_src += " http://localhost:* http://127.0.0.1:*"
 
-    CSP_DEFAULT_POLICY = os.environ.get(
-        "CSP_DEFAULT_POLICY",
+    _default_csp_policy = (
         f"default-src 'self'; "
         # strict-dynamic + nonce でスクリプトを制御。URLホワイトリストは
         # strict-dynamic 下では Chrome で無視されるため含めない。
@@ -125,15 +124,26 @@ def init_security(app: Flask) -> CSRFProtect:
         f"frame-src 'self' https://s3.tradingview.com https://*.tradingview.com https://www.tradingview-widget.com; "
         f"{_connect_src}; "
         f"object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; "
-        f"report-to csp-endpoint;",  # CSP Level 3 — modern browsers (Talisman appends report-uri)
+        f"report-to csp-endpoint;"  # CSP Level 3 — modern browsers (Talisman appends report-uri)
     )
+    # An empty / whitespace-only override (e.g. ``CSP_DEFAULT_POLICY=`` exported
+    # from a shell profile) must behave like "unset": treating it as a real
+    # policy would emit a script-src-only CSP that drops default-src,
+    # object-src, frame-ancestors, base-uri and form-action.
+    _csp_override_raw = os.environ.get("CSP_DEFAULT_POLICY")
+    _csp_override = _csp_override_raw.strip() if isinstance(_csp_override_raw, str) else ""
+    if _csp_override_raw is not None and not _csp_override:
+        app.logger.warning(
+            "Ignoring blank CSP_DEFAULT_POLICY value; using the built-in default policy"
+        )
+    CSP_DEFAULT_POLICY = _csp_override or _default_csp_policy
 
     # W6-L5: flask-talisman only appends the per-request nonce to
     # directives that already exist in the policy. An operator override
     # without script-src would therefore emit nonce-marked <script> tags in
     # templates while the CSP header carries no nonce at all, blocking every
     # script. Only overrides are touched; the default policy is unchanged.
-    if "CSP_DEFAULT_POLICY" in os.environ:
+    if _csp_override:
         _csp_directive_names = {
             segment.strip().split(None, 1)[0].lower()
             for segment in CSP_DEFAULT_POLICY.split(";")

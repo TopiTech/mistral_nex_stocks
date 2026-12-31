@@ -174,6 +174,43 @@ class LockedReadRetryTests(unittest.TestCase):
             storage.load_user_stocks(force=True)
         mock_mark.assert_called_once()
 
+    def test_locked_read_invalid_utf8_returns_sentinel(self):
+        """A store with invalid UTF-8 bytes is a read failure, not an escaping exception."""
+        self.stocks_file.write_bytes(b'\xff\xfe{"us": {}}')
+        with patch.object(storage, "USER_STOCKS_FILE", str(self.stocks_file)):
+            result = storage._locked_read_user_stocks(self.lock_file)
+        self.assertIs(result, storage._USER_STOCKS_READ_FAILED)
+
+    def test_load_invalid_utf8_marks_load_failure_and_allows_repair(self):
+        """An encoding-corrupt store follows the fail-closed load/backup contract."""
+        self.stocks_file.write_bytes(b'\xff\xfe{"us": {"KEEP": {}}}')
+        with app_state.market.user_stocks_lock:
+            orig_us = dict(app_state.market.user_us)
+            orig_rev = app_state.market.user_stocks_rev
+            orig_loaded = app_state.market.last_loaded_rev
+            orig_err = app_state.market.user_stocks_load_error
+        try:
+            with app_state.market.user_stocks_lock:
+                app_state.market.user_us = {"KEEP": {"shares": 1.0}}
+                app_state.market.user_jp = {}
+                app_state.market.user_idx = {}
+                app_state.market.user_stocks_rev += 1
+                app_state.market.last_loaded_rev = 0
+                app_state.market.user_stocks_load_error = False
+            with patch.object(storage, "USER_STOCKS_FILE", str(self.stocks_file)):
+                storage.load_user_stocks(force=True)
+                with app_state.market.user_stocks_lock:
+                    self.assertTrue(app_state.market.user_stocks_load_error)
+                    self.assertEqual(app_state.market.user_us, {"KEEP": {"shares": 1.0}})
+                with self.assertRaises(storage.UserStocksPersistError):
+                    storage.save_user_stocks()
+            self.assertEqual(len(list(self.tmp_path.glob("user_stocks.bak.*"))), 1)
+        finally:
+            with app_state.market.user_stocks_lock:
+                app_state.market.user_us = orig_us
+                app_state.market.user_stocks_rev = orig_rev
+                app_state.market.last_loaded_rev = orig_loaded
+                app_state.market.user_stocks_load_error = orig_err
     def test_decrypt_success_loads_envelope(self):
         """A valid encrypted envelope is decrypted and loaded."""
         self.stocks_file.write_text("placeholder", encoding="utf-8")

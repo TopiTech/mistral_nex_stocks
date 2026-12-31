@@ -1,7 +1,7 @@
 # Tests Suite & Test Support Architecture
 
 本ディレクトリ（`tests/`）は、**Mistral Nex Stocks** の全テストケースおよびテストサポート基盤を格納しています。
-CI（GitHub Actions）で 75% 以上のラインカバレッジが必須化されており、4,200件以上のテストが高速・安全に並列実行されます。
+CI（GitHub Actions）で 75% 以上のラインカバレッジが必須化されており、5,500件以上のテストが高速・安全に並列実行されます。
 
 ---
 
@@ -22,7 +22,7 @@ tests/
 │   ├── executors.py           # 同期テスト用 SynchronousExecutor
 │   ├── environment.py         # テスト用ベースライン環境変数の管理
 │   └── patches.py             # yfinance/キャッシュ/ストレージのモンキーパッチ集
-└── test_*.py                  # 個別テストモジュール（349ファイル）
+└── test_*.py                  # 個別テストモジュール（512ファイル）
 ```
 
 ---
@@ -80,18 +80,18 @@ python scripts/test_inventory.py --check    # 台帳が最新かを検証（古�
 別途スタンドアロン実行用の `startup_smoke_runner.py` は `test_*.py` ではないため対象外です。
 
 <!-- TEST-INVENTORY:START -->
-対象: `tests/test_*.py` **504 ファイル** / テスト関数 **5483 件**（機械集計）
+対象: `tests/test_*.py` **512 ファイル** / テスト関数 **5561 件**（機械集計）
 
 | カテゴリ | ファイル数 | テスト関数数 | 代表的なテストファイル |
 | :--- | ---: | ---: | :--- |
 | **7. テスト基盤 & ユーティリティ** | 4 | 21 | `test_test_utils.py`, `test_test_suite_isolation.py`, `test_startup_smoke.py` |
-| **8. 過去のレビュー/監査リグレッション防止** | 315 | 2747 | `test_review_goal_fixes.py`, `test_audit_review_goal_final_2026.py`, `test_code_review_audit_2026.py` |
+| **8. 過去のレビュー/監査リグレッション防止** | 318 | 2782 | `test_review_goal_fixes.py`, `test_audit_review_goal_final_2026.py`, `test_code_review_audit_2026.py` |
 | **4. セキュリティ & 認可** | 13 | 255 | `test_security_hardening.py`, `test_cors_security.py`, `test_csrf_protection.py`, `test_csp_header.py` |
-| **1. AI & LLM サービス・検索** | 47 | 800 | `test_ai_service.py`, `test_mistral_api_improvements.py`, `test_search_service.py`, `test_openai_compat_service.py` |
+| **1. AI & LLM サービス・検索** | 48 | 809 | `test_ai_service.py`, `test_mistral_api_improvements.py`, `test_search_service.py`, `test_openai_compat_service.py` |
 | **2. マーケットデータ & 銘柄エンジン** | 32 | 407 | `test_realtime_engine.py`, `test_stock_provider.py`, `test_tradingview_mapper.py`, `test_screener.py` |
-| **5. ストレージ & キャッシュ & セッション** | 11 | 116 | `test_storage_coverage.py`, `test_disk_cache.py`, `test_session_manager.py` |
-| **3. ルーティング & API & ネットワーク** | 20 | 312 | `test_api_system.py`, `test_api_integration.py`, `test_sse_replay.py`, `test_native_host.py` |
-| **6. コアロジック & ユーティリティ** | 20 | 402 | `test_validators.py`, `test_schemas.py`, `test_config_utils.py` |
+| **5. ストレージ & キャッシュ & セッション** | 13 | 133 | `test_storage_coverage.py`, `test_disk_cache.py`, `test_session_manager.py` |
+| **3. ルーティング & API & ネットワーク** | 21 | 324 | `test_api_system.py`, `test_api_integration.py`, `test_sse_replay.py`, `test_native_host.py` |
+| **6. コアロジック & ユーティリティ** | 21 | 407 | `test_validators.py`, `test_schemas.py`, `test_config_utils.py` |
 | **9. カバレッジ補完 & 運用ライフサイクル** | 42 | 423 | `test_coverage_core.py`, `test_leader_election.py`, `test_doc_consistency.py` |
 <!-- TEST-INVENTORY:END -->
 

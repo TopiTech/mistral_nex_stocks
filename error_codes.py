@@ -126,12 +126,49 @@ ERROR_MESSAGES_EN = {
 }
 
 
+def _normalize_error_lang(lang: object) -> str:
+    """Normalize a language tag to the supported message table ("ja" / "en").
+
+    Accepts case-insensitive and region-qualified Japanese tags such as
+    ``JA``, ``ja-JP`` or ``ja_JP``; anything else selects English.
+    """
+    normalized = str(lang or "").strip().lower().replace("_", "-")
+    return "ja" if normalized == "ja" or normalized.startswith("ja-") else "en"
+
+
+def _coerce_error_code(error_code: object) -> int | None:
+    """Return an ``ErrorCode`` lookup key for *error_code*, or None when unmatchable.
+
+    Accepts the enum itself, plain ints, integral floats (historic IntEnum
+    coercion), numeric strings such as ``"1001"`` and enum member names such as
+    ``"INVALID_SYMBOL"`` (case-insensitive). Booleans and other shapes return
+    None so callers fall back to ``UNKNOWN`` without raising.
+    """
+    if isinstance(error_code, bool):
+        return None
+    if isinstance(error_code, ErrorCode):
+        return int(error_code)
+    if isinstance(error_code, int):
+        return error_code
+    if isinstance(error_code, float):
+        return int(error_code) if error_code.is_integer() else None
+    if isinstance(error_code, str):
+        stripped = error_code.strip()
+        if stripped.isascii() and stripped.isdigit():
+            return int(stripped)
+        member = ErrorCode.__members__.get(stripped.upper())
+        return int(member) if member is not None else None
+    return None
+
+
 def get_error_message(error_code: int, lang: str = "ja") -> str:
     """エラーコードからメッセージを取得"""
-    messages = ERROR_MESSAGES_JA if lang == "ja" else ERROR_MESSAGES_EN
+    messages = ERROR_MESSAGES_JA if _normalize_error_lang(lang) == "ja" else ERROR_MESSAGES_EN
+    lookup = _coerce_error_code(error_code)
+    if lookup is None:
+        return messages[ErrorCode.UNKNOWN]
     try:
-        # IntEnum can be looked up by value
-        code = ErrorCode(error_code)
-        return messages.get(code, messages[ErrorCode.UNKNOWN])
+        code = ErrorCode(lookup)
     except ValueError:
         return messages[ErrorCode.UNKNOWN]
+    return messages.get(code, messages[ErrorCode.UNKNOWN])

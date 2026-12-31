@@ -1507,6 +1507,35 @@ def _parse_portfolio_request(
         return None, _portfolio_error_from_validation(exc)
 
 
+def _conversation_scope_error_from_validation(
+    exc: ValidationError,
+) -> tuple[Any, int] | None:
+    """Render the canonical conversation_scope error for the AI endpoints.
+
+    Chat, analyze-v2 and the AI-portfolio endpoints all accept the same optional
+    scope token; resolve_conversation_scope only honours tokens up to 128 chars,
+    so the schemas bound the field and the adapters must report type/length
+    violations identically.
+    """
+    errors = exc.errors()
+    scope_errors = [
+        candidate
+        for candidate in errors
+        if (candidate.get("loc") or (None,))[0] == "conversation_scope"
+    ]
+    if not scope_errors:
+        return None
+    if any(candidate.get("type") == "string_too_long" for candidate in scope_errors):
+        reason = "conversation_scope must be a string of at most 128 characters"
+    else:
+        reason = "conversation_scope must be a string"
+    return error_response(
+        ErrorCode.INVALID_INPUT,
+        details={"reason": reason, "fields": ["conversation_scope"]},
+        status_code=400,
+    )
+
+
 def _chat_error_from_validation(exc: ValidationError) -> tuple[Any, int]:
     """Map canonical chat-schema failures back to the endpoint's errors.
 
@@ -1578,15 +1607,9 @@ def _chat_error_from_validation(exc: ValidationError) -> tuple[Any, int]:
                 details={"reason": f"{opt_field} が不正です", "fields": [opt_field]},
                 status_code=400,
             )
-    if any((candidate.get("loc") or (None,))[0] == "conversation_scope" for candidate in errors):
-        return error_response(
-            ErrorCode.INVALID_INPUT,
-            details={
-                "reason": "conversation_scope must be a string",
-                "fields": ["conversation_scope"],
-            },
-            status_code=400,
-        )
+    scope_error = _conversation_scope_error_from_validation(exc)
+    if scope_error is not None:
+        return scope_error
     return error_response(ErrorCode.MALFORMED_INPUT)
 
 
@@ -1687,6 +1710,9 @@ def _analyze_v2_error_from_validation(exc: ValidationError) -> tuple[Any, int]:
                 details={"reason": f"{opt_field} が不正です", "fields": [opt_field]},
                 status_code=400,
             )
+    scope_error = _conversation_scope_error_from_validation(exc)
+    if scope_error is not None:
+        return scope_error
     return error_response(ErrorCode.MALFORMED_INPUT)
 
 
@@ -2171,6 +2197,9 @@ def _ai_generate_error_from_validation(exc: ValidationError) -> tuple[Any, int]:
     token_error = _request_token_error_from_validation(exc)
     if token_error is not None:
         return token_error
+    scope_error = _conversation_scope_error_from_validation(exc)
+    if scope_error is not None:
+        return scope_error
     return error_response(
         ErrorCode.MISSING_REQUIRED_FIELD, details={"fields": ["theme"]}, status_code=400
     )
@@ -2214,6 +2243,9 @@ def _parse_ai_rebalance_request(
         token_error = _request_token_error_from_validation(exc)
         if token_error is not None:
             return None, token_error
+        scope_error = _conversation_scope_error_from_validation(exc)
+        if scope_error is not None:
+            return None, scope_error
         return None, error_response(
             ErrorCode.MALFORMED_INPUT,
             details={"reason": "テーマは120文字以内で入力してください"},

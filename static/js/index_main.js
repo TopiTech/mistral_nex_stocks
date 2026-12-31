@@ -955,9 +955,17 @@ function updatePortfolioModalTotalCost() {
   const costDisplay = DOM.get("pf-modal-total-cost");
   if (!sharesInput || !priceInput || !costDisplay) return;
 
-  const shares = parseFloat(sharesInput.value) || 0;
-  const price = parseFloat(priceInput.value) || 0;
+  const parsedShares = parseFloat(sharesInput.value);
+  const parsedPrice = parseFloat(priceInput.value);
+  const shares = Number.isFinite(parsedShares) ? parsedShares : 0;
+  const price = Number.isFinite(parsedPrice) ? parsedPrice : 0;
   const total = shares * price;
+  if (!Number.isFinite(total)) {
+    // Overflowed / non-finite products (e.g. 1e308 * 1e308) must not be
+    // rendered as "Infinity円"; keep the preview placeholder instead.
+    costDisplay.textContent = "--";
+    return;
+  }
 
   const isUs =
     _currentPfStock &&
@@ -982,7 +990,9 @@ function updatePortfolioModalTotalCost() {
       minimumFractionDigits: 2,
       maximumFractionDigits: 2,
     });
-    const jpyFormatted = jpyEstimated.toLocaleString(undefined);
+    const jpyFormatted = Number.isFinite(jpyEstimated)
+      ? jpyEstimated.toLocaleString(undefined)
+      : "--";
     costDisplay.textContent = `$${usdFormatted} (約${jpyFormatted}円)`;
   } else {
     costDisplay.textContent = `${total.toLocaleString(undefined, {

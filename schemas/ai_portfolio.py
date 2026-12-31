@@ -97,6 +97,11 @@ class AIPortfolioGenerateRequest(BaseModel):
             "they are not charged against the endpoint rate limit."
         ),
     )
+    conversation_scope: str | None = Field(
+        default=None,
+        max_length=128,
+        description="Optional conversation scope token (max 128 chars)",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -134,6 +139,11 @@ class AIPortfolioRebalanceRequest(BaseModel):
             "Client operation token. Repeated polls of one operation reuse it so "
             "they are not charged against the endpoint rate limit."
         ),
+    )
+    conversation_scope: str | None = Field(
+        default=None,
+        max_length=128,
+        description="Optional conversation scope token (max 128 chars)",
     )
 
     @model_validator(mode="before")

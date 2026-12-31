@@ -96,7 +96,8 @@ class CredentialsSaveRequest(BaseModel):
     envelope stays byte-identical. Server-state-dependent rules (Agents-mode
     gating, model catalog resolution) stay in the route. Key format checks
     use the shared ``_is_valid_api_key`` predicate with the same per-field
-    minimum lengths the old route used.
+    minimum lengths the old route used and the shared API_KEY_MAX_LENGTH upper
+    bound so an oversized body value cannot be persisted as a credential.
     """
 
     model_config = ConfigDict(extra="ignore")

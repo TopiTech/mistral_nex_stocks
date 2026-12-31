@@ -57,12 +57,18 @@ BASE_DIR = Path(__file__).resolve().parent
 # ---------------------------------------------------------------------------
 # Log level resolution
 # ---------------------------------------------------------------------------
-_LOG_LEVEL_NAME = (os.environ.get("BACKEND_LOG_LEVEL", "INFO") or "INFO").upper()
+_LOG_LEVEL_RAW = (os.environ.get("BACKEND_LOG_LEVEL", "INFO") or "INFO").strip() or "INFO"
+_LOG_LEVEL_NAME = _LOG_LEVEL_RAW.upper()
 # ``getattr(logging, name)`` also resolves non-level attributes (``basicConfig``,
 # ``getLogger``, ...), which would put a function into ``LOG_LEVEL`` and crash
 # ``setLevel`` at startup with a traceback that never mentions the env var.
 # Restrict the lookup to the registered level names (CFG-08).
-LOG_LEVEL: int = logging.getLevelNamesMapping().get(_LOG_LEVEL_NAME, logging.INFO)
+_LEVEL_NAMES = logging.getLevelNamesMapping()
+LOG_LEVEL: int = _LEVEL_NAMES.get(_LOG_LEVEL_NAME, logging.INFO)
+if _LOG_LEVEL_NAME not in _LEVEL_NAMES:
+    logging.getLogger(__name__).warning(
+        "Invalid BACKEND_LOG_LEVEL=%r; falling back to INFO", _LOG_LEVEL_RAW
+    )
 
 # ---------------------------------------------------------------------------
 # Detailed API log path set (used in app.py for request tracing)
@@ -86,7 +92,9 @@ try:
 
     _is_tty = hasattr(_sys.stdout, "isatty") and _sys.stdout.isatty()
     _default_log_format = "text" if _is_tty else "json"
-    _use_json_format = os.environ.get("LOG_FORMAT", _default_log_format).lower() == "json"
+    _use_json_format = (
+        os.environ.get("LOG_FORMAT", _default_log_format).strip().lower() == "json"
+    )
 except ImportError:
     try:
         from pythonjsonlogger import jsonlogger as _jsonlogger_compat
@@ -96,10 +104,26 @@ except ImportError:
 
         _is_tty = hasattr(_sys.stdout, "isatty") and _sys.stdout.isatty()
         _default_log_format = "text" if _is_tty else "json"
-        _use_json_format = os.environ.get("LOG_FORMAT", _default_log_format).lower() == "json"
+        _use_json_format = (
+            os.environ.get("LOG_FORMAT", _default_log_format).strip().lower() == "json"
+        )
     except ImportError:
         _use_json_format = False
         _JsonFormatter = None  # type: ignore[misc,assignment,unused-ignore]
+
+_LOG_FORMAT_RAW = os.environ.get("LOG_FORMAT")
+if _LOG_FORMAT_RAW is not None:
+    _log_format_normalized = _LOG_FORMAT_RAW.strip().lower()
+    if _log_format_normalized == "json" and _JsonFormatter is None:
+        logging.getLogger(__name__).warning(
+            "LOG_FORMAT=json requested but python-json-logger is unavailable; using text logging"
+        )
+    elif _log_format_normalized not in ("json", "text", ""):
+        logging.getLogger(__name__).warning(
+            "Invalid LOG_FORMAT=%r; expected json or text, using %s",
+            _LOG_FORMAT_RAW,
+            "json" if _use_json_format else "text",
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -75,11 +75,12 @@ def validate_remote_api_configuration(
     raw_hops = (source.get("MNS_PROXY_FIX_X_FOR") or "").strip()
     if raw_hops == "":
         proxy_hops = 1
+    elif raw_hops.isascii() and raw_hops.isdigit():
+        # Strict ASCII digits only: int() also accepts "+2", "1_0" and non-ASCII
+        # digits, which would hide typos in a trust-boundary hop count.
+        proxy_hops = int(raw_hops)
     else:
-        try:
-            proxy_hops = int(raw_hops)
-        except (ValueError, TypeError):
-            proxy_hops = 0
+        proxy_hops = 0
     if proxy_hops < 1:
         raise RemoteApiConfigurationError(
             "FATAL: MNS_ALLOW_REMOTE_API requires MNS_PROXY_FIX_X_FOR >= 1. "

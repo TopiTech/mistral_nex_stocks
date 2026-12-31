@@ -427,7 +427,9 @@ document.addEventListener("DOMContentLoaded", () => {
       value === null ||
       value === undefined ||
       value === "" ||
-      typeof value === "boolean"
+      typeof value === "boolean" ||
+      typeof value === "object" ||
+      (typeof value === "string" && value.trim() === "")
     ) {
       return NaN;
     }
@@ -1535,7 +1537,13 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function formatNumber(value, market) {
-    if (value == null || typeof value === "boolean" || value === "")
+    if (
+      value == null ||
+      typeof value === "boolean" ||
+      typeof value === "object" ||
+      value === "" ||
+      (typeof value === "string" && value.trim() === "")
+    )
       return "--";
     const num = Number(value);
     if (!Number.isFinite(num)) return "--";
@@ -1548,9 +1556,17 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function formatCompact(value, market) {
-    const num = Number(value);
-    if (typeof value === "boolean" || !Number.isFinite(num) || num <= 0)
+    if (
+      value === null ||
+      value === undefined ||
+      typeof value === "boolean" ||
+      typeof value === "object" ||
+      value === "" ||
+      (typeof value === "string" && value.trim() === "")
+    )
       return "--";
+    const num = Number(value);
+    if (!Number.isFinite(num) || num <= 0) return "--";
     if (market === "jp") {
       if (num >= 1e12) return `¥${(num / 1e12).toFixed(1)}兆`;
       if (num >= 1e8) return `¥${(num / 1e8).toFixed(0)}億`;

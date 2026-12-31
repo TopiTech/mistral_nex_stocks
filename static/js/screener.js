@@ -606,7 +606,8 @@
         }
       });
 
-      const changeVal = parseFloat(stock.change_percent);
+      const parsedChangeVal = parseRangeFallback(stock.change_percent);
+      const changeVal = parsedChangeVal === null ? NaN : parsedChangeVal;
       let changeClass = "neutral";
       let changeSign = "";
       if (Number.isFinite(changeVal)) {

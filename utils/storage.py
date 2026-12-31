@@ -474,7 +474,10 @@ def _locked_read_user_stocks(lock_file: Path):
     """Best-effort shared-locked read of USER_STOCKS_FILE.
 
     Returns parsed JSON, or the private ``_USER_STOCKS_READ_FAILED`` sentinel if
-    the lock could not be acquired / the read failed. ``None`` is a valid JSON
+    the lock could not be acquired / the read failed. ``ValueError`` covers both
+    ``json.JSONDecodeError`` and ``UnicodeDecodeError`` (invalid UTF-8 bytes),
+    so an encoding-corrupt store follows the same retry/fallback contract as a
+    syntax-corrupt one instead of escaping the sentinel. ``None`` is a valid JSON
     value and must not be conflated with an I/O failure. The lock file is kept
     persistent (see _write_user_stocks_with_lock, MNS-004) so the advisory lock
     always binds the same inode across processes.
@@ -521,7 +524,7 @@ def _locked_read_user_stocks(lock_file: Path):
                     os.close(fd)
                 except OSError:
                     pass
-        except (ImportError, OSError, json.JSONDecodeError, RecursionError) as exc:
+        except (ImportError, OSError, ValueError, RecursionError) as exc:
             logger.debug("msvcrt shared lock read failed for user_stocks: %s", exc)
             return _USER_STOCKS_READ_FAILED
     else:  # Unix
@@ -562,7 +565,7 @@ def _locked_read_user_stocks(lock_file: Path):
                     os.close(lock_fd)
                 except OSError:
                     pass
-        except (ImportError, OSError, json.JSONDecodeError, RecursionError) as exc:
+        except (ImportError, OSError, ValueError, RecursionError) as exc:
             logger.debug("fcntl shared lock read failed for user_stocks: %s", exc)
             return _USER_STOCKS_READ_FAILED
     return _USER_STOCKS_READ_FAILED
@@ -669,7 +672,7 @@ def load_user_stocks(force=False):
                 try:
                     with open(user_stocks_path, "r", encoding="utf-8") as f:
                         raw_data = json.load(f)
-                except (OSError, json.JSONDecodeError, RecursionError) as exc:
+                except (OSError, ValueError, RecursionError) as exc:
                     logger.error("Unlocked read of user_stocks.json also failed: %s", exc)
                     raw_data = _USER_STOCKS_READ_FAILED
 

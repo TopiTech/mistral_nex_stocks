@@ -1759,7 +1759,12 @@ def safe_parse_analysis_result(
             "safe_parse_analysis_result validation failed (%s); attempting final repair", reason
         )
         try:
-            repaired_result, _ = repair_func(api_key, json.dumps(result))
+            serialized_result = json.dumps(
+                _sanitize_non_finite_numbers(result),
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+            repaired_result, _ = repair_func(api_key, serialized_result)
             if isinstance(repaired_result, dict):
                 result = _normalize_analysis_aliases(repaired_result)
         except Exception as exc:

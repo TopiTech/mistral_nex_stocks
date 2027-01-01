@@ -282,6 +282,7 @@ class ShutdownTokenManager:
         The caller must hold ``_lock``.
         """
         try:
+            self._ensure_runtime_state_dir()
             _write_atomic_restricted(self.used_marker, str(time.time()))
             return True
         except OSError as exc:

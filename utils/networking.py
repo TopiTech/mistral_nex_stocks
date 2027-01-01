@@ -345,7 +345,7 @@ class SseTicketSessionUnavailable(RuntimeError):
     """
 
 
-def _session_id_for_sse(req) -> tuple[str, bool]:
+def _session_id_for_sse(req, *, create_if_missing: bool = True) -> tuple[str, bool]:
     """Return ``(identity, session_backed)`` used to bind an SSE ticket.
 
     The id is persisted in the Flask session (``_sse_sid``) on first use so
@@ -368,6 +368,8 @@ def _session_id_for_sse(req) -> tuple[str, bool]:
 
         sid = session.get("_sse_sid") or session.get("_id")
         if not sid:
+            if not create_if_missing:
+                return "", False
             sid = secrets.token_hex(16)
             session["_sse_sid"] = sid
         return f"sid:{sid}", True
@@ -396,7 +398,7 @@ def create_sse_ticket(req, ttl_sec: float | None = None) -> str:
     """
     if ttl_sec is None:
         ttl_sec = SSE_TICKET_TTL_SEC
-    identity, session_backed = _session_id_for_sse(req)
+    identity, session_backed = _session_id_for_sse(req, create_if_missing=True)
     if not session_backed:
         raise SseTicketSessionUnavailable(
             "SSE tickets require a browser session cookie. Non-browser clients "
@@ -499,7 +501,7 @@ def consume_sse_ticket(req, ticket: str) -> bool:
             if _SSE_TICKETS.get(ticket) == entry:
                 _SSE_TICKETS.pop(ticket, None)
         return False
-    identity, session_backed = _session_id_for_sse(req)
+    identity, session_backed = _session_id_for_sse(req, create_if_missing=False)
     if not session_backed:
         return False
     if not secrets.compare_digest(bound_session, identity):

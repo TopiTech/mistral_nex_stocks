@@ -14,7 +14,20 @@ const MIN_KEY_LENGTHS = {
 };
 
 let setupAbortController = null;
+let verifyMistralAbortController = null;
+let verifyOpenaiAbortController = null;
 let setupSubmitInFlight = false;
+
+function abortSetupVerifyRequests() {
+  if (verifyMistralAbortController) {
+    verifyMistralAbortController.abort();
+    verifyMistralAbortController = null;
+  }
+  if (verifyOpenaiAbortController) {
+    verifyOpenaiAbortController.abort();
+    verifyOpenaiAbortController = null;
+  }
+}
 
 function setSetupSubmitBusy(isBusy) {
   setupSubmitInFlight = isBusy;
@@ -80,6 +93,7 @@ const getAiProvider = () => {
 };
 
 function syncProviderUi() {
+  abortSetupVerifyRequests();
   const isMistral = getAiProvider() === "mistral";
   const mistralContainer = getEl("mistralSetupContainer");
   const openaiContainer = getEl("openaiSetupContainer");
@@ -122,6 +136,12 @@ async function verifyMistralSetup() {
     return;
   }
 
+  if (verifyMistralAbortController) {
+    verifyMistralAbortController.abort();
+  }
+  const controller = new AbortController();
+  verifyMistralAbortController = controller;
+
   if (btn) {
     btn.disabled = true;
     btn.textContent = "テスト中...";
@@ -141,9 +161,10 @@ async function verifyMistralSetup() {
         mistral_api_mode: apiMode,
         mistral_agent_id: agentId,
       }),
-      signal: getOrCreateSetupAbortController().signal,
+      signal: controller.signal,
     });
     const data = await res.json().catch(() => ({}));
+    if (verifyMistralAbortController !== controller) return;
     if (res.ok && (data.ok || data.success)) {
       const latency =
         typeof data.latency_ms === "number" ? data.latency_ms : "-";
@@ -168,21 +189,35 @@ async function verifyMistralSetup() {
     }
   } catch (err) {
     if (err?.name === "AbortError") {
-      // Aborted (pagehide/bfcache suspension): do not leave the "接続確認中..."
-      // pending text frozen after restore.
-      if (statusEl && statusEl.className === "verify-status") {
+      // Aborted (provider switch / re-run / pagehide): only update status if
+      // no newer verification took ownership.
+      if (
+        (!verifyMistralAbortController ||
+          verifyMistralAbortController === controller) &&
+        statusEl &&
+        statusEl.className === "verify-status"
+      ) {
         statusEl.textContent = "接続確認を中断しました";
       }
       return;
     }
+    if (verifyMistralAbortController !== controller) return;
     if (statusEl) {
       statusEl.textContent = `エラー: ${err.message || "通信エラー"}`;
       statusEl.className = "verify-status error";
     }
   } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = "接続テスト";
+    if (
+      !verifyMistralAbortController ||
+      verifyMistralAbortController === controller
+    ) {
+      if (verifyMistralAbortController === controller) {
+        verifyMistralAbortController = null;
+      }
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "接続テスト";
+      }
     }
   }
 }
@@ -200,6 +235,12 @@ async function verifyOpenaiSetup() {
     }
     return;
   }
+
+  if (verifyOpenaiAbortController) {
+    verifyOpenaiAbortController.abort();
+  }
+  const controller = new AbortController();
+  verifyOpenaiAbortController = controller;
 
   if (btn) {
     btn.disabled = true;
@@ -219,9 +260,10 @@ async function verifyOpenaiSetup() {
         base_url: baseUrl,
         api_key: apiKey,
       }),
-      signal: getOrCreateSetupAbortController().signal,
+      signal: controller.signal,
     });
     const data = await res.json().catch(() => ({}));
+    if (verifyOpenaiAbortController !== controller) return;
     if (res.ok && data.ok) {
       const latencyStr =
         typeof data.latency_ms === "number" ? ` (${data.latency_ms}ms)` : "";
@@ -244,19 +286,33 @@ async function verifyOpenaiSetup() {
     }
   } catch (err) {
     if (err?.name === "AbortError") {
-      if (statusEl && statusEl.className === "verify-status") {
+      if (
+        (!verifyOpenaiAbortController ||
+          verifyOpenaiAbortController === controller) &&
+        statusEl &&
+        statusEl.className === "verify-status"
+      ) {
         statusEl.textContent = "接続確認を中断しました";
       }
       return;
     }
+    if (verifyOpenaiAbortController !== controller) return;
     if (statusEl) {
       statusEl.textContent = `エラー: ${err.message || "通信エラー"}`;
       statusEl.className = "verify-status error";
     }
   } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = "接続テスト";
+    if (
+      !verifyOpenaiAbortController ||
+      verifyOpenaiAbortController === controller
+    ) {
+      if (verifyOpenaiAbortController === controller) {
+        verifyOpenaiAbortController = null;
+      }
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "接続テスト";
+      }
     }
   }
 }
@@ -664,6 +720,7 @@ if (
   typeof window.addEventListener === "function"
 ) {
   const cleanupSetupResources = () => {
+    abortSetupVerifyRequests();
     if (setupAbortController) {
       setupAbortController.abort();
       setupAbortController = null;

@@ -448,6 +448,8 @@ def _sliding_window_allow(
                     ledger_path.parent.is_symlink() or ledger_path.is_symlink()
                 ):
                     raise OSError("Refusing symlink in rate-limit ledger path")
+                if not ledger_path.parent.exists():
+                    ledger_path.parent.mkdir(parents=True, exist_ok=True)
                 open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
                 fd = os.open(ledger_path, open_flags, 0o600)
                 if hasattr(os, "getuid"):
@@ -936,6 +938,7 @@ _WINDOWS_PROGRAM_FILES_FOLDER_IDS = (
 )
 
 _AUTHENTICODE_POWERSHELL_COMMAND_TEMPLATE = (
+    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
     "$signature = Get-AuthenticodeSignature -LiteralPath {path}; "
     "if ($null -eq $signature -or $null -eq $signature.SignerCertificate) {{ exit 1 }}; "
     "[Console]::Out.Write((@{{Status=$signature.Status.ToString(); "
@@ -1381,6 +1384,8 @@ def _get_windows_powershell_signature(image_path: str) -> tuple[str, str] | None
             check=False,
             shell=False,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
             **run_kwargs,
         )

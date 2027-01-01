@@ -24,7 +24,12 @@ def _parse_datetime_to_utc(value):
     if re.fullmatch(r"\d{9,16}(?:\.\d+)?", text):
         try:
             int_part = text.split(".", 1)[0]
-            ts_val = float(text) / 1000.0 if len(int_part) >= 13 else float(text)
+            if len(int_part) >= 16:
+                ts_val = float(text) / 1_000_000.0
+            elif len(int_part) >= 13:
+                ts_val = float(text) / 1_000.0
+            else:
+                ts_val = float(text)
             return datetime.fromtimestamp(ts_val, UTC)
         except (ValueError, OverflowError, OSError):
             pass

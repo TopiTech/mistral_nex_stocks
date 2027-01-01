@@ -349,6 +349,8 @@ function getDragAfterElement(container, y) {
   ).element;
 }
 
+const _inlineDeleteRestoreTimers = new Set();
+
 function attachInlineDeleteConfirm(container, originalBtn, onConfirm) {
   // Hide original delete button
   originalBtn.style.display = "none";
@@ -374,22 +376,26 @@ function attachInlineDeleteConfirm(container, originalBtn, onConfirm) {
   group.appendChild(yesBtn);
   group.appendChild(noBtn);
   container.appendChild(group);
+  yesBtn.focus();
 
-  let cleanup = () => {
+  let cleanup = (restoreFocus = false) => {
     group.remove();
     originalBtn.style.display = "";
+    if (restoreFocus && originalBtn.isConnected) {
+      originalBtn.focus();
+    }
   };
 
   yesBtn.addEventListener("click", (e) => {
     e.stopPropagation();
     yesBtn.disabled = true;
     yesBtn.textContent = "削除中...";
-    onConfirm().finally(() => cleanup());
+    onConfirm().finally(() => cleanup(false));
   });
 
   noBtn.addEventListener("click", (e) => {
     e.stopPropagation();
-    cleanup();
+    cleanup(true);
   });
 
   // (L24, 2026-11-07 review) the auto-restore must never fire while the
@@ -398,12 +404,15 @@ function attachInlineDeleteConfirm(container, originalBtn, onConfirm) {
   // the backend. The yes handler clears the timer before confirming; the
   // in-flight Set guard in executeDeleteStock dedupes any residual click.
   const autoRestoreTimer = setTimeout(() => {
-    if (group.parentElement) cleanup();
+    _inlineDeleteRestoreTimers.delete(autoRestoreTimer);
+    if (group.parentElement) cleanup(false);
   }, 6000);
+  _inlineDeleteRestoreTimers.add(autoRestoreTimer);
   const _origCleanup = cleanup;
-  cleanup = () => {
+  cleanup = (restoreFocus = false) => {
     clearTimeout(autoRestoreTimer);
-    _origCleanup();
+    _inlineDeleteRestoreTimers.delete(autoRestoreTimer);
+    _origCleanup(restoreFocus);
   };
   yesBtn.addEventListener(
     "click",
@@ -1999,6 +2008,10 @@ if (
       clearTimeout(timerId);
     }
     _settingsStatusClearTimers.clear();
+    for (const timerId of _inlineDeleteRestoreTimers) {
+      clearTimeout(timerId);
+    }
+    _inlineDeleteRestoreTimers.clear();
   };
   window.addEventListener("beforeunload", cleanupSettingsResources);
   window.addEventListener("pagehide", cleanupSettingsResources);

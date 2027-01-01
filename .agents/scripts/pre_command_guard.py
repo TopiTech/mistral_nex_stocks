@@ -264,6 +264,7 @@ def _rewrite_rg_segment(segment: str, prev_sep: str = "") -> str:
     has_globs = False
     has_max_filesize = False
     has_non_search = False
+    has_stdin_redirect = False
     end_of_options = False
 
     while i < len(raw_tokens):
@@ -273,10 +274,14 @@ def _rewrite_rg_segment(segment: str, prev_sep: str = "") -> str:
         if re.match(r"^(?:\d*>&\d+|\d*<&-)$", t):
             i += 1
             continue
-        if re.match(r"^(?:\d*>>?|\d*<<?|&>>?)$", t):
+        if re.match(r"^(?:\d*>>?|\d*<<<?|\d*<<?|&>>?)$", t):
+            if "<" in t:
+                has_stdin_redirect = True
             i += 2
             continue
-        if re.match(r"^(?:\d*>>?|\d*<<?|&>>?)\S+$", t):
+        if re.match(r"^(?:\d*>>?|\d*<<<?|\d*<<?|&>>?)\S+$", t):
+            if "<" in t:
+                has_stdin_redirect = True
             i += 1
             continue
         if end_of_options:
@@ -364,7 +369,9 @@ def _rewrite_rg_segment(segment: str, prev_sep: str = "") -> str:
         )
 
     needs_path = False
-    if (len(positional_args) == 1 and not has_regexp_flag) or len(positional_args) == 0:
+    if not has_stdin_redirect and (
+        (len(positional_args) == 1 and not has_regexp_flag) or len(positional_args) == 0
+    ):
         needs_path = True
 
     opt_str = (" " + " ".join(options_to_inject)) if options_to_inject else ""

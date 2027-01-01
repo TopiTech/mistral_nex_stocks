@@ -517,8 +517,15 @@ def _rollback_chat_user_message(chat_key: str, user_msg: str) -> None:
     avoids replaying an unanswered question while never deleting a newer turn
     created by a concurrent request.
     """
-    with app_state.ai.chat_history_lock:
-        app_state.ai.chat_history.pop_last_user_message_if_matches(chat_key, user_msg)
+    try:
+        with app_state.ai.chat_history_lock:
+            app_state.ai.chat_history.pop_last_user_message_if_matches(chat_key, user_msg)
+    except Exception as exc:
+        logger.warning(
+            "Failed to roll back chat user message chat_key=%s error_type=%s",
+            chat_key,
+            type(exc).__name__,
+        )
 
 
 @api_analysis_bp.route("/api/trending")
@@ -980,11 +987,11 @@ def api_chat():
                         result_holder["step"] = "done"
                         result_holder["message"] = "完了"
                     except Exception as exc:
+                        result_holder["error"] = exc
                         current_app.logger.exception(
                             "Chat background job failed id=%s symbol=%s", req_id, symbol
                         )
                         _rollback_user_message()
-                        result_holder["error"] = exc
                     finally:
                         # Clean up the thread-local SQLite connection BEFORE signalling
                         # done, so that the waiting request thread (which may access
@@ -1017,21 +1024,24 @@ def api_chat():
                         result_holder["done"].set()
 
                 def _cancel_chat_job() -> None:
-                    with chat_fetch_lock:
-                        chat_fetch_inflight.pop(inflight_key, None)
-                    if not already_fetching:
-                        try:
-                            _rollback_user_message()
-                        finally:
+                    try:
+                        with chat_fetch_lock:
+                            chat_fetch_inflight.pop(inflight_key, None)
+                        if not already_fetching:
                             try:
-                                app_state.ai.chat_history.close()
-                            except Exception as close_exc:
-                                current_app.logger.debug(
-                                    "Failed to close chat_history on job cancel: %s", close_exc
-                                )
-                    if result_holder is not None:
-                        result_holder["error"] = RuntimeError("Chat job cancelled")
-                        result_holder["done"].set()
+                                _rollback_user_message()
+                            finally:
+                                try:
+                                    app_state.ai.chat_history.close()
+                                except Exception as close_exc:
+                                    logger.debug(
+                                        "Failed to close chat_history on job cancel: %s",
+                                        close_exc,
+                                    )
+                    finally:
+                        if result_holder is not None:
+                            result_holder["error"] = RuntimeError("Chat job cancelled")
+                            result_holder["done"].set()
 
                 try:
                     _chat_fut = _submit_in_app_context(
@@ -1479,7 +1489,6 @@ def _stream_chat_response(
         headers={
             "Cache-Control": "no-cache",
             "X-Accel-Buffering": "no",
-            "Connection": "keep-alive",
         },
     )
 
@@ -2056,9 +2065,11 @@ def api_news():
                 "News job queue is full id=%s: %s", getattr(g, "request_id", "-"), exc
             )
             with news_fetch_lock:
-                news_fetch_inflight.pop(inflight_key, None)
-            result_holder["error"] = exc
-            result_holder["done"].set()
+                if news_fetch_inflight.get(inflight_key) is result_holder:
+                    news_fetch_inflight.pop(inflight_key, None)
+            if result_holder is not None:
+                result_holder["error"] = exc
+                result_holder["done"].set()
             return error_response(
                 ErrorCode.TOO_MANY_REQUESTS,
                 details={
@@ -2069,9 +2080,11 @@ def api_news():
         except Exception as exc:
             current_app.logger.error("Failed to schedule news job: %s", exc)
             with news_fetch_lock:
-                news_fetch_inflight.pop(inflight_key, None)
-            result_holder["error"] = exc
-            result_holder["done"].set()
+                if news_fetch_inflight.get(inflight_key) is result_holder:
+                    news_fetch_inflight.pop(inflight_key, None)
+            if result_holder is not None:
+                result_holder["error"] = exc
+                result_holder["done"].set()
             return error_response(ErrorCode.INTERNAL_SERVER_ERROR, status_code=500)
 
     finished = result_holder["done"].wait(timeout=NEWS_PREPARE_WAIT_SEC)

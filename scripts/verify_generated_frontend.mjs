@@ -45,8 +45,9 @@ try {
   const rawGenerated = readFileSync(generatedPath);
   const generated = execFileSync(
     process.execPath,
-    [prettierPath, "--stdin-filepath", trackedPath],
+    [prettierPath, "--stdin-filepath", join(ROOT, trackedPath)],
     {
+      cwd: ROOT,
       input: rawGenerated,
       stdio: ["pipe", "pipe", "inherit"],
     },

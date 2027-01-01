@@ -485,7 +485,7 @@ class AIAnalyzeChartImageRequest(BaseModel):
                 raise ValueError("image_bad_data_uri")
             if "svg" in header_lower:
                 raise ValueError("image_svg")
-            if not re.match(r"^data:image/(png|jpe?g|gif|webp);base64$", header_lower):
+            if not re.fullmatch(r"data:image/(?:png|jpe?g|gif|webp);base64", header_lower):
                 raise ValueError("image_bad_mime")
             if not b64part.strip() or not _BASE64_CHARSET_RE.fullmatch(b64part):
                 raise ValueError("image_bad_b64")

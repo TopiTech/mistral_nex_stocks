@@ -114,9 +114,10 @@ def _remove_stale_legacy_config(legacy_path: Path, runtime_path: Path) -> bool:
             runtime_data = json.load(f)
         with open(legacy_path, "r", encoding="utf-8") as f:
             legacy_data = json.load(f)
-    except (OSError, RuntimeError, ValueError, RecursionError) as exc:
-        # RecursionError (deeply nested JSON): validation failed, so the
-        # stale legacy file is kept — the safe direction for credential files.
+    except (OSError, RecursionError, RuntimeError, ValueError) as exc:
+        # RecursionError (deeply nested JSON; subclass of RuntimeError):
+        # validation failed, so the stale legacy file is kept — the safe
+        # direction for credential files.
         logger.debug("Could not validate stale legacy config before removal: %s", exc)
         return False
 

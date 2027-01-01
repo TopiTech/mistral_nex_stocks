@@ -72,7 +72,6 @@ REDDIT_USER_AGENT = "python:mistral_nex_stocks:v3.0 (by /u/local-app)"
 # グローバルな executor（各ソースを並列取得）
 # マージ元: _TRENDING_EXECUTOR(max_workers=4) + _SYMBOL_RESEARCH_EXECUTOR(max_workers=6)
 _EXECUTOR = DaemonThreadPoolExecutor(max_workers=6, max_queue_size=24)
-atexit.register(lambda: _EXECUTOR.shutdown(wait=False, cancel_futures=True))
 _DEADLINE_STATE = threading.local()
 
 
@@ -769,7 +768,16 @@ def _cleanup_trend_session() -> None:
         _close_google_trends_client(client)
 
 
-atexit.register(_cleanup_trend_session)
+def shutdown_trend_sources(*, wait: bool = False) -> None:
+    """Idempotently shut down the trend worker pool before closing HTTP sessions."""
+    try:
+        _EXECUTOR.shutdown(wait=wait, cancel_futures=True)
+    except Exception:
+        pass
+    _cleanup_trend_session()
+
+
+atexit.register(shutdown_trend_sources)
 
 
 class _PinnedTrendResponse(requests.Response):

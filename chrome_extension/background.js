@@ -512,10 +512,10 @@ async function checkHealth(
   await backendPortHydrated;
   let lastError = null;
   const attempts = [];
+  const port = refreshPort ? await refreshBackendPort() : backendPort;
+  const urls = buildBackendUrls(port);
 
   for (let attempt = 0; attempt <= retries; attempt++) {
-    const port = refreshPort ? await refreshBackendPort() : backendPort;
-    const urls = buildBackendUrls(port);
     for (const base of urls) {
       try {
         const res = await fetchWithTimeout(
@@ -946,35 +946,27 @@ function ensureBadgeAlarm() {
 if (chrome.alarms && chrome.alarms.onAlarm) {
   chrome.alarms.onAlarm.addListener((alarm) => {
     if (alarm.name === "badgeUpdate") {
-      updateBadge();
+      updateBadge().catch((e) =>
+        console.error("Alarm badge update failed:", e),
+      );
     }
   });
 }
 
 chrome.runtime?.onInstalled?.addListener?.(() => {
   ensureBadgeAlarm();
-  try {
-    updateBadge();
-  } catch (e) {
-    console.error("Installed badge update failed:", e);
-  }
+  updateBadge().catch((e) =>
+    console.error("Installed badge update failed:", e),
+  );
 });
 
 chrome.runtime?.onStartup?.addListener?.(() => {
   ensureBadgeAlarm();
-  try {
-    updateBadge();
-  } catch (e) {
-    console.error("Startup badge update failed:", e);
-  }
+  updateBadge().catch((e) => console.error("Startup badge update failed:", e));
 });
 
-// Initial update - wrap in try-catch to prevent SW registration failure
-try {
-  updateBadge();
-} catch (e) {
-  console.error("Initial badge update failed:", e);
-}
+// Initial update - catch async rejections to prevent unhandled SW errors
+updateBadge().catch((e) => console.error("Initial badge update failed:", e));
 
 // ------------------------------------------------------------------
 // Message Listeners
@@ -1051,7 +1043,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         // stopBackend) so startup cannot exhaust the native host's shared
         // 3-requests-per-30-seconds secret budget.
         // Start badge update soon after backend starts
-        setTimeout(updateBadge, 2000);
+        setTimeout(() => {
+          updateBadge().catch((e) =>
+            console.error("Post-start badge update failed:", e),
+          );
+        }, 2000);
         return safeSendResponse(res);
       }
       if (message.action === "stopBackend") {

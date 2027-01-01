@@ -615,14 +615,23 @@ function stopStockPolling() {
 }
 
 let healthRetryTimer = null;
+let lifecycleTransitionInProgress = false;
+
+function setLifecycleButtonsDisabled(disabled) {
+  for (const id of ["refreshBtn", "startBtn", "stopBtn"]) {
+    const el = $(id);
+    if (el) el.disabled = disabled;
+  }
+}
 
 function scheduleHealthRetry() {
   // U-04: while offline, keep a low-frequency health re-check alive so the
   // panel recovers on its own once the backend comes back, instead of
   // requiring the user to press "再確認".
-  if (healthRetryTimer) return;
+  if (healthRetryTimer || lifecycleTransitionInProgress) return;
   healthRetryTimer = setTimeout(async () => {
     healthRetryTimer = null;
+    if (lifecycleTransitionInProgress) return;
     try {
       await refresh();
     } catch (_) {
@@ -836,10 +845,18 @@ document.addEventListener("DOMContentLoaded", () => {
     withBusy(
       $("startBtn"),
       async () => {
-        setSafeText(healthMeta, "バックエンド起動中... (最大30秒)");
-        const res = await send("startBackend");
-        if (!res?.ok) throw new Error(res?.error || "起動に失敗しました");
-        await waitForBackendReady();
+        clearHealthRetry();
+        lifecycleTransitionInProgress = true;
+        setLifecycleButtonsDisabled(true);
+        try {
+          setSafeText(healthMeta, "バックエンド起動中... (最大30秒)");
+          const res = await send("startBackend");
+          if (!res?.ok) throw new Error(res?.error || "起動に失敗しました");
+          await waitForBackendReady();
+        } finally {
+          lifecycleTransitionInProgress = false;
+          setLifecycleButtonsDisabled(false);
+        }
       },
       "⏳ 起動中...",
     ),
@@ -849,17 +866,25 @@ document.addEventListener("DOMContentLoaded", () => {
     withBusy(
       $("stopBtn"),
       async () => {
-        setSafeText(healthMeta, "バックエンド停止中...");
-        const res = await send("stopBackend");
-        if (!res?.ok) throw new Error(res?.error || "停止に失敗しました");
-        stopStockPolling();
-        const stopped = await waitForBackendStopped();
-        if (!stopped) {
-          // U-03: resume against the last resolved backend base. Calling
-          // startStockPolling() with no argument polled "undefined/api/stocks"
-          // forever and the stock list could never recover.
-          startStockPolling(currentBackendBase || fallbackBackendBase());
-          throw new Error("バックエンド停止の確認がタイムアウトしました");
+        clearHealthRetry();
+        lifecycleTransitionInProgress = true;
+        setLifecycleButtonsDisabled(true);
+        try {
+          setSafeText(healthMeta, "バックエンド停止中...");
+          const res = await send("stopBackend");
+          if (!res?.ok) throw new Error(res?.error || "停止に失敗しました");
+          stopStockPolling();
+          const stopped = await waitForBackendStopped();
+          if (!stopped) {
+            // U-03: resume against the last resolved backend base. Calling
+            // startStockPolling() with no argument polled "undefined/api/stocks"
+            // forever and the stock list could never recover.
+            startStockPolling(currentBackendBase || fallbackBackendBase());
+            throw new Error("バックエンド停止の確認がタイムアウトしました");
+          }
+        } finally {
+          lifecycleTransitionInProgress = false;
+          setLifecycleButtonsDisabled(false);
         }
       },
       "⏳ 停止中...",

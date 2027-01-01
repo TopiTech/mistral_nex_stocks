@@ -129,21 +129,57 @@ def raise_on_price_history_last_error(
     return True
 
 
-class _DownloadLogCaptureFilter(logging.Filter):
-    """Capture yfinance download error logs on the invoking thread before suppression filters."""
+class _DownloadLogCaptureDispatcher(logging.Filter):
+    """Thread-safe static dispatcher capturing yfinance ERROR logs per active thread.
 
-    def __init__(self, thread_id: int) -> None:
+    Registered once on the ``yfinance`` logger so concurrent downloads never
+    mutate ``yf_logger.filters`` while another thread iterates it.
+    """
+
+    def __init__(self) -> None:
         super().__init__()
-        self._thread_id = thread_id
-        self.messages: list[str] = []
+        self._lock = threading.Lock()
+        self._buffers: dict[int, list[str]] = {}
+
+    def register(self, thread_id: int) -> list[str]:
+        buf: list[str] = []
+        with self._lock:
+            self._buffers[thread_id] = buf
+        return buf
+
+    def unregister(self, thread_id: int, buf: list[str]) -> None:
+        with self._lock:
+            if self._buffers.get(thread_id) is buf:
+                self._buffers.pop(thread_id, None)
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if record.levelno >= logging.ERROR and record.thread == self._thread_id:
-            try:
-                self.messages.append(record.getMessage())
-            except Exception:
-                pass
+        if record.levelno >= logging.ERROR:
+            tid = record.thread
+            if tid is not None:
+                with self._lock:
+                    buf = self._buffers.get(tid)
+                if buf is not None:
+                    try:
+                        buf.append(record.getMessage())
+                    except Exception:
+                        pass
         return True
+
+
+_YF_DOWNLOAD_LOG_DISPATCHER = _DownloadLogCaptureDispatcher()
+_YF_DOWNLOAD_LOG_DISPATCHER_INSTALLED = False
+
+
+def _ensure_download_log_dispatcher_installed() -> None:
+    global _YF_DOWNLOAD_LOG_DISPATCHER_INSTALLED
+    if _YF_DOWNLOAD_LOG_DISPATCHER_INSTALLED:
+        return
+    with _YF_CONFIG_LOCK:
+        if not _YF_DOWNLOAD_LOG_DISPATCHER_INSTALLED:
+            yf_logger = logging.getLogger("yfinance")
+            if _YF_DOWNLOAD_LOG_DISPATCHER not in yf_logger.filters:
+                yf_logger.filters.insert(0, _YF_DOWNLOAD_LOG_DISPATCHER)
+            _YF_DOWNLOAD_LOG_DISPATCHER_INSTALLED = True
 
 
 def _normalize_major_holders_frame(df: pd.DataFrame) -> dict[str, Any]:
@@ -905,10 +941,9 @@ class YFinanceProvider(BaseStockProvider):
         ensure_yfinance_exceptions_visible()
         sess = _shim().yf_session_manager.get_session()
         batch_workers = min(3, len(cache_miss_symbols))
-        yf_logger = logging.getLogger("yfinance")
-        log_filter = _DownloadLogCaptureFilter(threading.get_ident())
-        with _YF_CONFIG_LOCK:
-            yf_logger.filters.insert(0, log_filter)
+        _ensure_download_log_dispatcher_installed()
+        tid = threading.get_ident()
+        captured_messages = _YF_DOWNLOAD_LOG_DISPATCHER.register(tid)
         try:
             batch_df = yf.download(
                 tickers=cache_miss_symbols,
@@ -922,10 +957,8 @@ class YFinanceProvider(BaseStockProvider):
                 timeout=timeout,
             )
         finally:
-            with _YF_CONFIG_LOCK:
-                if log_filter in yf_logger.filters:
-                    yf_logger.filters.remove(log_filter)
-        captured_text = "\n".join(log_filter.messages).lower()
+            _YF_DOWNLOAD_LOG_DISPATCHER.unregister(tid, captured_messages)
+        captured_text = "\n".join(captured_messages).lower()
         if captured_text:
             if any(
                 kw in captured_text
@@ -1553,7 +1586,12 @@ class YFinanceProvider(BaseStockProvider):
                             is_na = bool(pd.isna(v))
                         except (TypeError, ValueError):
                             is_na = False
-                        clean_row[key_str] = None if is_na else v
+                        if is_na:
+                            clean_row[key_str] = None
+                        elif isinstance(v, str):
+                            clean_row[key_str] = v
+                        else:
+                            clean_row[key_str] = str(v)
                 cleaned_records.append(clean_row)
             if limit > 0:
                 cleaned_records = cleaned_records[:limit]

@@ -339,10 +339,12 @@ def clear_cache_prefix(prefix):
                 or (hashed_head is not None and fk[0].startswith(hashed_head))
             )
         ]
+        invalidated_events: list[threading.Event] = []
         for fk in events_to_invalidate:
             ev = global_cache.fetch_events.pop(fk, None)
             if ev is not None:
                 global_cache.invalidated_events.add(ev)
+                invalidated_events.append(ev)
         with global_cache.cache_lock:
             for cache in global_cache.caches.values():
                 keys_to_delete = [
@@ -369,11 +371,14 @@ def clear_cache_prefix(prefix):
             ]
             for fk in inflight_to_invalidate:
                 global_cache.inflight_tokens.pop(fk, None)
+    for ev in invalidated_events:
+        ev.set()
 
 
 def clear_cache_key(key: str) -> None:
     """Clears a specific cached item by exact key across all cache buckets."""
     safe_key = sanitize_cache_key(key)
+    invalidated_events: list[threading.Event] = []
     with global_cache.fetch_events_lock:
         events_to_invalidate = [
             fk for fk in list(global_cache.fetch_events.keys()) if fk[0] == safe_key
@@ -382,6 +387,7 @@ def clear_cache_key(key: str) -> None:
             ev = global_cache.fetch_events.pop(fk, None)
             if ev is not None:
                 global_cache.invalidated_events.add(ev)
+                invalidated_events.append(ev)
         with global_cache.cache_lock:
             for cache in global_cache.caches.values():
                 cache.pop(safe_key, None)
@@ -390,11 +396,14 @@ def clear_cache_key(key: str) -> None:
             ]
             for fk in inflight_to_invalidate:
                 global_cache.inflight_tokens.pop(fk, None)
+    for ev in invalidated_events:
+        ev.set()
 
 
 def clear_cache_key_in_bucket(key: str, duration: int) -> None:
     """Clear a specific cached item only from the TTL bucket for *duration*."""
     safe_key = sanitize_cache_key(key)
+    ev: threading.Event | None = None
     with global_cache.fetch_events_lock:
         ev = global_cache.fetch_events.pop((safe_key, duration), None)
         if ev is not None:
@@ -404,6 +413,8 @@ def clear_cache_key_in_bucket(key: str, duration: int) -> None:
             if cache is not None:
                 cache.pop(safe_key, None)
             global_cache.inflight_tokens.pop((safe_key, duration), None)
+    if ev is not None:
+        ev.set()
 
 
 def _ensure_cache_bucket(duration):

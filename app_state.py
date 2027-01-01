@@ -440,6 +440,13 @@ class AppState:
                 logger.debug("Error shutting down ddgs search pool: %s", e)
 
             try:
+                from trend_sources import shutdown_trend_sources
+
+                shutdown_trend_sources(wait=False)
+            except Exception as e:
+                logger.debug("Error shutting down trend sources: %s", e)
+
+            try:
                 yf_session_manager.close_all()
             except Exception as e:
                 logger.debug("Error closing YFinance sessions: %s", e)

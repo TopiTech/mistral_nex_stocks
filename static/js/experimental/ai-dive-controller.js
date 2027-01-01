@@ -313,6 +313,13 @@
       const modal = this.els.overlay;
       if (!modal) return;
 
+      if (
+        document.activeElement &&
+        modal.contains(document.activeElement) &&
+        typeof document.activeElement.blur === "function"
+      ) {
+        document.activeElement.blur();
+      }
       modal.classList.add("hidden");
       modal.setAttribute("aria-hidden", "true");
       modal.setAttribute("inert", "");
@@ -330,6 +337,11 @@
       this._returnFocusTarget = null;
       if (returnFocusTarget && document.contains(returnFocusTarget)) {
         returnFocusTarget.focus();
+      } else {
+        const fallbackFocus = document.getElementById("orbit-canvas");
+        if (fallbackFocus && typeof fallbackFocus.focus === "function") {
+          fallbackFocus.focus();
+        }
       }
     }
 

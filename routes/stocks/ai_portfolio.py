@@ -686,13 +686,16 @@ def api_rebalance_ai_portfolio() -> Any:
     with ai_portfolio_fetch_lock:
         token_conflict = _claim_ai_portfolio_token_locked(req_token, req_fingerprint)
         if not token_conflict:
-            if req_token is not None:
-                cached = ai_portfolio_token_results.pop(f"{inflight_key}:{req_token}", None)
-            if cached is None:
-                raw_cached = ai_portfolio_result_cache.pop(inflight_key, None)
-                stored_sig = ai_portfolio_result_provider_sigs.pop(inflight_key, None)
-                if raw_cached is not None and (stored_sig is None or stored_sig == current_sig):
-                    cached = raw_cached
+            stored_sig = ai_portfolio_result_provider_sigs.pop(inflight_key, None)
+            raw_cached = ai_portfolio_result_cache.pop(inflight_key, None)
+            token_cached = (
+                ai_portfolio_token_results.pop(f"{inflight_key}:{req_token}", None)
+                if req_token is not None
+                else None
+            )
+            candidate_cached = token_cached if token_cached is not None else raw_cached
+            if candidate_cached is not None and (stored_sig is None or stored_sig == current_sig):
+                cached = candidate_cached
             if cached is not None and req_token is not None:
                 ai_portfolio_token_records[req_token] = (req_fingerprint, True)
             if cached is None and inflight_key in ai_portfolio_fetch_inflight:
@@ -1013,7 +1016,7 @@ def api_copy_ai_portfolio_to_my() -> Any:
         for raw_item in raw_items:
             if not isinstance(raw_item, dict):
                 continue
-            item_market = str(raw_item.get("market") or "us").strip().lower()
+            item_market = str(raw_item.get("market") or "us").strip().lower() or "us"
             if item_market not in ("us", "jp"):
                 continue
             item_symbol = normalize_symbol_for_market(raw_item.get("symbol"), item_market)

@@ -80,12 +80,12 @@ python scripts/test_inventory.py --check    # 台帳が最新かを検証（古�
 別途スタンドアロン実行用の `startup_smoke_runner.py` は `test_*.py` ではないため対象外です。
 
 <!-- TEST-INVENTORY:START -->
-対象: `tests/test_*.py` **520 ファイル** / テスト関数 **5680 件**（機械集計）
+対象: `tests/test_*.py` **525 ファイル** / テスト関数 **5702 件**（機械集計）
 
 | カテゴリ | ファイル数 | テスト関数数 | 代表的なテストファイル |
 | :--- | ---: | ---: | :--- |
 | **7. テスト基盤 & ユーティリティ** | 4 | 23 | `test_test_utils.py`, `test_test_suite_isolation.py`, `test_startup_smoke.py` |
-| **8. 過去のレビュー/監査リグレッション防止** | 324 | 2881 | `test_review_goal_fixes.py`, `test_audit_review_goal_final_2026.py`, `test_code_review_audit_2026.py` |
+| **8. 過去のレビュー/監査リグレッション防止** | 329 | 2903 | `test_review_goal_fixes.py`, `test_audit_review_goal_final_2026.py`, `test_code_review_audit_2026.py` |
 | **4. セキュリティ & 認可** | 13 | 255 | `test_security_hardening.py`, `test_cors_security.py`, `test_csrf_protection.py`, `test_csp_header.py` |
 | **1. AI & LLM サービス・検索** | 48 | 809 | `test_ai_service.py`, `test_mistral_api_improvements.py`, `test_search_service.py`, `test_openai_compat_service.py` |
 | **2. マーケットデータ & 銘柄エンジン** | 33 | 412 | `test_realtime_engine.py`, `test_stock_provider.py`, `test_tradingview_mapper.py`, `test_screener.py` |

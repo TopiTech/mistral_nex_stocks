@@ -429,7 +429,19 @@ def _tool_get_stock_quote(args: dict[str, Any]) -> dict[str, Any]:
                                     )
                                 )
                         if price is None:
+                            from services.stock.provider import (
+                                clear_price_history_last_error,
+                                ensure_yfinance_exceptions_visible,
+                                raise_on_price_history_last_error,
+                            )
+
+                            ensure_yfinance_exceptions_visible()
+                            clear_price_history_last_error(ticker)
                             hist = ticker.history(period="1d", timeout=YFINANCE_TIMEOUT_SINGLE)
+                            if hist is None or hist.empty:
+                                raise_on_price_history_last_error(
+                                    ticker, symbol, app_state.market, context="ai_tool_quote"
+                                )
                             if hist is not None and not hist.empty and "Close" in hist:
                                 closes = hist["Close"].dropna()
                                 if not closes.empty:
@@ -462,9 +474,13 @@ def _tool_get_stock_quote(args: dict[str, Any]) -> dict[str, Any]:
                     prev_f = _first_finite_number(*prev_candidates)
                     if price is not None and prev_f is not None and prev_f > 0:
                         if change is None:
-                            change = round(price - prev_f, 4)
-                        if change_pct is None:
-                            change_pct = round((change / prev_f) * 100, 2)
+                            diff = price - prev_f
+                            if math.isfinite(diff):
+                                change = round(diff, 4)
+                        if change_pct is None and change is not None:
+                            pct = (change / prev_f) * 100
+                            if math.isfinite(pct):
+                                change_pct = round(pct, 2)
             except Exception as yf_exc:
                 from services.stock.errors import (
                     _handle_yf_rate_limit,
@@ -695,8 +711,20 @@ def _tool_calculate_technical_levels(args: dict[str, Any]) -> dict[str, Any]:
         if not acquired:
             return {"symbol": symbol, "status": "データ取得失敗"}
 
+        from services.stock.provider import (
+            clear_price_history_last_error,
+            ensure_yfinance_exceptions_visible,
+            raise_on_price_history_last_error,
+        )
+
+        ensure_yfinance_exceptions_visible()
+        clear_price_history_last_error(ticker)
         try:
             history_df = ticker.history(period=period, timeout=YFINANCE_TIMEOUT_SINGLE)
+            if history_df is None or history_df.empty:
+                raise_on_price_history_last_error(
+                    ticker, symbol, app_state.market, context="ai_tool_technical"
+                )
         finally:
             app_state.market.yfinance_history_semaphore.release()
 

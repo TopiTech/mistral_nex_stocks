@@ -65,19 +65,22 @@ def _early_excepthook(exc_type, exc_value, exc_tb):
 
     try:
         data_dir_override = (
-            os.environ.get("MNS_LOG_DIR")
-            or os.environ.get("MNS_DATA_DIR")
-            or os.environ.get("MNS_APP_DATA_DIR")
+            os.environ.get("MNS_LOG_DIR", "").strip()
+            or os.environ.get("MNS_DATA_DIR", "").strip()
+            or os.environ.get("MNS_APP_DATA_DIR", "").strip()
         )
         log_dirs: list[Path] = []
         if data_dir_override:
             log_dirs.append(Path(data_dir_override).expanduser())
         elif _resolve_is_windows_runtime():
-            root = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+            root = (
+                os.environ.get("LOCALAPPDATA", "").strip()
+                or os.environ.get("APPDATA", "").strip()
+            )
             if root:
                 log_dirs.append(Path(root) / "MistralNeXStocks")
         else:
-            xdg_data = os.environ.get("XDG_DATA_HOME")
+            xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
             if xdg_data:
                 log_dirs.append(Path(xdg_data).expanduser() / "mistral_nex_stocks")
             else:

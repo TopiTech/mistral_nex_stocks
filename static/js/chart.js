@@ -2120,10 +2120,12 @@ function drawFullscreenChartIfActive(
   const stockKey = wrapper.dataset.stockKey;
   if (!stockKey) return;
   const fsModal = document.getElementById("chart-fullscreen-modal");
+  const fsCanvasWrapper = document.getElementById("fs-chart-canvas-wrapper");
   if (
     fsModal &&
     !fsModal.classList.contains("hidden") &&
-    fsModal.dataset.stockKey === stockKey
+    fsModal.dataset.stockKey === stockKey &&
+    !fsCanvasWrapper?.classList.contains("hidden")
   ) {
     const fsCanvas = document.getElementById("fs-chart-canvas");
     if (fsCanvas) {

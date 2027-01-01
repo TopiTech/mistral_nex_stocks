@@ -255,6 +255,10 @@ class APIClient {
     // A hidden tab that starts (or retries) a connection must still pause: the
     // resolved-URL callback below defers opening while ``isVisibilityPaused``.
     this._armVisibilityPause();
+    if (this.isVisibilityPaused) {
+      _log.info("SSE: Visibility paused, skipping URL resolution");
+      return;
+    }
     let urlOrPromise: string | Promise<string | null> | null;
     try {
       urlOrPromise = options.urlProvider ? options.urlProvider() : params.url;
@@ -368,6 +372,11 @@ class APIClient {
   }
 
   private _handleReconnect(onError: SSEErrorHandler): void {
+    if (this.isVisibilityPaused) {
+      this._reconnecting = false;
+      _log.debug("SSE: Visibility paused, deferring reconnect until visible.");
+      return;
+    }
     if (this._reconnecting) {
       _log.debug("SSE: Reconnect already in progress, skipping.");
       return;
@@ -835,6 +844,7 @@ class APIClient {
     this._openChainToken = null;
     this._sseOpened = false;
     this._sseConnectStartedAt = 0;
+    this._mainChannelParseFailures = 0;
     this._stopSleepWatchdog();
     if (!preserveVisibilityPause && this._visibilityTimeout) {
       clearTimeout(this._visibilityTimeout);

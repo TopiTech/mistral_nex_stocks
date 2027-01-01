@@ -25,6 +25,7 @@ from config.atomic_write import (
     _write_and_replace_with_lock,
 )
 from config.corruption import (
+    _reset_corruption_check_cache,
     _rotate_corrupt_backups,
     _sanitize_and_backup_corrupt_config,
     is_config_corrupted,
@@ -513,6 +514,7 @@ def load_config() -> dict[str, Any]:
             config_store._CONFIG_CACHE["key"] = read_key
             config_store._CONFIG_CORRUPTED = False
             config_store._CONFIG_TRANSIENT_READ_FAILED = False
+            _reset_corruption_check_cache()
             return copy.deepcopy(cfg)
         except OSError as e:
             # A transient read failure (AV/backup tool holding the file,
@@ -613,7 +615,9 @@ def save_config(
         # keeping its values. The process-wide flag is the remaining signal
         # that this payload may be defaults from a failed read, so protected
         # keys and credentials are still merged from disk in that case.
-        transient_fallback = (
+        # Explicit rollback saves pass preserve_protected=False and must remain
+        # authoritative even if a transient read failure occurred earlier.
+        transient_fallback = preserve_protected and (
             isinstance(cfg, _TransientDefaultConfig)
             or config_store._CONFIG_TRANSIENT_READ_FAILED
         )
@@ -958,6 +962,7 @@ def save_config(
                 logger.warning("Failed to set config file permissions: %s", exc)
         config_store._CONFIG_CORRUPTED = False
         config_store._CONFIG_TRANSIENT_READ_FAILED = False
+        _reset_corruption_check_cache()
         # Re-invalidate after replace completes: retry sleeps release
         # _CONFIG_LOCK, allowing a concurrent load_config() to repopulate
         # _CONFIG_CACHE with pre-replace content that can share the same

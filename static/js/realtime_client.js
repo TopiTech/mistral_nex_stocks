@@ -581,12 +581,30 @@
           this._markHiddenUpdatesPending();
           return;
         }
+        const targetMarket =
+          rawData.market === "us" ||
+          rawData.market === "jp" ||
+          rawData.market === "idx"
+            ? rawData.market
+            : null;
         const syncedWrappers = new Set(
-          Array.isArray(cached.wrappers) ? cached.wrappers : [],
+          (Array.isArray(cached.wrappers) ? cached.wrappers : []).filter(
+            (w) =>
+              !targetMarket ||
+              !w?.dataset?.market ||
+              w.dataset.market === targetMarket,
+          ),
         );
 
         cached.ptsElements.forEach((el) => {
           const wrapper = el.closest(".stock-wrapper");
+          if (
+            targetMarket &&
+            wrapper?.dataset?.market &&
+            wrapper.dataset.market !== targetMarket
+          ) {
+            return;
+          }
           if (wrapper) syncedWrappers.add(wrapper);
           const stockCtx = (wrapper && wrapper.__stockData) || rawData;
           let txt = "";
@@ -860,7 +878,18 @@
           this._markHiddenUpdatesPending();
           return;
         }
+        const targetMarket =
+          data.market === "us" || data.market === "jp" || data.market === "idx"
+            ? data.market
+            : null;
         cached.wrappers.forEach((wrapper) => {
+          if (
+            targetMarket &&
+            wrapper?.dataset?.market &&
+            wrapper.dataset.market !== targetMarket
+          ) {
+            return;
+          }
           const currentStock = wrapper.__stockData
             ? { ...wrapper.__stockData, ...sanitizedDelta, is_realtime: true }
             : {

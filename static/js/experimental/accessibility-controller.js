@@ -636,6 +636,13 @@
 
     closeHelpModal() {
       if (!this.els.helpModal) return;
+      if (
+        document.activeElement &&
+        this.els.helpModal.contains(document.activeElement) &&
+        typeof document.activeElement.blur === "function"
+      ) {
+        document.activeElement.blur();
+      }
       this.els.helpModal.classList.add("hidden");
       this.els.helpModal.setAttribute("aria-hidden", "true");
       this.els.helpModal.setAttribute("inert", "");
@@ -662,6 +669,13 @@
 
     closeSearchModal() {
       if (!this.els.searchModal) return;
+      if (
+        document.activeElement &&
+        this.els.searchModal.contains(document.activeElement) &&
+        typeof document.activeElement.blur === "function"
+      ) {
+        document.activeElement.blur();
+      }
       this.els.searchModal.classList.add("hidden");
       this.els.searchModal.setAttribute("aria-hidden", "true");
       this.els.searchModal.setAttribute("inert", "");

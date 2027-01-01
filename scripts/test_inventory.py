@@ -224,7 +224,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.check:
         current = README.read_text(encoding="utf-8")
-        if block not in current:
+        try:
+            expected = replace_block(current, block)
+        except ValueError as exc:
+            print(f"tests/README.md のマーカー構造が不正です: {exc}", file=sys.stderr)
+            return 1
+        if expected != current:
             print(
                 "tests/README.md のテスト棚卸し台帳が最新ではありません。"
                 " `python scripts/test_inventory.py --update` で再生成してください。",

@@ -729,13 +729,25 @@ function updateStockUI(wrapper, stock) {
 
     if (!skipStaleRedraw && !skipFirstLiveRefresh) {
       const needsInitialDraw = wasHidden;
-      if (
-        needsInitialDraw ||
-        shouldUpdateSparkline(wrapper, stockKey, stock.chart_data)
-      ) {
-        if (isElementInViewport(wrapper)) {
+      if (isElementInViewport(wrapper)) {
+        if (
+          needsInitialDraw ||
+          shouldUpdateSparkline(wrapper, stockKey, stock.chart_data)
+        ) {
           drawSparkline(wrapper, stock.chart_data);
-        } else {
+        }
+      } else if (
+        Array.isArray(stock.chart_data) &&
+        stock.chart_data.length > 0
+      ) {
+        const signature = getSparklineSignature(stock.chart_data);
+        const sparkCtxKey = wrapper?.dataset?.marketContext
+          ? `${stockKey}|${wrapper.dataset.marketContext}`
+          : stockKey;
+        if (
+          needsInitialDraw ||
+          (signature && sparklineSignatureMap.get(sparkCtxKey) !== signature)
+        ) {
           wrapper.__pendingSparklineData = stock.chart_data;
         }
       }
@@ -4503,29 +4515,9 @@ async function triggerAiTechnicalLines(wrapper) {
     showToast("✨ AIテクニカル線の描画を適用しました", "success");
 
     renderAiTechnicalLinesSummary(targetWrapper, data);
+    // refreshStockChart invokes drawFullscreenChartIfActive (which respects
+    // TradingView mode visibility and avoids duplicate Chart.js rebuilds).
     refreshStockChart(targetWrapper, period, interval);
-
-    // If Fullscreen modal is open for this stock, redraw it too
-    if (isFsForThisStock()) {
-      const fsCanvas = document.getElementById("fs-chart-canvas");
-      if (fsCanvas) {
-        const freshHistory =
-          getFreshPrefetchedHistory(stockKey, period, interval) || prefetch;
-        if (freshHistory) {
-          drawChart(
-            targetWrapper,
-            freshHistory.formattedData,
-            freshHistory.ohlcData,
-            {
-              targetCanvas: fsCanvas,
-              aiTechnicalLines: data,
-              period,
-              interval,
-            },
-          );
-        }
-      }
-    }
   } catch (err) {
     if (!isCurrentLinesRequest()) return;
     if (err?.name === "AbortError") return;

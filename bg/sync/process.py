@@ -619,6 +619,8 @@ def _update_indices_data(
                     sync_generation,
                 )
                 return
+            if not isinstance(getattr(app_state.market, "current_indices_cache", None), dict):
+                app_state.market.current_indices_cache = {}
             app_state.market.current_indices_cache.update(new_header_data)
             if not isinstance(getattr(app_state.market, "target_indices_cache", None), dict):
                 app_state.market.target_indices_cache = {}

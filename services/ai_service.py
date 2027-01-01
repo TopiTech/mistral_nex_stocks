@@ -3161,7 +3161,13 @@ def stream_mistral_chat(
         )
         return
 
-    if _model_override or _has_image_content(messages):
+    force_chat = getattr(_MISTRAL_FORCE_CHAT_LOCAL, "depth", 0) > 0
+    if (
+        force_chat
+        or _model_override
+        or _has_image_content(messages)
+        or _has_tool_history(messages)
+    ):
         use_agents, agent_id = False, ""
     else:
         use_agents, agent_id = _resolve_agents_target()
@@ -3808,6 +3814,20 @@ def stream_mistral_chat(
                 err_msg = _public_mistral_error_message(exc, status_code)
 
                 yield {"type": "error", "message": err_msg, "status_code": status_code}
+        except Exception as exc:
+            stream_failed = True
+            if circuit_probe_claimed:
+                app_state.market.release_circuit_probe("mistral")
+                circuit_probe_claimed = False
+            logger.warning(
+                "Mistral SDK stream unexpected error type=%s",
+                type(exc).__name__,
+            )
+            yield {
+                "type": "error",
+                "message": _public_mistral_error_message(exc, 500),
+                "status_code": 500,
+            }
         finally:
             if circuit_probe_claimed:
                 if client_disconnected and saw_upstream_chunk and not stream_failed:

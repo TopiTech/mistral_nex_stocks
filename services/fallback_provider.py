@@ -848,8 +848,22 @@ def _extract_yahoo_jp_price(soup, raw_text):
                 js_data = json.loads(next_script.string)
                 # Search for price inside props
                 price_val = _nested_dict(js_data, "props", "pageProps", "priceData").get("price")
-                if price_val:
-                    return str(price_val)
+                if isinstance(price_val, dict):
+                    for sub_key in ("value", "raw", "fmt"):
+                        candidate = price_val.get(sub_key)
+                        if candidate is not None and not is_bool_like(candidate):
+                            price_val = candidate
+                            break
+                    else:
+                        price_val = None
+                if (
+                    price_val is not None
+                    and not is_bool_like(price_val)
+                    and isinstance(price_val, (int, float, str))
+                ):
+                    price_str = str(price_val).strip()
+                    if price_str and re.search(r"\d", price_str):
+                        return price_str
             except (json.JSONDecodeError, TypeError, AttributeError):
                 pass
 

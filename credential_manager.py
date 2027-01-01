@@ -356,13 +356,16 @@ def save_api_credentials(
             )
         previous_cfg = copy.deepcopy(cfg)
         saved_config = False
-        # R17-07: os.environ is mutated AFTER save_config() commits. Snapshot
-        # the env values it is about to touch so a failure mid-loop can be
-        # rolled back together with the secret storage and config.json,
-        # instead of leaving config new / environ or secret storage old.
-        _snapshot_env = {
-            env: os.environ.get(env) for env in _ENV_VAR_BY_KEY.values()
-        }
+        from mistral_compat import _SDK_AGENT_ENV_LOCK
+
+        with _SDK_AGENT_ENV_LOCK:
+            # R17-07: os.environ is mutated AFTER save_config() commits. Snapshot
+            # the env values it is about to touch so a failure mid-loop can be
+            # rolled back together with the secret storage and config.json,
+            # instead of leaving config new / environ or secret storage old.
+            _snapshot_env = {
+                env: os.environ.get(env) for env in _ENV_VAR_BY_KEY.values()
+            }
         previous_keyring_values, previous_ephemeral_values = crypto_utils.snapshot_secret_storage(
             requested,
             keyring_available=_keyring_available(),
@@ -414,8 +417,9 @@ def save_api_credentials(
                 cfg["preview_mode"] = False
             config_store.save_config(cfg)
             saved_config = True
-            for k, value in requested.items():
-                os.environ[_ENV_VAR_BY_KEY[k]] = value
+            with _SDK_AGENT_ENV_LOCK:
+                for k, value in requested.items():
+                    os.environ[_ENV_VAR_BY_KEY[k]] = value
         except Exception:
             # Roll back config.json, secret storage, and os.environ together.
             if saved_config:
@@ -431,11 +435,12 @@ def save_api_credentials(
                         type(rb_exc).__name__,
                     )
             _restore_secret_storage(previous_keyring_values, previous_ephemeral_values)
-            for _ev, _prev in _snapshot_env.items():
-                if _prev is None:
-                    os.environ.pop(_ev, None)
-                else:
-                    os.environ[_ev] = _prev
+            with _SDK_AGENT_ENV_LOCK:
+                for _ev, _prev in _snapshot_env.items():
+                    if _prev is None:
+                        os.environ.pop(_ev, None)
+                    else:
+                        os.environ[_ev] = _prev
             raise
 
 
@@ -582,13 +587,16 @@ def clear_api_credentials() -> list[str]:
         # already cleared, the rewrite below would save an identical config.
         # The env overrides are still dropped (in-memory only, cannot fail),
         # then the expensive config write and keyring deletions are skipped.
+        from mistral_compat import _SDK_AGENT_ENV_LOCK
+
         if (
             cleared_cfg == cfg
             and not any(value is not None for value in previous_keyring_values.values())
             and _ephemeral_state_is_cleared(previous_ephemeral_values, previous_ephemeral_key)
         ):
-            for env_name in _CREDENTIAL_CLEAR_ENV_NAMES:
-                os.environ.pop(env_name, None)
+            with _SDK_AGENT_ENV_LOCK:
+                for env_name in _CREDENTIAL_CLEAR_ENV_NAMES:
+                    os.environ.pop(env_name, None)
             crypto_utils.clear_ephemeral_credentials(exclude={_EPHEMERAL_MASTER_KEY_NAME})
             return []
 
@@ -630,24 +638,25 @@ def clear_api_credentials() -> list[str]:
             return failed_keys
 
         _clear_env_names = _CREDENTIAL_CLEAR_ENV_NAMES
-        _snapshot_env = {env_name: os.environ.get(env_name) for env_name in _clear_env_names}
-        try:
-            crypto_utils.clear_ephemeral_credentials(exclude={_EPHEMERAL_MASTER_KEY_NAME})
-            for env_name in _clear_env_names:
-                os.environ.pop(env_name, None)
-        except Exception:
-            for env_name, prev_val in _snapshot_env.items():
-                if prev_val is None:
+        with _SDK_AGENT_ENV_LOCK:
+            _snapshot_env = {env_name: os.environ.get(env_name) for env_name in _clear_env_names}
+            try:
+                crypto_utils.clear_ephemeral_credentials(exclude={_EPHEMERAL_MASTER_KEY_NAME})
+                for env_name in _clear_env_names:
                     os.environ.pop(env_name, None)
-                else:
-                    os.environ[env_name] = prev_val
-            _restore_cleared_credentials(
-                previous_keyring_values,
-                previous_ephemeral_values,
-                previous_ephemeral_key,
-                previous_config,
-            )
-            raise
+            except Exception:
+                for env_name, prev_val in _snapshot_env.items():
+                    if prev_val is None:
+                        os.environ.pop(env_name, None)
+                    else:
+                        os.environ[env_name] = prev_val
+                _restore_cleared_credentials(
+                    previous_keyring_values,
+                    previous_ephemeral_values,
+                    previous_ephemeral_key,
+                    previous_config,
+                )
+                raise
 
         return []
 

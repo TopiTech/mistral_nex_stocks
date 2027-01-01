@@ -40,6 +40,10 @@ logger = logging.getLogger(__name__)
 
 _WATCHLIST_MARKET_LABELS = {"us": "米国", "jp": "日本", "idx": "インデックス/ETF"}
 
+# Upper bound on digits accepted for Last-Event-ID (sequence ids are masked to
+# 32 bits; allow headroom without inviting huge-int parsing).
+_MAX_LAST_EVENT_ID_DIGITS = 20
+
 
 @runtime_checkable
 class _TolistProducer(Protocol):
@@ -241,10 +245,18 @@ def _parse_last_event_id() -> int:
     ):
         if not raw:
             continue
-        try:
-            value = int(raw.strip())
-        except (TypeError, ValueError):
+        stripped = raw.strip()
+        # Accept only a bounded ASCII decimal. Python's int() also parses
+        # underscores, a leading sign and non-ASCII decimal digits, which are
+        # not valid SSE event ids and would alias unrelated sequences.
+        if (
+            not stripped
+            or len(stripped) > _MAX_LAST_EVENT_ID_DIGITS
+            or not stripped.isascii()
+            or not stripped.isdigit()
+        ):
             continue
+        value = int(stripped)
         if value >= 0:
             return value
     return 0

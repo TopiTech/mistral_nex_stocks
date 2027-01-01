@@ -6,7 +6,7 @@
 
 import ts from "typescript";
 
-function collectFunctionMatches(node, name, sourceFile, matches) {
+function collectFunctionMatches(node, name, matches) {
   if (ts.isFunctionDeclaration(node) && node.name && node.name.text === name) {
     matches.push({ kind: "declaration", node });
   } else if (ts.isVariableStatement(node)) {
@@ -23,7 +23,7 @@ function collectFunctionMatches(node, name, sourceFile, matches) {
     }
   }
   ts.forEachChild(node, (child) =>
-    collectFunctionMatches(child, name, sourceFile, matches),
+    collectFunctionMatches(child, name, matches),
   );
 }
 
@@ -36,7 +36,7 @@ export function extractFunction(source, name, sourcePath, options = {}) {
     ts.ScriptKind.JS,
   );
   const matches = [];
-  collectFunctionMatches(sourceFile, name, sourceFile, matches);
+  collectFunctionMatches(sourceFile, name, matches);
 
   if (matches.length === 0) {
     throw new Error(`${sourcePath} no longer defines ${name}()`);
@@ -53,11 +53,19 @@ export function extractFunction(source, name, sourcePath, options = {}) {
       const start = fn.getStart(sourceFile);
       sliceStart = source.lastIndexOf("\n", start) + 1;
     } else {
+      // Keep the `async` modifier attached to the extracted declaration:
+      // slicing from the `function` keyword alone would emit `function f() {
+      // await ... }`, an invalid script and a silent semantic change for the
+      // vm.runInNewContext evaluators that consume this helper.
       const fnKeyword = fn
         .getChildren(sourceFile)
         .find((child) => child.kind === ts.SyntaxKind.FunctionKeyword);
-      sliceStart = fnKeyword
-        ? fnKeyword.getStart(sourceFile)
+      const asyncKeyword = fn.modifiers?.find(
+        (modifier) => modifier.kind === ts.SyntaxKind.AsyncKeyword,
+      );
+      const startToken = asyncKeyword ?? fnKeyword;
+      sliceStart = startToken
+        ? startToken.getStart(sourceFile)
         : fn.getStart(sourceFile);
     }
     return source.slice(sliceStart, fn.end);

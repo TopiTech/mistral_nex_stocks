@@ -33,13 +33,19 @@ This project is a local-first stock dashboard built with Flask. It combines mark
 - [app.py](app.py) - Flask アプリの生成、セキュリティ初期化、ブループリント登録、bootstrap / App factory, security setup, blueprint registration, and runtime bootstrap.
 - [app_bg.py](app_bg.py) - バックグラウンド同期、SSE 補完、yfinance 収集 / Background sync, SSE supplementation, and yfinance collection.
 - [app_state.py](app_state.py) - アプリ全体の状態管理 / Shared application state.
+- [app_factory/](app_factory) - Flask アプリファクトリ、起動ブートストラップ、リクエストフック / App factory, bootstrap, and request hooks.
+- [bg/](bg) - バックグラウンド同期・SSE 補間・リーダー選出（[bg/sync/](bg/sync) に同期スケジューラとバッチ取得）/ Background sync, SSE interpolation, leader election, and the sync scheduler.
+- [config/](config) - 設定ファイルの読み書きと破損復旧 / Config file I/O and corruption recovery.
+- [schemas/](schemas) - リクエスト/レスポンスのスキーマ定義 / Request/response schemas.
 - [routes/](routes) - ページ表示と API ルート / Page handlers and API blueprints.
 - [services/](services) - AI、検索、株価、ニュース、リアルタイムエンジン / AI, search, stock, news, and realtime services.
 - [utils/](utils) - 検証、正規化、キャッシュ、ネットワーク、保存ユーティリティ / Validation, normalization, caching, networking, and storage helpers.
 - [static/](static) - CSS / JavaScript / 静的ファイル / Stylesheets, scripts, and static assets.
 - [templates/](templates) - Jinja2 テンプレート / Jinja2 templates.
+- [scripts/](scripts) - フロントエンド契約検証スクリプトとテスト棚卸しツール / Frontend contract verification scripts and the test inventory tool.
 - [chrome_extension/](chrome_extension) - ブラウザ拡張 / Browser extension.
 - [native_host/](native_host) - Windows native messaging host / Windows native messaging host.
+- [docs/](docs) - アーキテクチャ文書 / Architecture documentation.
 - [tests/](tests) - pytest ベースのテスト / Pytest-based tests.
 
 ## 画面と API / Screens and APIs
@@ -57,9 +63,11 @@ This project is a local-first stock dashboard built with Flask. It combines mark
 
 - `routes/api_system.py`
   - `/api/credentials`
+  - `/api/credentials/verify`
   - `/api/health`
   - `/api/cache-stats`
   - `/api/metrics`
+  - `/api/system/ai-usage`
   - `GET /api/csrf-token`
   - `/api/csp-report`
   - `/api/shutdown`
@@ -94,6 +102,7 @@ This project is a local-first stock dashboard built with Flask. It combines mark
   - `/api/chat`
   - `/api/news`
   - `/api/analyze-v2`
+  - `/api/analyze-chart-image`
   - `/api/ai-technical-lines`
 
 ## セットアップ / Setup
@@ -125,9 +134,9 @@ This project is a local-first stock dashboard built with Flask. It combines mark
 - `uv run --locked --group test pytest -q` - Python テスト / Python test suite.
 - `uv export --locked --no-hashes --no-dev -o requirements-locked.txt` - `uv.lock` から pip 互換の本番依存固定ファイルを再生成 / Regenerate the pip-compatible production requirements export from `uv.lock`.
 - `npm run typecheck` - TypeScript 型チェック / TypeScript type checking.
-- `npm run verify-generated` - 生成成果物検証(静的生成 `api_client.js` が `api_client.ts` と同期しているか) / Verify generated frontend artifact is in sync.
-- `npm run lint` - JavaScript / 拡張機能の lint / JavaScript and extension linting.
-- `npm run build` - 型チェック、compile、verify-generated、lint、Prettier 検証 / Typecheck, compile, verify-generated, lint, and Prettier checks.
+- `npm run verify-generated` - 生成成果物検証(静的生成 `api_client.js` と `api_client.ts` の同期確認に加え、UI 契約検証スクリプト 5 本を実行) / Verify the generated frontend artifact and run the UI contract verification scripts.
+- `npm run lint` - JavaScript / 拡張機能 / scripts の lint / JavaScript, extension, and script linting.
+- `npm run build` - 型チェック、verify-generated、compile、lint、Prettier 検証 / Typecheck, verify-generated, compile, lint, and Prettier checks.
 - `npm audit --audit-level=high` - npm 依存関係の脆弱性監査(High以上で失敗。CI `Audit npm dependencies` と同等) / Audit npm dependencies (fails on high or above, same as CI).
 
 ## 重要な設定項目 / Important Configuration
@@ -171,12 +180,19 @@ This project is a local-first stock dashboard built with Flask. It combines mark
 | `MNS_SCRAPER_REQUEST_STAGGER_SEC`                                                                                                 | `0.1`                    | スクレイパー並列時の送信間隔 / Stagger delay between scraper submissions.                                                                                                                                                                                                                                       |
 | `MNS_SIMULATE_FLUCTUATION`                                                                                                        | `1`                      | mode1 補完 SSE の擬似変動を有効化するか / Enable artificial noise in complementary SSE.                                                                                                                                                                                                                         |
 | `MNS_MAX_SSE_LISTENERS`                                                                                                           | `64`                     | プロセス全体での SSE リスナー最大接続数。Gunicorn のスレッド数はこの値に通常リクエスト用6枠を加えた値になります / Process-wide maximum active SSE listeners. Gunicorn derives its thread count as this value plus six normal-request slots.                                                                     |
+| `MNS_GUNICORN_THREADS`                                                                                                            | `MNS_MAX_SSE_LISTENERS + 6` | Gunicorn gthread のスレッド数上書き。`MNS_MAX_SSE_LISTENERS + 6` 未満は起動時に FATAL / Override for the Gunicorn gthread pool; values below `MNS_MAX_SSE_LISTENERS + 6` fail startup.                                                                                                                         |
+| `MNS_WORKER_VALIDATION`                                                                                                           | `1`                      | 単一ワーカー強制ガード。`0`/`false`/`no`/`off` で無効化（非推奨）/ Fail-closed single-worker guard; `0`/`false`/`no`/`off` disables it (not recommended).                                                                                                                                       |
 | `MNS_SSE_EVENT_LOG_MAX`                                                                                                           | `500`                    | SSE リプレイバッファの最大イベント数 / Max SSE replay-buffer events.                                                                                                                                                                                                                                            |
 | `MNS_SSE_MODE2_FULL_SNAPSHOT_INTERVAL_SEC`                                                                                        | `5.0`                    | モード2 の定期フルスナップショット間隔（秒）/ Mode-2 periodic full snapshot interval (sec).                                                                                                                                                                                                                     |
 | `MNS_NEGATIVE_CACHE_TTL`                                                                                                          | `90`                     | 失敗キャッシュ TTL / Negative cache TTL.                                                                                                                                                                                                                                                                        |
 | `MNS_DEFAULT_USDJPY`                                                                                                              | `150.00`                 | 実勢レート取得失敗時の USD/JPY 評価レートのフォールバック / Fallback USD/JPY rate when a live quote is unavailable.                                                                                                                                                                                                              |
 | `MNS_PROXY_FIX_X_FOR`                                                                                                             | `1`                      | ProxyFix が信頼する `X-Forwarded-For` ホップ数。`MNS_ALLOW_REMOTE_API=1` 時は `>=1` 必須(0以下は起動時 FATAL)/ Number of trusted proxy hops for ProxyFix. Must be >=1 when remote mode is enabled (0 triggers fatal startup error).                                                                             |
 | `MNS_DATA_DIR` / `MNS_APP_DATA_DIR`                                                                                               | _(platform default)_     | ランタイムデータディレクトリの上書き / Override runtime data directory (config, user_stocks, chat_history).                                                                                                                                                                                                     |
+| `MNS_LOG_DIR`                                                                                                                     | _(platform default)_     | ログディレクトリの上書き / Override the log directory.                                                                                                                                                                                                                                                           |
+| `BACKEND_LOG_LEVEL`                                                                                                               | `INFO`                   | バックエンドのログレベル。不正値は INFO へフォールバック / Backend log level; invalid values fall back to INFO.                                                                                                                                                                                                  |
+| `LOG_FORMAT`                                                                                                                      | `auto`                   | `json` または `text`。未設定時は TTY で `text`、非 TTY で `json` / `json` or `text`; defaults to `text` on a TTY and `json` otherwise.                                                                                                                                                           |
+| `MNS_KEYRING_SERVICE`                                                                                                             | `mistral_nex_stocks`     | OS keyring のサービス名 / Service name used in the OS keyring.                                                                                                                                                                                                                                                  |
+| `MNS_ALLOW_UNLOCKED`                                                                                                              | `0`                      | `run_app.sh` / `run_app.bat` が `uv` 不在時に lockfile 非強制の Python へフォールバックする明示許可（真値は共通の 1/true/yes/on）/ Explicit opt-in for the launchers to fall back to an unlocked Python when `uv` is absent.                                                                                     |
 | `NATIVE_HOST_MAX_MESSAGE_BYTES`                                                                                                   | `1048576`                | native host のメッセージ上限 / Native host message size limit.                                                                                                                                                                                                                                                  |
 | `NATIVE_HOST_MAX_DRAIN_BYTES`                                                                                                     | `2097152`                | native host のドレイン上限 / Native host drain buffer limit.                                                                                                                                                                                                                                                    |
 | `NATIVE_HOST_RATE_LIMIT_MAX`                                                                                                      | `10`                     | native host のレート制限回数 / Native host rate limit count.                                                                                                                                                                                                                                                    |
@@ -195,7 +211,7 @@ This project is a local-first stock dashboard built with Flask. It combines mark
 
 ## 実行の補足 / Deployment Notes
 
-- 開発時は `uv run --locked python app.py` で起動できます。`run_app.sh` も `uv` が利用できる場合は常に同じ locked 環境を通して起動します。`uv` がない場合は `uv sync --locked` を先に実行してください。 / For development, run `uv run --locked python app.py`. `run_app.sh` also always starts through the same locked environment when `uv` is available. If `uv` is unavailable, run `uv sync --locked` first.
+- 開発時は `uv run --locked python app.py` で起動できます。`run_app.sh` も `uv` が利用できる場合は常に同じ locked 環境を通して起動します。`uv` がない場合は `uv sync --locked` を先に実行してください。lockfile 非強制のフォールバックは `MNS_ALLOW_UNLOCKED=1`（`on`/`true`/`yes` も可）を明示した場合のみ有効です。 / For development, run `uv run --locked python app.py`. `run_app.sh` also always starts through the same locked environment when `uv` is available. If `uv` is unavailable, run `uv sync --locked` first; the unlocked fallback requires an explicit `MNS_ALLOW_UNLOCKED=1` (also `true`/`yes`/`on`).
 - 配布や運用で WSGI を使う場合、Gunicorn は必ず `gunicorn -c gunicorn.conf.py wsgi:app` で起動してください。この設定は `MNS_MAX_SSE_LISTENERS + 6` の gthread を確保します。本アプリはインメモリ状態依存のため、**単一ワーカープロセス（`workers=1` / `WEB_CONCURRENCY=1`）での起動が必須**です。uWSGI を使う場合も `uwsgi --processes 1 --enable-threads --module wsgi:app` とし、追加プロセスを動的に作る `cheaper` モードは使用できません。 / For WSGI deployment, start Gunicorn only with `gunicorn -c gunicorn.conf.py wsgi:app`; the configuration reserves `MNS_MAX_SSE_LISTENERS + 6` gthreads. Due to in-memory state dependencies, **a single worker process (`workers=1` / `WEB_CONCURRENCY=1`) is strictly required**. With uWSGI, use `uwsgi --processes 1 --enable-threads --module wsgi:app`; dynamic `cheaper` mode is unsupported because it can create more processes.
 - Gunicorn に `--preload` を指定しないでください(設定ファイルでも `preload = False` のままにしてください)。`--preload` では `wsgi.py` の import 時にマスタープロセスでブートストラップ(バックグラウンドスレッド起動・シグナルハンドラ登録)が走りますが、スレッドは fork 後のワーカーに引き継がれず、株価同期などのバックグラウンドループが動作しなくなります。シグナルハンドラの上書きも発生します。 / Do not run Gunicorn with `--preload` (keep `preload = False` in the config). With `--preload`, `wsgi.py`'s import-time bootstrap (background threads, signal handlers) runs in the master process; threads do not survive the fork, so background loops such as stock sync would never run in the worker, and signal handlers get overwritten.
 - Chrome / Edge 拡張を使う場合は [chrome_extension/](chrome_extension) を読み込み、native host は [native_host/](native_host) のインストーラを使います。 / For the browser extension, load [chrome_extension/](chrome_extension) and install the native host from [native_host/](native_host).

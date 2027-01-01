@@ -72,7 +72,7 @@ graph TB
 
 1. `app.py` で Flask アプリを生成し、セキュリティ、ログ、リクエストフック、ブループリントを登録します。
 2. ページ表示は `routes/pages.py` が担当し、テンプレートに安全な設定値とデフォルト銘柄を注入します。
-3. API リクエストは `routes/api_system.py`、`routes/api_stocks.py`、`routes/api_analysis.py` に分岐します。
+3. API リクエストは `routes/api_system.py`、`routes/api_stocks.py`、`routes/api_analysis.py` に分岐します（実装本体はそれぞれ `routes/system/`、`routes/stocks/`、`routes/api_analysis.py`）。
 4. 重い取得処理は `services/` に委譲され、キャッシュと状態は `app_state.py` と `app_bg.py` が調停します。
 5. フロントエンドは通常の HTTP に加えて `/api/stocks/stream` から SSE を購読します。
 
@@ -81,9 +81,9 @@ graph TB
 | Group             | Main Responsibilities                                                                                                                                             |
 | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `pages_bp`        | 設定、メイン、ヒートマップ、スクリーナー、実験的観測所（Orbit）の HTML 配信                                                                                       |
-| `api_system_bp`   | credentials、health、cache stats、metrics、GET csrf-token、CSP report、shutdown                                                                                   |
+| `api_system_bp`   | credentials、credentials/verify、health、cache stats、metrics、system/ai-usage、GET csrf-token、CSP report、shutdown                                               |
 | `api_stocks_bp`   | 銘柄一覧、検索、詳細、履歴、ヒートマップ、ポートフォリオ、SSE stream/ticket、AIポートフォリオ(GET /、POST /generate /rebalance /save /copy-to-my、DELETE /custom) |
-| `api_analysis_bp` | trending、chat、news、analyze-v2、ai-technical-lines                                                                                                              |
+| `api_analysis_bp` | trending、chat、news、analyze-v2、analyze-chart-image、ai-technical-lines                                                                                           |
 
 ## Realtime Data Path
 
@@ -111,7 +111,8 @@ sequenceDiagram
 | `static/js/index_main.js`          | メインダッシュボード初期化                      |
 | `static/js/realtime_client.js`     | リアルタイム更新描画(SSE購読は api.js に一元化) |
 | `static/js/tradingview_manager.js` | TradingView 系 UI 連携                          |
-| `static/js/api_client.js`          | SSE 接続クライアント（REST は apiFetch/csrfFetch） |
+| `static/js/api_client.ts`          | `static/js/api_client.js` の生成元（SSE 再接続ガードを含む） |
+| `static/js/api_client.js`          | SSE 接続クライアント（REST は apiFetch/csrfFetch。`npm run compile` で生成） |
 | `static/js/api.js`                 | SSE 接続・共通 fetch ラッパ                     |
 | `static/js/utils.js`               | 共通ユーティリティ・CSRF・検証                  |
 | `static/js/ui.js`                  | カード描画・モーダル・ポートフォリオ UI         |
@@ -123,6 +124,7 @@ sequenceDiagram
 | `static/js/screener.js`            | スクリーナー画面                                |
 | `static/js/heatmap.js`             | ヒートマップ画面                                |
 | `static/js/config_init.js`         | 起動時設定初期化                                |
+| `static/js/experimental/*.js`      | Market Observatory（`/experimental/orbit`）の状態・描画・入力コントローラ |
 
 ## Security Model
 

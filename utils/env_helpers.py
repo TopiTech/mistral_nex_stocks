@@ -7,8 +7,17 @@ with defaults and bounds.
 import logging
 import math
 import os
+import re
 
 logger = logging.getLogger(__name__)
+
+# Strict ASCII spellings accepted for numeric environment variables. Python's
+# int()/float() also accept underscore separators ("1_0" -> 10), non-ASCII
+# digits ("５" -> 5) and, for floats, words like "infinity"; those spellings
+# are almost always operator typos and would be silently reinterpreted
+# (then clamped), so they fall back to the default with a warning instead.
+_ASCII_INT_RE = re.compile(r"[+-]?[0-9]+")
+_ASCII_FLOAT_RE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -31,15 +40,19 @@ def _env_int(
     min_value: int | None = None,
     max_value: int | None = None,
 ) -> int:
-    """Read an integer environment variable with bounds and safe fallback."""
+    """Read an integer environment variable with bounds and safe fallback.
+
+    Unset and blank (whitespace-only) values yield *default* silently; a value
+    that is not a strict ASCII integer yields *default* with a warning.
+    """
     raw = os.environ.get(name, "")
-    if raw == "":
+    stripped = raw.strip()
+    if not stripped:
         return default
-    try:
-        value = int(raw.strip())
-    except (TypeError, ValueError):
+    if not _ASCII_INT_RE.fullmatch(stripped):
         logger.warning("Invalid integer env %s=%r; using default %s", name, raw, default)
         return default
+    value = int(stripped)
     if min_value is not None:
         value = max(min_value, value)
     if max_value is not None:
@@ -53,15 +66,20 @@ def _env_float(
     min_value: float | None = None,
     max_value: float | None = None,
 ) -> float:
-    """Read a float environment variable with bounds and safe fallback."""
+    """Read a float environment variable with bounds and safe fallback.
+
+    Unset and blank (whitespace-only) values yield *default* silently; a value
+    that is not a strict ASCII decimal literal (or that overflows to a
+    non-finite float) yields *default* with a warning.
+    """
     raw = os.environ.get(name, "")
-    if raw == "":
+    stripped = raw.strip()
+    if not stripped:
         return default
-    try:
-        value = float(raw.strip())
-    except (TypeError, ValueError):
+    if not _ASCII_FLOAT_RE.fullmatch(stripped):
         logger.warning("Invalid float env %s=%r; using default %s", name, raw, default)
         return default
+    value = float(stripped)
     if not math.isfinite(value):
         logger.warning("Invalid finite float env %s=%r; using default %s", name, raw, default)
         return default

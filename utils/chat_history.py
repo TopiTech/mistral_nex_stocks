@@ -258,12 +258,16 @@ def _run_migration(conn: sqlite3.Connection) -> None:
             )
             """
         )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_messages_session ON chat_messages(session_id, id)"
-        )
         if current_version < 1:
             version_needs_write = True
         current_version = max(current_version, 1)
+    # The session lookup index is part of the schema contract. Recreate it on
+    # every init (idempotent) so a database whose index was dropped/lost or
+    # partially initialized cannot silently turn every transcript read into a
+    # full table scan just because the tables themselves already exist.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_session ON chat_messages(session_id, id)"
+    )
     # v2: add metadata columns for better observability. Check PRAGMA
     # table_info instead of swallowing every OperationalError: a transient
     # "database is locked"/"disk full" must not advance user_version and
@@ -1020,6 +1024,34 @@ class SQLiteChatHistoryStore:
             )
 
     @staticmethod
+    def _normalize_stored_role(role: Any) -> str:
+        """Normalize a stored role to the read-path contract (str, default "user").
+
+        Legacy v1 rows allow NULL/blank roles. ``_read_messages_checked``
+        surfaces those as "user"; trailing-row comparisons must apply the same
+        normalization or dedup/rollback checks disagree with what was read.
+        """
+        return role if isinstance(role, str) and role.strip() else "user"
+
+    @staticmethod
+    def _is_queryable_session_id(key: object) -> bool:
+        """Return False for str keys SQLite can never bind or store.
+
+        Python's sqlite3 binds str parameters as strict UTF-8, so a lone
+        surrogate raises UnicodeEncodeError before the query runs. Such a key
+        can never match a stored row (TEXT values cannot contain lone
+        surrogates either), so read-only dict-like probes must treat it as
+        absent instead of letting the codec error escape.
+        """
+        if not isinstance(key, str):
+            return True
+        try:
+            key.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
+        return True
+
+    @staticmethod
     def _validate_session_id(session_id: object) -> None:
         """Validate a chat session id at the storage write boundary.
 
@@ -1027,11 +1059,17 @@ class SQLiteChatHistoryStore:
         column, but every query filters with ``session_id = ?`` which never
         matches NULL: a NULL key would persist rows that can never be read or
         deleted through the store. Reject non-string / blank ids up front.
+        Lone surrogates are rejected like roles because the id is bound as
+        plaintext SQL TEXT and Python's sqlite3 encodes str as strict UTF-8.
         """
         if not isinstance(session_id, str):
             raise TypeError(f"chat session id must be a str, got {type(session_id).__name__}")
         if not session_id.strip():
             raise ValueError("chat session id must be a non-empty string")
+        try:
+            session_id.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("chat session id must be valid UTF-8 text") from exc
 
     def _read_messages_checked(
         self, cursor: sqlite3.Cursor, key: str
@@ -1069,7 +1107,7 @@ class SQLiteChatHistoryStore:
             # storage contract (str role / str content) so the transcript can
             # be returned to callers and rewritten by the next record_turn();
             # an unknown role falls back to "user" and NULL content to "".
-            role_text = role if isinstance(role, str) and role.strip() else "user"
+            role_text = self._normalize_stored_role(role)
             stored_text = stored if isinstance(stored, str) else ""
             content = _decrypt_content(stored_text, fernet)
             # ``_encrypt_content`` never prefixes empty content, so an empty
@@ -1330,8 +1368,11 @@ class SQLiteChatHistoryStore:
                 cursor.execute("SELECT 1 FROM chat_sessions WHERE session_id = ?", (session_id,))
                 if cursor.fetchone() is None:
                     return False
-            elif last[0] == message.get("role") and _decrypted_equals(
-                last[1], message.get("content"), _get_fernet_safe(), normalize=norm
+            elif (
+                self._normalize_stored_role(last[0]) == message.get("role")
+                and _decrypted_equals(
+                    last[1], message.get("content"), _get_fernet_safe(), normalize=norm
+                )
             ):
                 return False
             self._append_message_row(cursor, session_id, message)
@@ -1362,7 +1403,10 @@ class SQLiteChatHistoryStore:
             if last is None:
                 return False
             last_id, last_role, last_content = last
-            if last_role == "user" and _decrypted_equals(last_content, content):
+            if (
+                self._normalize_stored_role(last_role) == "user"
+                and _decrypted_equals(last_content, content)
+            ):
                 cursor.execute("DELETE FROM chat_messages WHERE id = ?", (last_id,))
                 self._refresh_message_count(cursor, session_id)
                 return True
@@ -1379,6 +1423,9 @@ class SQLiteChatHistoryStore:
     # ------------------------------------------------------------------
 
     def __contains__(self, key: str) -> bool:
+        if not self._is_queryable_session_id(key):
+            return False
+
         def _check(conn, cursor):
             cursor.execute("SELECT 1 FROM chat_sessions WHERE session_id = ?", (key,))
             return cursor.fetchone() is not None
@@ -1390,6 +1437,9 @@ class SQLiteChatHistoryStore:
             return False
 
     def __getitem__(self, key: str) -> list[dict[str, Any]]:
+        if not self._is_queryable_session_id(key):
+            raise KeyError(key)
+
         def _get(conn, cursor):
             return self._read_messages(cursor, key)
 

@@ -31,6 +31,21 @@ function resolveCardChartParams(wrapper) {
   };
 }
 
+/**
+ * Escape a value for use inside a quoted CSS attribute selector.
+ * Older browsers / embedded WebViews ship no CSS.escape, so fall back to a
+ * conservative backslash escape instead of throwing a ReferenceError.
+ * @param {string} value
+ * @returns {string}
+ */
+function escapeCssSelectorValue(value) {
+  const text = String(value ?? "");
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+    return CSS.escape(text);
+  }
+  return text.replace(/[^a-zA-Z0-9_-]/g, (ch) => `\\${ch}`);
+}
+
 let cardIntersectionObserver = null;
 
 function _createCardIntersectionObserver() {
@@ -2340,6 +2355,7 @@ function drawPortfolioSummaryChart(holdings) {
   }
 
   if (!ctx) return;
+  if (typeof Chart === "undefined") return;
   pfSummaryChartInstance = new Chart(ctx, {
     type: "line",
     data: {
@@ -2640,6 +2656,7 @@ function drawSectorPieChart(holdings, usdJpyRate, chartAnimationControl) {
   }
 
   if (!ctx) return;
+  if (typeof Chart === "undefined") return;
   pfSectorChartInstance = new Chart(ctx, {
     type: "doughnut",
     data: {
@@ -2878,19 +2895,20 @@ function setBulkAnalyzeStatus(message = "", type = "", structuredData = null) {
         const stockKey =
           item.stockKey ||
           (item.market ? makeStockKey(item.market, item.symbol) : null);
-        // O(1) レジストリLookupを優先し、DOMフォールバックでは CSS.escape で
-        // セレクタ注入(引用符を含むシンボルでの SyntaxError)を防ぐ。
+        // O(1) レジストリLookupを優先し、DOMフォールバックでは
+        // escapeCssSelectorValue でセレクタ注入(引用符を含むシンボルでの
+        // SyntaxError)を防ぐ。CSS.escape 非搭載環境でも例外にしない。
         const matchingWrapper =
           (stockKey
             ? wrapperRegistryMap.get(stockKey)?.values().next().value
             : null) ||
           (stockKey
             ? document.querySelector(
-                `.stock-wrapper[data-stock-key="${CSS.escape(stockKey)}"]`,
+                `.stock-wrapper[data-stock-key="${escapeCssSelectorValue(stockKey)}"]`,
               )
             : null) ||
           document.querySelector(
-            `.stock-wrapper[data-symbol="${CSS.escape(item.symbol || "")}"]`,
+            `.stock-wrapper[data-symbol="${escapeCssSelectorValue(item.symbol || "")}"]`,
           );
         const stockData = matchingWrapper?.__stockData ||
           (stockKey ? getStockByKey(stockKey) : null) || {

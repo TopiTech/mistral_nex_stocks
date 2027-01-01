@@ -198,16 +198,26 @@ def build_markdown(buckets: dict[str, list[tuple[str, int]]]) -> str:
 
 
 def replace_block(readme_text: str, block: str) -> str:
-    """README のマーカー間を *block* で置き換える。"""
-    start = readme_text.index(START_MARKER) + len(START_MARKER)
-    end = readme_text.index(END_MARKER)
-    return f"{readme_text[:start]}\n{block}\n{readme_text[end:]}"
+    """README のマーカー間を *block* で置き換える。
+
+    マーカーが無い・END が START より前にある場合は、壊れた位置でスライスして
+    重複や欠落を生む前に明示的な ValueError を返す。
+    """
+    start_index = readme_text.find(START_MARKER)
+    if start_index == -1:
+        raise ValueError(f"START マーカーが見つかりません: {START_MARKER}")
+    end_index = readme_text.find(END_MARKER, start_index + len(START_MARKER))
+    if end_index == -1:
+        raise ValueError(f"END マーカーが見つかりません（START より後）: {END_MARKER}")
+    start = start_index + len(START_MARKER)
+    return f"{readme_text[:start]}\n{block}\n{readme_text[end_index:]}"
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--update", action="store_true", help="tests/README.md を更新する")
-    parser.add_argument("--check", action="store_true", help="台帳が最新か検証する")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--update", action="store_true", help="tests/README.md を更新する")
+    mode.add_argument("--check", action="store_true", help="台帳が最新か検証する")
     args = parser.parse_args(argv)
 
     block = build_markdown(collect())
@@ -226,10 +236,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.update:
         current = README.read_text(encoding="utf-8")
+        try:
+            updated = replace_block(current, block)
+        except ValueError as exc:
+            print(f"tests/README.md を更新できません: {exc}", file=sys.stderr)
+            return 1
         # newline="\n" keeps the file LF on Windows too: Path.write_text defaults
         # to os.linesep and would rewrite every line of tests/README.md as CRLF,
         # violating .gitattributes (*.md text eol=lf) on every --update run.
-        README.write_text(replace_block(current, block), encoding="utf-8", newline="\n")
+        README.write_text(updated, encoding="utf-8", newline="\n")
         print("tests/README.md のテスト棚卸し台帳を更新しました。")
 
     print(block)

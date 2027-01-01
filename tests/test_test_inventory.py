@@ -10,6 +10,8 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -39,3 +41,28 @@ def test_inventory_classification_covers_every_test_file():
     classified = {name for files in buckets.values() for name, _ in files}
     on_disk = {p.name for p in (ROOT / "tests").glob("test_*.py")}
     assert classified == on_disk
+
+
+@pytest.mark.parametrize(
+    "readme_text",
+    [
+        "# no markers\n",
+        "<!-- TEST-INVENTORY:END -->\nold\n<!-- TEST-INVENTORY:START -->\n",
+    ],
+)
+def test_update_without_valid_markers_fails_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, readme_text: str
+) -> None:
+    module = _load_inventory_module()
+    readme = tmp_path / "README.md"
+    readme.write_text(readme_text, encoding="utf-8", newline="\n")
+    monkeypatch.setattr(module, "README", readme)
+    assert module.main(["--update"]) == 1
+    assert readme.read_text(encoding="utf-8") == readme_text
+
+
+def test_update_and_check_flags_are_mutually_exclusive() -> None:
+    module = _load_inventory_module()
+    with pytest.raises(SystemExit) as excinfo:
+        module.main(["--update", "--check"])
+    assert excinfo.value.code == 2

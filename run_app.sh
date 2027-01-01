@@ -6,8 +6,10 @@ if command -v uv >/dev/null 2>&1; then
     exec uv run --locked python app.py
 fi
 
-allow_unlocked="$(echo "${MNS_ALLOW_UNLOCKED:-}" | tr '[:upper:]' '[:lower:]')"
-if [ "$allow_unlocked" = "1" ] || [ "$allow_unlocked" = "true" ] || [ "$allow_unlocked" = "yes" ]; then
+# Same truthy spellings as the app's _env_bool: 1/true/yes/on, case-insensitive,
+# surrounding whitespace ignored.
+allow_unlocked="$(printf '%s' "${MNS_ALLOW_UNLOCKED:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+if [ "$allow_unlocked" = "1" ] || [ "$allow_unlocked" = "true" ] || [ "$allow_unlocked" = "yes" ] || [ "$allow_unlocked" = "on" ]; then
     echo "[run_app.sh] uv not found; falling back to system python (lockfile NOT enforced, MNS_ALLOW_UNLOCKED=1)"
     PYTHON_BIN=""
     if [ -x ".venv/bin/python" ]; then

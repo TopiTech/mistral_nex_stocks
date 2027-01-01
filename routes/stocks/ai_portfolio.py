@@ -64,6 +64,7 @@ from services.ai_portfolio_service import (
 )
 from services.ai_service import ProviderAPIError
 from utils.normalization import is_bool_like, normalize_symbol_for_market
+from utils.security_guards import register_no_store_hook
 from utils.stock_payload import (
     _default_stock_names,
     _get_stock_container,
@@ -77,6 +78,10 @@ from utils.text_utils import _parse_json_request
 logger = logging.getLogger(__name__)
 
 ai_portfolio_bp = Blueprint("ai_portfolio", __name__)
+
+# Saved/generated holdings are user-specific: never store them in a shared or
+# browser cache (covers GET /api/ai-portfolio and every sub-route).
+register_no_store_hook(ai_portfolio_bp)
 
 
 class FetchJob(TypedDict, total=False):

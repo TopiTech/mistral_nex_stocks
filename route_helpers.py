@@ -43,6 +43,7 @@ from schemas.ai_portfolio import (
     AIPortfolioSaveRequest,
 )
 from schemas.analysis import (
+    URL_SAFE_TOKEN_PATTERN,
     AIAnalyzeChartImageRequest,
     AIAnalyzeV2Request,
     AIChatRequest,
@@ -182,7 +183,7 @@ _RATE_LIMIT_MAX_REQUEST_TOKEN_LEN: int = _env_int(
 # before view validation, so it must apply the same shape before treating a
 # client-supplied token as a polling identity; otherwise a malformed token that
 # the endpoint later rejects can still register a per-token quota bypass.
-_REQUEST_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
+_REQUEST_TOKEN_RE = re.compile(URL_SAFE_TOKEN_PATTERN)
 # Max distinct per-token buckets per client IP / endpoint pair (random-token
 # flood mitigation). Once this budget is spent, new tokens count normally so
 # they cannot be used to poll-bypass the quota via distinct-token floods.
@@ -1513,9 +1514,10 @@ def _conversation_scope_error_from_validation(
     """Render the canonical conversation_scope error for the AI endpoints.
 
     Chat, analyze-v2 and the AI-portfolio endpoints all accept the same optional
-    scope token; resolve_conversation_scope only honours tokens up to 128 chars,
-    so the schemas bound the field and the adapters must report type/length
-    violations identically.
+    scope token; resolve_conversation_scope only honours tokens matching
+    URL_SAFE_TOKEN_PATTERN (16-128 URL-safe chars), so the schemas enforce the
+    same shape/bound and the adapters must report type/length/shape violations
+    identically.
     """
     errors = exc.errors()
     scope_errors = [
@@ -1527,6 +1529,16 @@ def _conversation_scope_error_from_validation(
         return None
     if any(candidate.get("type") == "string_too_long" for candidate in scope_errors):
         reason = "conversation_scope must be a string of at most 128 characters"
+    elif any(
+        candidate.get("type") == "string_pattern_mismatch" for candidate in scope_errors
+    ):
+        # The schema and resolve_conversation_scope share one token pattern:
+        # a shape that the resolver would silently discard is a typed 400 here
+        # instead of being accepted then ignored.
+        reason = (
+            "conversation_scope must be a string of 16-128 URL-safe characters "
+            "([A-Za-z0-9_-])"
+        )
     else:
         reason = "conversation_scope must be a string"
     return error_response(
@@ -2599,7 +2611,7 @@ def _extract_text_from_mistral_content(content: Any) -> str:
     return ""
 
 
-_CONVERSATION_SCOPE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
+_CONVERSATION_SCOPE_TOKEN_RE = re.compile(URL_SAFE_TOKEN_PATTERN)
 
 
 def resolve_conversation_scope(data: dict[str, Any] | None = None) -> str:

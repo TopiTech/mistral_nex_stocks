@@ -611,11 +611,22 @@ async function refreshCredentialState() {
       { cache: "no-store" },
       FAST_FETCH_TIMEOUT_MS,
     );
-    const data = await readJsonWithTimeout(
-      response,
-      FAST_FETCH_TIMEOUT_MS,
-    ).catch(() => ({}));
-    if (response.ok && data && data.ok !== false) {
+    // A failed/truncated body read is a transport failure, not "no API key".
+    // Defaulting to {} here made _hasAiAccess({}) return false, which cleared
+    // HAS_MISTRAL_API_KEY and sent the dashboard to /setup on a stalled reload.
+    let data = null;
+    try {
+      data = await readJsonWithTimeout(response, FAST_FETCH_TIMEOUT_MS);
+    } catch (_readErr) {
+      data = null;
+    }
+    if (
+      response.ok &&
+      data &&
+      typeof data === "object" &&
+      !Array.isArray(data) &&
+      data.ok !== false
+    ) {
       // Update credential flags from the backend response (not just static APP_CONFIG)
       HAS_MISTRAL_API_KEY = _hasAiAccess(data);
       HAS_LANGSEARCH_API_KEY = !!data.has_langsearch_api_key;

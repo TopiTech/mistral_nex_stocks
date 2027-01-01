@@ -15,7 +15,7 @@ from flask import Response, jsonify
 
 from app_state import app_state
 from constants import DEFAULT_USDJPY_RATE
-from error_codes import ErrorCode, get_error_message
+from error_codes import ErrorCode, get_error_message, resolve_error_code_int
 from market_state import read_usdjpy_snapshot_from
 from sectors import (
     PREDEFINED_INDUSTRIES,
@@ -1417,11 +1417,16 @@ def ok_response(payload: dict | None = None, **kwargs: Any) -> Response:
     frontend reads ``data?.ok || data?.success`` and existing tests assert
     either key, so neither key may be dropped in this unit.
     """
-    body: dict[str, Any] = {"ok": True, "success": True}
+    body: dict[str, Any] = {}
     if payload:
         body.update(payload)
     if kwargs:
         body.update(kwargs)
+    # The envelope owner owns its discriminators: a cached legacy row or an
+    # endpoint extra must never flip a 200 success body to ok:false or drop
+    # the backward-compatible success key.
+    body["ok"] = True
+    body["success"] = True
     return jsonify(body)
 
 
@@ -1488,15 +1493,10 @@ def error_response(
     they are merged over the standard envelope so the generation path is
     unified without breaking the established response contract.
     """
-    ec_int = int(ErrorCode.UNKNOWN)
-    if error_code is not None:
-        try:
-            ec_int = int(error_code)
-        except (ValueError, TypeError, OverflowError):
-            if isinstance(error_code, str):
-                member = ErrorCode.__members__.get(error_code.strip())
-                if member is not None:
-                    ec_int = int(member)
+    # One coercion owner: lowercase member names ("invalid_market"), booleans
+    # and non-finite floats resolve exactly as they do for get_error_message()
+    # instead of drifting into UNKNOWN / a raw 1 / OverflowError.
+    ec_int = resolve_error_code_int(error_code)
     if message is None:
         message = get_error_message(ec_int, lang="ja")
     # The envelope owner must sanitize every string leaf, including the
@@ -1508,18 +1508,27 @@ def error_response(
     if details:
         for k, v in details.items():
             sanitized_details[k] = _sanitize_error_value(v)
-    body: dict[str, Any] = {
-        "ok": False,
-        "error": safe_message,
-        "error_flag": True,
-        "code": str(error_code) if error_code is not None else None,
-        "error_code": ec_int,
-        "message": safe_message,
-        "details": sanitized_details,
-    }
+    body: dict[str, Any] = {}
     if extra_fields:
+        # Endpoint-specific compat keys (e.g. 'valid', a 'code' name override,
+        # 'latency_ms') are merged first; the discriminator keys below are
+        # re-asserted afterwards so an extra field can never flip a failure
+        # envelope to ok:true, replace the sanitized message/details, or
+        # disagree with the typed error_code the client branches on.
         for k, v in extra_fields.items():
             body[k] = _sanitize_error_value(v)
+    if "code" not in body:
+        body["code"] = str(error_code) if error_code is not None else None
+    body["ok"] = False
+    if "success" in body:
+        # Emitted only by callers that keep the legacy success flag; it must
+        # never contradict ok:false.
+        body["success"] = False
+    body["error"] = safe_message
+    body["error_flag"] = True
+    body["error_code"] = ec_int
+    body["message"] = safe_message
+    body["details"] = sanitized_details
     return (jsonify(body), status_code)
 
 

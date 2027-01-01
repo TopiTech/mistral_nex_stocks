@@ -17,6 +17,10 @@ from constants import (
     MAX_STOCK_NAME_LENGTH,
     PORTFOLIO_AVG_PRICE_MAX,
 )
+from schemas.analysis import (
+    URL_SAFE_TOKEN_PATTERN,
+    normalize_conversation_scope_token,
+)
 from utils.normalization import (
     is_bool_like,
     is_valid_symbol,
@@ -91,7 +95,7 @@ class AIPortfolioGenerateRequest(BaseModel):
     theme: str = Field(..., min_length=1, max_length=120, description="Investment theme or focus")
     request_token: str | None = Field(
         default=None,
-        pattern=r"^[A-Za-z0-9_-]{16,128}$",
+        pattern=URL_SAFE_TOKEN_PATTERN,
         description=(
             "Client operation token. Repeated polls of one operation reuse it so "
             "they are not charged against the endpoint rate limit."
@@ -100,8 +104,15 @@ class AIPortfolioGenerateRequest(BaseModel):
     conversation_scope: str | None = Field(
         default=None,
         max_length=128,
-        description="Optional conversation scope token (max 128 chars)",
+        pattern=URL_SAFE_TOKEN_PATTERN,
+        description="Optional conversation scope token (16-128 URL-safe chars)",
     )
+
+    @field_validator("conversation_scope", mode="before")
+    @classmethod
+    def normalize_conversation_scope(cls, value: Any) -> Any:
+        """Validate the trimmed token, matching resolve_conversation_scope."""
+        return normalize_conversation_scope_token(value)
 
     @model_validator(mode="before")
     @classmethod
@@ -134,7 +145,7 @@ class AIPortfolioRebalanceRequest(BaseModel):
     theme: str = Field(default="tech", max_length=120, description="Investment theme to rebalance")
     request_token: str | None = Field(
         default=None,
-        pattern=r"^[A-Za-z0-9_-]{16,128}$",
+        pattern=URL_SAFE_TOKEN_PATTERN,
         description=(
             "Client operation token. Repeated polls of one operation reuse it so "
             "they are not charged against the endpoint rate limit."
@@ -143,8 +154,15 @@ class AIPortfolioRebalanceRequest(BaseModel):
     conversation_scope: str | None = Field(
         default=None,
         max_length=128,
-        description="Optional conversation scope token (max 128 chars)",
+        pattern=URL_SAFE_TOKEN_PATTERN,
+        description="Optional conversation scope token (16-128 URL-safe chars)",
     )
+
+    @field_validator("conversation_scope", mode="before")
+    @classmethod
+    def normalize_conversation_scope(cls, value: Any) -> Any:
+        """Validate the trimmed token, matching resolve_conversation_scope."""
+        return normalize_conversation_scope_token(value)
 
     @model_validator(mode="before")
     @classmethod

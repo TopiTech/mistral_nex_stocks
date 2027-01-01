@@ -201,21 +201,28 @@ _SENSITIVE_QUERY_PARAMS = (
 
 
 _SENSITIVE_QUERY_SPAN_RE = re.compile(r"\?([^\s'\"]+)")
+_QUERY_TOKEN_SEPARATOR_RE = re.compile(r"([&?])")
 
 
 def _mask_query_segment(query: str) -> str:
-    pairs = []
-    for pair in query.split("&"):
-        if not pair:
+    pairs: list[str] = []
+    # "&" and an embedded "?" both start a new parameter candidate: a logged
+    # URL such as "/api/x?next=/q?token=abc" carries a full nested URL as a
+    # value, and splitting only on "&" left the inner token=abc unmasked.
+    for token in _QUERY_TOKEN_SEPARATOR_RE.split(query):
+        if token == "":
             continue
-        key, sep, _value = pair.partition("=")
+        if token in ("&", "?"):
+            pairs.append(token)
+            continue
+        key, sep, _value = token.partition("=")
         # Flask decodes query parameter names before the route reads them, so
         # do the same once here before comparing against sensitive names.
         if unquote_plus(key).lower() in _SENSITIVE_QUERY_PARAMS:
             pairs.append(f"{key}=[REDACTED]")
         else:
-            pairs.append(pair if sep else key)
-    return "&".join(pairs)
+            pairs.append(token if sep else key)
+    return "".join(pairs)
 
 
 def mask_sensitive_url(url: str) -> str:
@@ -472,7 +479,9 @@ def restore_sse_ticket(req: typing.Any = None) -> bool:
 def consume_sse_ticket(req, ticket: str) -> bool:
     """Consume a session-bound SSE ticket if it is valid, unexpired, and unused.
 
-    The ticket is removed on any attempt so it cannot be replayed.
+    The ticket is removed only when the presenting session matches its bound
+    session, so a bystander that knows the ticket value cannot burn (deny) a
+    legitimate session's ticket by presenting it from a different cookie jar.
 
     R1: a request without a Flask session can never redeem a ticket. Tickets
     are only ever issued against a session-backed identity, so an
@@ -481,19 +490,27 @@ def consume_sse_ticket(req, ticket: str) -> bool:
     if not ticket:
         return False
     with _SSE_TICKETS_LOCK:
-        entry = _SSE_TICKETS.pop(ticket, None)
+        entry = _SSE_TICKETS.get(ticket)
     if entry is None:
         return False
     bound_session, expires_at = entry
     if time.time() > expires_at:
+        with _SSE_TICKETS_LOCK:
+            if _SSE_TICKETS.get(ticket) == entry:
+                _SSE_TICKETS.pop(ticket, None)
         return False
     identity, session_backed = _session_id_for_sse(req)
     if not session_backed:
         return False
-    if secrets.compare_digest(bound_session, identity):
-        _remember_consumed_sse_ticket(req, ticket, bound_session, expires_at)
-        return True
-    return False
+    if not secrets.compare_digest(bound_session, identity):
+        return False
+    with _SSE_TICKETS_LOCK:
+        current = _SSE_TICKETS.pop(ticket, None)
+    if current != entry:
+        # Lost a concurrent redemption (or the entry changed) - single use.
+        return False
+    _remember_consumed_sse_ticket(req, ticket, bound_session, expires_at)
+    return True
 
 
 def require_sse_auth(req, require_origin: bool = False):

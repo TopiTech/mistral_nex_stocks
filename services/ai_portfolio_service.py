@@ -330,6 +330,38 @@ def _sanitize_stored_ai_portfolios(raw_items: list[Any]) -> list[dict[str, Any]]
     return cleaned
 
 
+# Grace window before a .{name}.{uuid}.tmp write leftover is considered
+# orphaned: far longer than any legitimate in-flight atomic write.
+_STALE_AI_PORTFOLIO_TMP_GRACE_SEC = 600.0
+
+
+def _sweep_stale_ai_portfolio_tmp_files(storage_file: Path) -> int:
+    """Remove orphaned .{name}.{uuid}.tmp files older than the grace window.
+
+    In-process error paths unlink their temp file in finally, so only a
+    hard process kill between the fsync write and os.replace can leak
+    one. Sweep them (mirroring config/atomic_write.py, utils/storage.py and
+    utils/disk_cache.py) so repeated crashes cannot accumulate garbage while
+    still sparing a concurrent in-flight writer fresh temp file.
+    """
+    removed = 0
+    threshold = time.time() - _STALE_AI_PORTFOLIO_TMP_GRACE_SEC
+    try:
+        entries = list(storage_file.parent.glob(f".{storage_file.name}.*.tmp"))
+    except OSError:
+        return 0
+    for entry in entries:
+        try:
+            if entry.stat().st_mtime >= threshold:
+                continue
+            entry.unlink()
+            removed += 1
+            logger.info("Removed stale AI portfolio tmp file: %s", entry.name)
+        except OSError as exc:
+            logger.debug("Could not sweep stale AI portfolio tmp %s: %s", entry.name, exc)
+    return removed
+
+
 def _write_saved_ai_portfolios(
     portfolios: list[dict[str, Any]], *, master_key: str | None = None
 ) -> None:
@@ -341,6 +373,7 @@ def _write_saved_ai_portfolios(
     """
     storage_file = _get_storage_file()
     storage_file.parent.mkdir(parents=True, exist_ok=True)
+    _sweep_stale_ai_portfolio_tmp_files(storage_file)
     payload = json.dumps(portfolios, ensure_ascii=False, indent=2, allow_nan=False)
     envelope = _encrypt_portfolio_payload(payload, master_key=master_key)
     temp_path = storage_file.with_name(f".{storage_file.name}.{uuid.uuid4().hex}.tmp")

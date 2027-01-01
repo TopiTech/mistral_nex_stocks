@@ -87,6 +87,7 @@ from utils.formatting import build_fallback_analysis_result
 from utils.http_utils import parse_retry_after
 from utils.networking import require_trusted_or_admin
 from utils.normalization import normalize_market
+from utils.security_guards import register_no_store_hook
 from utils.stock_payload import error_response, get_stock_info_cached, ok_response
 from utils.text_utils import (
     _parse_json_request,
@@ -341,6 +342,40 @@ def invalidate_news_caches() -> None:
         clear_cache_prefix(prefix)
 
 
+# Monotonic cache generations bumped by invalidate_chat_analyze_caches().
+# A background job captures the generation when it is created and only writes
+# its result cache when the generation is unchanged, so a job that started
+# under previous credentials/model cannot resurrect a stale answer after the
+# caches were cleared.
+_chat_cache_generation = 0
+_analyze_cache_generation = 0
+
+
+def invalidate_chat_analyze_caches() -> None:
+    """Drop completed chat/analyze result caches after a credential/model change.
+
+    Chat and analyze result caches are keyed only by ``request_token`` and
+    carry no provider signature. Without this invalidation a token re-polled
+    after switching provider/model/API key (or editing a custom prompt) kept
+    receiving the answer generated under the previous credentials for the
+    cache TTL. In-flight jobs stay registered (their own callers are still
+    waiting), but the generation counters ensure a job that finishes after
+    the change cannot repopulate the cache with its stale-provider result.
+    """
+    global _chat_cache_generation, _analyze_cache_generation
+    with chat_fetch_lock:
+        _chat_cache_generation += 1
+        chat_result_cache.clear()
+        chat_result_fingerprints.clear()
+        chat_result_persisted.clear()
+        chat_completed_tokens.clear()
+    with analyze_fetch_lock:
+        _analyze_cache_generation += 1
+        analyze_result_cache.clear()
+        analyze_result_fingerprints.clear()
+        analyze_completed_tokens.clear()
+
+
 def _publish_latest_news_bundle(
     latest_cache_key: str,
     bundle: dict[str, Any],
@@ -453,6 +488,10 @@ tech_lines_slots = threading.BoundedSemaphore(max(2, STREAM_CHAT_MAX_CONCURRENT)
 chart_image_slots = threading.BoundedSemaphore(max(2, STREAM_CHAT_MAX_CONCURRENT))
 
 api_analysis_bp = Blueprint("api_analysis", __name__)
+
+# AI responses (chat/analysis/news/trending) carry per-request output derived
+# from saved credentials: never let a browser or proxy cache store them.
+register_no_store_hook(api_analysis_bp)
 
 logger = logging.getLogger(__name__)
 
@@ -592,6 +631,7 @@ def api_chat():
         token_conflict = False
         cached_history_persisted = False
         with chat_fetch_lock:
+            chat_cache_generation = _chat_cache_generation
             cached = chat_result_cache.get(inflight_key)
             stored_fingerprint = chat_result_fingerprints.get(inflight_key)
             if (
@@ -956,23 +996,24 @@ def api_chat():
                             logger.debug("Failed to close chat DB after chat job: %s", close_exc)
                         with chat_fetch_lock:
                             chat_fetch_inflight.pop(inflight_key, None)
-                            cached_result_val = (
-                                result_holder["result"]
-                                if result_holder["error"] is not None
-                                else (result_holder["result"] or _EMPTY_CHAT_REPLY)
-                            )
-                            chat_result_cache[inflight_key] = (
-                                time.time(),
-                                cached_result_val,
-                                result_holder["error"],
-                            )
-                            chat_completed_tokens[inflight_key] = True
-                            chat_result_fingerprints[inflight_key] = result_holder.get(
-                                "fingerprint", ""
-                            )
-                            chat_result_persisted[inflight_key] = bool(
-                                result_holder.get("history_persisted", False)
-                            )
+                            if chat_cache_generation == _chat_cache_generation:
+                                cached_result_val = (
+                                    result_holder["result"]
+                                    if result_holder["error"] is not None
+                                    else (result_holder["result"] or _EMPTY_CHAT_REPLY)
+                                )
+                                chat_result_cache[inflight_key] = (
+                                    time.time(),
+                                    cached_result_val,
+                                    result_holder["error"],
+                                )
+                                chat_completed_tokens[inflight_key] = True
+                                chat_result_fingerprints[inflight_key] = result_holder.get(
+                                    "fingerprint", ""
+                                )
+                                chat_result_persisted[inflight_key] = bool(
+                                    result_holder.get("history_persisted", False)
+                                )
                         result_holder["done"].set()
 
                 def _cancel_chat_job() -> None:
@@ -1222,6 +1263,7 @@ def _stream_chat_response(
     # current_app / g must never be touched inside it.
     request_id = getattr(g, "request_id", "-")
     app_logger = current_app.logger
+    stream_cache_generation = _chat_cache_generation
     if isinstance(stream_slot, _ReleaseOnce):
         release_once = stream_slot
     elif stream_slot is not None:
@@ -1283,24 +1325,28 @@ def _stream_chat_response(
             app_logger.debug("Failed to close chat DB after stream job: %s", close_exc)
         with chat_fetch_lock:
             chat_fetch_inflight.pop(inflight_key, None)
-            # An aborted/partial stream must stay a cached failure (None
-            # result), not be converted into a successful fallback reply.
-            cached_final_result = (
-                final_result
-                if final_error is not None
-                else (final_result or _EMPTY_CHAT_REPLY)
-            )
-            chat_result_cache[inflight_key] = (
-                time.time(),
-                cached_final_result,
-                final_error,
-            )
-            chat_completed_tokens[inflight_key] = True
-            chat_result_persisted[inflight_key] = persisted_history
-            if result_holder is not None:
-                chat_result_fingerprints[inflight_key] = result_holder.get(
-                    "fingerprint", ""
+            # A credential/model change clears the caches while this stream
+            # may still be finishing; do not repopulate them with the result
+            # produced under the previous credentials.
+            if stream_cache_generation == _chat_cache_generation:
+                # An aborted/partial stream must stay a cached failure (None
+                # result), not be converted into a successful fallback reply.
+                cached_final_result = (
+                    final_result
+                    if final_error is not None
+                    else (final_result or _EMPTY_CHAT_REPLY)
                 )
+                chat_result_cache[inflight_key] = (
+                    time.time(),
+                    cached_final_result,
+                    final_error,
+                )
+                chat_completed_tokens[inflight_key] = True
+                chat_result_persisted[inflight_key] = persisted_history
+                if result_holder is not None:
+                    chat_result_fingerprints[inflight_key] = result_holder.get(
+                        "fingerprint", ""
+                    )
         if result_holder is not None:
             # 同時に同トークンでポーリング待機しているリクエストが、
             # done後に result_holder["result"] を読めるように設定する。
@@ -2194,6 +2240,7 @@ def api_analyze_v2():
     already_fetching = False
     token_conflict = False
     with analyze_fetch_lock:
+        analyze_cache_generation = _analyze_cache_generation
         cached = analyze_result_cache.get(inflight_key)
         stored_fingerprint = analyze_result_fingerprints.get(inflight_key)
         if (
@@ -2590,15 +2637,16 @@ def api_analyze_v2():
                 # seeing the result silently dropped after the first poll timed out.
                 with analyze_fetch_lock:
                     analyze_fetch_inflight.pop(inflight_key, None)
-                    analyze_result_cache[inflight_key] = (
-                        time.time(),
-                        result_holder["result"],
-                        result_holder["error"],
-                    )
-                    analyze_completed_tokens[inflight_key] = True
-                    analyze_result_fingerprints[inflight_key] = result_holder.get(
-                        "fingerprint", ""
-                    )
+                    if analyze_cache_generation == _analyze_cache_generation:
+                        analyze_result_cache[inflight_key] = (
+                            time.time(),
+                            result_holder["result"],
+                            result_holder["error"],
+                        )
+                        analyze_completed_tokens[inflight_key] = True
+                        analyze_result_fingerprints[inflight_key] = result_holder.get(
+                            "fingerprint", ""
+                        )
                 result_holder["done"].set()
 
         def _cancel_analyze_job() -> None:

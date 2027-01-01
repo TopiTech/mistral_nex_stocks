@@ -1,3 +1,5 @@
+import contextlib
+import io
 import os
 import tempfile
 import unittest
@@ -125,6 +127,20 @@ class StartBackendTests(unittest.TestCase):
                 # Even if os.write raises OSError during pre-lock check, lock succeeds
                 with sb._startup_lock():
                     self.assertTrue(lock_path.exists())
+
+    def test_cli_main_exit_code_reflects_start_result(self):
+        """`python native_host/start_backend.py` must fail loudly on ok=False."""
+        for result_payload, expected in (
+            ({"ok": True, "message": "Backend started"}, 0),
+            ({"ok": False, "error": "Port 5000 is already in use"}, 1),
+            ("unexpected", 1),
+        ):
+            buffer = io.StringIO()
+            with patch.object(sb, "start", return_value=result_payload):
+                with contextlib.redirect_stdout(buffer):
+                    exit_code = sb._cli_main()
+            self.assertEqual(exit_code, expected, buffer.getvalue())
+            self.assertIn(str(result_payload), buffer.getvalue())
 
 
 if __name__ == "__main__":

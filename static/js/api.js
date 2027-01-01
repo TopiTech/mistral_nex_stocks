@@ -732,6 +732,16 @@ function mergeStocksWithExistingHistory(
   options = {},
 ) {
   const preserveLiveQuotes = Boolean(options?.preserveLiveQuotes);
+  // A stock row is only usable when it carries a keyable symbol; dropping
+  // null/primitive/symbol-less entries here keeps one malformed payload row
+  // from crashing the merge (null.symbol) or creating a phantom "undefined"
+  // card in state and DOM.
+  const isStockRow = (value) =>
+    Boolean(value) &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    typeof value.symbol === "string" &&
+    value.symbol.trim() !== "";
   const chooseHistorySeries = (incomingSeries, prevSeries) => {
     const incoming = Array.isArray(incomingSeries) ? incomingSeries : [];
     const prev = Array.isArray(prevSeries) ? prevSeries : [];
@@ -743,15 +753,17 @@ function mergeStocksWithExistingHistory(
 
   const merged = { us: [], jp: [], idx: [] };
   ["us", "jp", "idx"].forEach((market) => {
-    const prevMap = new Map(
-      (existingData?.[market] || []).map((s) => [s.symbol, s]),
-    );
-    if (!nextData || !(market in nextData)) {
+    const previousList = Array.isArray(existingData?.[market])
+      ? existingData[market]
+      : [];
+    const previousRows = previousList.filter(isStockRow);
+    const prevMap = new Map(previousRows.map((s) => [s.symbol, s]));
+    if (!nextData || !Array.isArray(nextData[market])) {
       merged[market] = existingData?.[market] || [];
       return;
     }
-    const incoming = nextData[market] || [];
-    const rows = isDiff ? [...(existingData?.[market] || [])] : incoming;
+    const incoming = nextData[market].filter(isStockRow);
+    const rows = isDiff ? previousRows : incoming;
     const rowMap = new Map(rows.map((s) => [s.symbol, s]));
     incoming.forEach((s) => {
       if (s?._removed) {
@@ -1333,10 +1345,19 @@ function _prepareSseIncomingStocks(rawStocks, { isDiff, isInitialSnapshot }) {
       ? rawStocks
       : {};
   const removedEntries = [];
+  // Only plain objects with a keyable string symbol are stock rows. A null or
+  // primitive entry used to spread into a symbol-less object that then became
+  // a phantom card ("undefined" symbol) in state and DOM.
+  const isStockRow = (value) =>
+    Boolean(value) &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    typeof value.symbol === "string" &&
+    value.symbol.trim() !== "";
   if (isDiff) {
     ["us", "jp", "idx"].forEach((market) => {
       _sseStockList(stocks[market]).forEach((s) => {
-        if (s && s._removed && s.symbol) {
+        if (isStockRow(s) && s._removed) {
           removedEntries.push({ market, symbol: s.symbol });
         }
       });
@@ -1348,7 +1369,7 @@ function _prepareSseIncomingStocks(rawStocks, { isDiff, isInitialSnapshot }) {
   const incomingData = {};
   ["us", "jp", "idx"].forEach((market) => {
     if (!Array.isArray(stocks[market])) return;
-    incomingData[market] = stocks[market].map((s) => ({
+    incomingData[market] = stocks[market].filter(isStockRow).map((s) => ({
       ...s,
       market,
       __live_update: !isInitialSnapshot,

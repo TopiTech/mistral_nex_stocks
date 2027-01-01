@@ -69,6 +69,15 @@ def _invalidate_ai_caches_on_credential_change() -> None:
             "AI portfolio cache invalidation after credential change failed: %s",
             type(exc).__name__,
         )
+    try:
+        from routes.api_analysis import invalidate_chat_analyze_caches
+
+        invalidate_chat_analyze_caches()
+    except Exception as exc:
+        logger.warning(
+            "Chat/analyze cache invalidation after credential change failed: %s",
+            type(exc).__name__,
+        )
 
 
 def _build_safe_credentials_response() -> dict[str, Any]:

@@ -31,6 +31,25 @@ from utils.normalization import (
 
 _BASE64_CHARSET_RE = re.compile(r"[A-Za-z0-9+/=\s]+")
 
+# Single source of truth for the URL-safe operation/scope token shape.
+# Request schemas, the rate limiter's pre-validation token check and
+# ``route_helpers.resolve_conversation_scope`` all read this pattern, so a
+# token that one layer accepts can never be silently ignored by another.
+URL_SAFE_TOKEN_PATTERN = r"^[A-Za-z0-9_-]{16,128}$"
+
+
+def normalize_conversation_scope_token(value: Any) -> Any:
+    """Strip surrounding whitespace from a scope token; non-strings pass through.
+
+    ``resolve_conversation_scope`` trims the token before matching, so the
+    schema must validate the trimmed form: otherwise a padded valid token is
+    rejected while an unpadded one is honoured, and a short/invalid token is
+    silently replaced by the session scope instead of failing loudly.
+    """
+    if isinstance(value, str):
+        return value.strip()
+    return value
+
 
 class AIChatRequest(BaseModel):
     """Canonical contract for ``POST /api/chat``.
@@ -49,12 +68,13 @@ class AIChatRequest(BaseModel):
         ..., min_length=1, max_length=CHAT_MAX_MSG_LENGTH, description="User chat query"
     )
     request_token: str = Field(
-        ..., pattern=r"^[A-Za-z0-9_-]{16,128}$", description="Client operation idempotency token"
+        ..., pattern=URL_SAFE_TOKEN_PATTERN, description="Client operation idempotency token"
     )
     conversation_scope: str | None = Field(
         default=None,
         max_length=128,
-        description="Client conversation scope token (max 128 chars)",
+        pattern=URL_SAFE_TOKEN_PATTERN,
+        description="Client conversation scope token (16-128 URL-safe chars)",
     )
     sector: str | None = Field(
         default=None, max_length=120, description="Optional stock sector override"
@@ -68,6 +88,12 @@ class AIChatRequest(BaseModel):
     pe_ratio: float | None = Field(
         default=None, description="Optional price-to-earnings ratio override"
     )
+
+    @field_validator("conversation_scope", mode="before")
+    @classmethod
+    def normalize_conversation_scope(cls, value: Any) -> Any:
+        """Validate the trimmed token, matching resolve_conversation_scope."""
+        return normalize_conversation_scope_token(value)
 
     @field_validator("market_cap", "pe_ratio", mode="before")
     @classmethod
@@ -178,12 +204,13 @@ class AIAnalyzeV2Request(BaseModel):
         description="Historical chart data points (max 5000)",
     )
     request_token: str = Field(
-        ..., pattern=r"^[A-Za-z0-9_-]{16,128}$", description="Client operation idempotency token"
+        ..., pattern=URL_SAFE_TOKEN_PATTERN, description="Client operation idempotency token"
     )
     conversation_scope: str | None = Field(
         default=None,
         max_length=128,
-        description="Client conversation scope token (max 128 chars)",
+        pattern=URL_SAFE_TOKEN_PATTERN,
+        description="Client conversation scope token (16-128 URL-safe chars)",
     )
     sector: str | None = Field(
         default=None, max_length=120, description="Optional stock sector override"
@@ -197,6 +224,12 @@ class AIAnalyzeV2Request(BaseModel):
     pe_ratio: float | None = Field(
         default=None, description="Optional price-to-earnings ratio override"
     )
+
+    @field_validator("conversation_scope", mode="before")
+    @classmethod
+    def normalize_conversation_scope(cls, value: Any) -> Any:
+        """Validate the trimmed token, matching resolve_conversation_scope."""
+        return normalize_conversation_scope_token(value)
 
     @field_validator("market_cap", "pe_ratio", mode="before")
     @classmethod
@@ -295,7 +328,7 @@ class AINewsRequest(BaseModel):
     force: bool = Field(default=False, description="Force fresh fetch bypassing cached news")
     request_token: str | None = Field(
         default=None,
-        pattern=r"^[A-Za-z0-9_-]{16,128}$",
+        pattern=URL_SAFE_TOKEN_PATTERN,
         description="Client operation idempotency token",
     )
 

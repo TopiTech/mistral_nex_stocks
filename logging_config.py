@@ -11,11 +11,13 @@ Exports:
 import logging
 import math
 import os
+import sys
 import threading
 import time
 from logging.handlers import RotatingFileHandler
 from typing import Any, cast
 
+from utils.env_helpers import _env_float
 from utils.threading import restrictive_umask_lock
 
 
@@ -84,36 +86,37 @@ DETAILED_API_LOG_PATHS: set[str] = {
 # ---------------------------------------------------------------------------
 # JSON formatter resolution (supports python-json-logger v2.x and v3.x)
 # ---------------------------------------------------------------------------
+_LOG_FORMAT_RAW = os.environ.get("LOG_FORMAT")
+_log_format_normalized = (_LOG_FORMAT_RAW or "").strip().lower()
+
+# python-json-logger v3 ("pythonjsonlogger.json") or v2 ("pythonjsonlogger.jsonlogger").
+# Typed as Any because the class object is also used as a base class below and
+# the optional v2 fallback package ships no stubs of its own.
+_JsonFormatter: Any = None
 try:
-    # JSON形式はCI/本番環境(非tty)ではデフォルト有効、tty環境ではtextをデフォルトにする
-    import sys as _sys
+    from pythonjsonlogger.json import JsonFormatter as _JsonFormatterV3
 
-    from pythonjsonlogger.json import JsonFormatter as _JsonFormatter
-
-    _is_tty = hasattr(_sys.stdout, "isatty") and _sys.stdout.isatty()
-    _default_log_format = "text" if _is_tty else "json"
-    _use_json_format = (
-        os.environ.get("LOG_FORMAT", _default_log_format).strip().lower() == "json"
-    )
+    _JsonFormatter = _JsonFormatterV3
 except ImportError:
     try:
         from pythonjsonlogger import jsonlogger as _jsonlogger_compat
 
-        _JsonFormatter = _jsonlogger_compat.JsonFormatter  # type: ignore[misc]
-        import sys as _sys
-
-        _is_tty = hasattr(_sys.stdout, "isatty") and _sys.stdout.isatty()
-        _default_log_format = "text" if _is_tty else "json"
-        _use_json_format = (
-            os.environ.get("LOG_FORMAT", _default_log_format).strip().lower() == "json"
-        )
+        _JsonFormatter = _jsonlogger_compat.JsonFormatter
     except ImportError:
-        _use_json_format = False
-        _JsonFormatter = None  # type: ignore[misc,assignment,unused-ignore]
+        _JsonFormatter = None
 
-_LOG_FORMAT_RAW = os.environ.get("LOG_FORMAT")
+# JSON形式はCI/本番環境(非tty)ではデフォルト有効、tty環境ではtextをデフォルトにする
+_is_tty = hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
+_default_log_format = "text" if _is_tty else "json"
+# A blank / whitespace-only LOG_FORMAT is treated exactly like an unset one
+# (the rule BACKEND_LOG_LEVEL already applies): an empty value exported from a
+# shell profile must not silently flip non-tty (CI / container) logging from
+# the JSON default to text. A missing python-json-logger also forces text so
+# the flag always matches the formatter built below.
+_requested_log_format = _log_format_normalized or _default_log_format
+_use_json_format = _requested_log_format == "json" and _JsonFormatter is not None
+
 if _LOG_FORMAT_RAW is not None:
-    _log_format_normalized = _LOG_FORMAT_RAW.strip().lower()
     if _log_format_normalized == "json" and _JsonFormatter is None:
         logging.getLogger(__name__).warning(
             "LOG_FORMAT=json requested but python-json-logger is unavailable; using text logging"
@@ -185,15 +188,14 @@ class WarningDeduplicationFilter(logging.Filter):
 
     def __init__(self, dedup_window_sec: float | None = None, max_entries: int = 500):
         super().__init__()
-        # Allow override via env var for runtime tuning without code changes
+        # Allow override via env var for runtime tuning without code changes.
+        # Shared strict parser: blank is "unset", invalid / non-finite values
+        # warn and keep the constructor default instead of being swallowed.
         env_value = os.environ.get("MNS_LOG_WARNING_DEDUP_SEC", "")
         if env_value.strip():
-            try:
-                parsed_dedup = float(env_value.strip())
-                if math.isfinite(parsed_dedup):
-                    dedup_window_sec = parsed_dedup
-            except (ValueError, TypeError):
-                pass
+            parsed_dedup = _env_float("MNS_LOG_WARNING_DEDUP_SEC", math.nan)
+            if math.isfinite(parsed_dedup):
+                dedup_window_sec = parsed_dedup
         from collections import OrderedDict
 
         resolved_dedup = 60.0 if dedup_window_sec is None or not math.isfinite(dedup_window_sec) else dedup_window_sec

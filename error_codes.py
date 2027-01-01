@@ -151,6 +151,8 @@ def _coerce_error_code(error_code: object) -> int | None:
     if isinstance(error_code, int):
         return error_code
     if isinstance(error_code, float):
+        # float.is_integer() is False for non-finite values (inf/NaN), so the
+        # int() call below can only ever see a finite integral float.
         return int(error_code) if error_code.is_integer() else None
     if isinstance(error_code, str):
         stripped = error_code.strip()
@@ -159,6 +161,26 @@ def _coerce_error_code(error_code: object) -> int | None:
         member = ErrorCode.__members__.get(stripped.upper())
         return int(member) if member is not None else None
     return None
+
+
+def resolve_error_code_int(error_code: object) -> int:
+    """Resolve any accepted error-code shape to the integer emitted in responses.
+
+    Single source of truth for the error envelope: delegates to
+    _coerce_error_code so enum members, ints, integral floats, numeric strings
+    and enum member names (case-insensitive) all resolve to the same integer
+    get_error_message uses. Unmatchable shapes (booleans, custom strings, None,
+    inf/NaN) fall back to UNKNOWN instead of raising or leaking a raw boolean as
+    an HTTP error code; an unknown *numeric* code is preserved verbatim for
+    backward compatibility.
+    """
+    coerced = _coerce_error_code(error_code)
+    if coerced is None:
+        return int(ErrorCode.UNKNOWN)
+    try:
+        return int(ErrorCode(coerced))
+    except ValueError:
+        return coerced
 
 
 def get_error_message(error_code: int, lang: str = "ja") -> str:

@@ -320,10 +320,13 @@ class TradingViewWSClient:
                                 dash_payload["symbol"] = bare_sym.replace(".", "-")
                                 self.on_update_callback(dash_payload)
                     except Exception as cb_exc:
+                        # ``symbol``/exception text come from the upstream frame
+                        # and callback; strip control characters so they cannot
+                        # forge extra log lines.
                         logger.warning(
                             "[TradingView WS] on_update_callback error for %s: %s",
-                            symbol,
-                            cb_exc,
+                            _safe_upstream_log_text(symbol),
+                            _safe_upstream_log_text(cb_exc),
                         )
 
     def is_symbol_subscribed(self, symbol: str) -> bool:
@@ -515,7 +518,10 @@ class TradingViewWSClient:
                         backoff = 1.0
                 except Exception as exc:
                     if self._is_worker_current(epoch):
-                        logger.info("TradingView WS Exception: %s", exc)
+                        logger.info(
+                            "TradingView WS Exception: %s",
+                            _safe_upstream_log_text(exc),
+                        )
 
                 if not self._is_worker_current(epoch):
                     break

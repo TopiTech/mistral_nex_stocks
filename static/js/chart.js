@@ -1515,6 +1515,24 @@ function drawChart(wrapper, data, ohlcData, options = {}) {
     return;
   }
 
+  // Chart.js is an external CDN bundle. When it fails to load (offline / CDN
+  // outage / CSP) `new Chart(...)` threw a ReferenceError that surfaced as a
+  // misleading "通信エラー" or as an uncaught exception inside SSE rAF redraws.
+  if (typeof Chart === "undefined") {
+    _safeDestroyChart(canvas);
+    const libraryErrorMsg =
+      "チャートライブラリを読み込めませんでした。接続を確認して再読み込みしてください。";
+    if (options.targetCanvas && fsErrorHost) {
+      fsErrorHost.querySelectorAll(".chart-error").forEach((el) => el.remove());
+      fsErrorHost.appendChild(
+        createEl("div", "chart-error error", libraryErrorMsg),
+      );
+    } else if (wrapper && !options.targetCanvas) {
+      showChartError(wrapper, libraryErrorMsg, "error");
+    }
+    return;
+  }
+
   const closeSeries = normalizedOhlc.map((d) => ({ x: d.x, y: d.c }));
   const datasets = [];
   let heikinAshiState = null;
@@ -1920,6 +1938,10 @@ function drawPnLChart(canvas, data, avgPrice, options = {}) {
   const animate = getChartAnimationEnabled(options.animate);
   const ctx = canvas.getContext("2d");
   if (!ctx) {
+    _safeDestroyChart(canvas);
+    return;
+  }
+  if (typeof Chart === "undefined") {
     _safeDestroyChart(canvas);
     return;
   }

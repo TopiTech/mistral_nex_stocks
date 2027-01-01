@@ -24,7 +24,7 @@ Thank you for your interest in contributing to Mistral NeX Stocks! We welcome co
 
 ## Coding Standards
 
-- **Python Version:** 3.11+
+- **Python Version:** 3.11–3.14
 - **Linting:** Python quality checks are configured in `pyproject.toml` with Ruff and related tooling.
 - **Type Checking:** Python typing is configured through `mypy` / `pyrefly`; front-end typing uses TypeScript.
 - **Security:** Python security checks use `bandit`; keep secret-handling changes aligned with `SECURITY.md`.
@@ -63,6 +63,12 @@ uv run --locked --group security pip-audit --strict \
   --ignore-vuln PYSEC-2026-4405 \
   --ignore-vuln PYSEC-2026-4406
 
+# Verify requirements-locked.txt matches uv.lock (mirrors the CI lint job's
+# "Verify exported production requirements" step; both files start with two
+# command-header lines, hence tail -n +3).
+diff --unified=3 <(tail -n +3 requirements-locked.txt) \
+  <(uv export --locked --no-hashes --no-dev | tail -n +3)
+
 # Run front-end validations (mirrors .github/workflows/ci.yml frontend job)
 npm ci
 npm run typecheck
@@ -73,6 +79,10 @@ npm run format:check
 npm audit --audit-level=high
 npm run build
 ```
+
+`npm run verify-generated` also runs the UI contract scripts in `scripts/`,
+including the template SRI/crossorigin gate that the CI `security-scan` job
+repeats with Perl.
 
 GitHub Actions are pinned to immutable full commit SHAs. When intentionally
 updating an action, replace its SHA with the upstream release commit and keep

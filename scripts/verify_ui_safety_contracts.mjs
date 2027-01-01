@@ -588,9 +588,9 @@ for (const file of jsFiles.filter((f) => f.startsWith("chrome_extension/"))) {
 // 5. Storage JSON.parse is guarded by an enclosing try/catch block.
 // ---------------------------------------------------------------------------
 const STORAGE_PARSE =
-  /JSON\.parse\(\s*(?:localStorage|sessionStorage|chrome\.storage|window\.localStorage)/g;
+  /JSON\.parse\(\s*(?:(?:window|globalThis|self)\.)?(?:localStorage|sessionStorage)\b|JSON\.parse\(\s*(?:(?:window|globalThis|self)\.)?chrome\.storage\b/g;
 const STORAGE_GET_VAR =
-  /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:window\.)?(?:localStorage|sessionStorage)\.getItem\s*\(/g;
+  /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:(?:window|globalThis|self)\.)?(?:localStorage|sessionStorage)\.getItem\s*\(/g;
 for (const file of jsFiles) {
   const cleanSource = stripJsComments(read(file));
   const trySpans = [];

@@ -866,5 +866,12 @@ def start(extension_id=None):
         return _start(extension_id)
 
 
+def _cli_main() -> int:
+    """Print the start result and surface failure in the process exit code."""
+    result = start()
+    print(result)
+    return 0 if isinstance(result, dict) and result.get("ok") is True else 1
+
+
 if __name__ == "__main__":
-    print(start())
+    raise SystemExit(_cli_main())

@@ -338,16 +338,23 @@ def _sanitize_error_message(error_msg):
 
 
 _SENSITIVE_LOG_KEY_RE = re.compile(
-    r"^(?:.*_)?(?:api_key|apikey|secret|client_secret|password|passwd|authorization|"
-    r"auth_token|bearer_token|access_token|refresh_token|admin_token|shutdown_token|"
-    r"extension_token|csrf_token|master_key|private_key|token)$"
+    r"^(?:.*_)?(?:api_key|apikey|secret|secret_key|signing_key|encryption_key|client_secret|"
+    r"password|passwd|authorization|auth_token|bearer_token|access_token|refresh_token|"
+    r"admin_token|shutdown_token|extension_token|csrf_token|master_key|private_key|token)$"
 )
 _NON_SECRET_KEY_PREFIXES = ("has_", "is_", "use_", "enable_", "allow_", "num_", "count_", "max_")
+# camelCase / PascalCase word boundary (accessToken -> access_Token,
+# ClientSecret -> Client_Secret). Structured log payloads mix snake_case and
+# camelCase keys; without this split, camelCase credential keys such as
+# accessToken / refreshToken / clientSecret / privateKey bypassed redaction
+# and their raw values were written to the JSON log.
+_CAMEL_CASE_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 
 
 def _is_sensitive_log_key(key: Any) -> bool:
     """Return True when a structured log key holds a credential/secret rather than metadata."""
-    normalized = str(key).strip().lower().replace("-", "_")
+    raw = str(key).strip()
+    normalized = _CAMEL_CASE_BOUNDARY_RE.sub("_", raw).lower().replace("-", "_")
     if not normalized or normalized == "request_token":
         return False
     if normalized.startswith(_NON_SECRET_KEY_PREFIXES) or normalized.endswith(("_count", "_length", "_len")):

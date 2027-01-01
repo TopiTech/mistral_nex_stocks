@@ -408,7 +408,12 @@ def main():
                         "CommandLine": modified_cmd
                     }
                 }
-                print(json.dumps(response, ensure_ascii=False))
+                # ensure_ascii keeps the hook output encodable even when
+                # PYTHONIOENCODING is a legacy code page (cp932/cp1252): a raw
+                # emoji in the command line used to raise UnicodeEncodeError,
+                # get swallowed by the fail-open except below, and silently
+                # drop the safer rg rewrite.
+                print(json.dumps(response))
                 return
 
         print(json.dumps({"decision": "allow"}))

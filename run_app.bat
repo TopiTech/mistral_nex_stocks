@@ -14,7 +14,10 @@ exit /b %errorlevel%
 :uv_missing
 setlocal EnableDelayedExpansion
 set "RAW_ALLOW="
-if defined MNS_ALLOW_UNLOCKED set "RAW_ALLOW=!MNS_ALLOW_UNLOCKED:"=!"
+if defined MNS_ALLOW_UNLOCKED (
+  set "RAW_ALLOW=!MNS_ALLOW_UNLOCKED:"=!"
+  for /f "tokens=1" %%A in ("!RAW_ALLOW!") do set "RAW_ALLOW=%%A"
+)
 if "!RAW_ALLOW!"=="1" (
   endlocal
   goto fallback
@@ -24,6 +27,10 @@ if /I "!RAW_ALLOW!"=="true" (
   goto fallback
 )
 if /I "!RAW_ALLOW!"=="yes" (
+  endlocal
+  goto fallback
+)
+if /I "!RAW_ALLOW!"=="on" (
   endlocal
   goto fallback
 )

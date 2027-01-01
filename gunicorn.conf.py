@@ -15,14 +15,25 @@ Recommended invocation:
 """
 
 import os
+import re
+
+# Same strict ASCII integer spelling as utils/env_helpers._env_int: this file
+# is evaluated by Gunicorn before the application package is importable, so the
+# shared helper cannot be imported here and the rule is mirrored instead.
+_ASCII_INT_RE = re.compile(r"[+-]?[0-9]+")
 
 
 def _env_int(name, default, minimum, maximum):
-    """Read a bounded integer without importing the application at config load."""
-    try:
-        value = int(os.environ.get(name, str(default)).strip())
-    except (AttributeError, TypeError, ValueError):
+    """Read a bounded integer without importing the application at config load.
+
+    Blank values and non-ASCII-integer spellings ("1_000", "５") fall back to
+    *default* instead of being reinterpreted by Python's lenient int().
+    """
+    raw = os.environ.get(name, "")
+    stripped = raw.strip()
+    if not stripped or not _ASCII_INT_RE.fullmatch(stripped):
         return default
+    value = int(stripped)
     return max(minimum, min(maximum, value))
 
 
